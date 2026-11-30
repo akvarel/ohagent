@@ -1,0 +1,30 @@
+{
+  "name": "@orangehat/deployment-router",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./jev-node": "./src/jev-node.ts"
+  },
+  "engines": { "node": ">=24.20.0" },
+  "scripts": {
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "demo:jcode": "node examples/jcode-host.ts",
+    "check": "npm run typecheck && npm test"
+  },
+  "dependencies": {
+    "jevrouter": "git+https://github.com/BillionsBobby/JevRouter.git#f4365e1d2aa01e577c79459c6124bfcd37864824",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "miniflare": { "undici": "7.30.1", "sharp": "0.35.5" }
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "esbuild": "0.28.2",
+    "miniflare": "4.20260730.0",
+    "typescript": "7.0.2"
+  }
+}
