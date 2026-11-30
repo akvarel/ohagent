@@ -1,0 +1,41 @@
+name: Portable Agent Routing
+
+on:
+  push:
+    paths:
+      - 'agents/deployment-router/**'
+      - '.github/workflows/agent-routing.yml'
+  pull_request:
+    paths:
+      - 'agents/deployment-router/**'
+      - '.github/workflows/agent-routing.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-routing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  routing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: agents/deployment-router
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.20.0'
+          cache: npm
+          cache-dependency-path: agents/deployment-router/package-lock.json
+      - name: Install pinned dependencies
+        run: npm ci --no-fund
+      - name: Typecheck and runtime acceptance
+        run: npm run check
+      - name: Audit dependencies
+        run: npm audit --audit-level=moderate
