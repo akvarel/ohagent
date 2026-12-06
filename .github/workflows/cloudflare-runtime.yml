@@ -26,6 +26,7 @@ jobs:
         working-directory: agents/cloudflare-runtime
     env:
       WRANGLER_SEND_METRICS: 'false'
+      REQUIRE_JAVA_INTEROP: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -33,5 +34,9 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: agents/cloudflare-runtime/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
       - run: npm ci --no-fund
       - run: npm run check

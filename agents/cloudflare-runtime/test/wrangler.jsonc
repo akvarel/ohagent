@@ -1,0 +1,8 @@
+{
+  "name": "ohagent-leased-runner-fixture",
+  "main": "leased-worker.ts",
+  "compatibility_date": "2026-11-30",
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
+  "workers_dev": false,
+  "preview_urls": false
+}

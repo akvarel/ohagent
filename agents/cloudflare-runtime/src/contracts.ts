@@ -46,7 +46,57 @@ export function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   return parsed.data;
 }
 
-export async function readJson(source: Request | Response, limit = MAX_BODY): Promise<unknown> {
+/** JSON.parse accepts duplicate names; security-sensitive codecs reject them. */
+function rejectDuplicateKeys(text: string): void {
+  let pos = 0;
+  const skip = () => { while (/^[\t\n\r ]$/.test(text[pos] ?? "")) pos++; };
+  function string(): string {
+    const start = pos++;
+    while (text[pos] !== '"') {
+      if (text[pos++] === "\\") pos++;
+    }
+    return JSON.parse(text.slice(start, ++pos));
+  }
+  function descend(depth: number): void {
+    if (depth > 32) throw new HttpError(400, "payload_too_deep");
+    skip();
+    if (text[pos] === "{") {
+      const keys = new Set<string>();
+      pos++;
+      skip();
+      while (text[pos] !== "}") {
+        skip();
+        const key = string();
+        if (keys.has(key)) throw new HttpError(400, "duplicate_field");
+        keys.add(key);
+        skip();
+        pos++; // :
+        descend(depth + 1);
+        skip();
+        if (text[pos] !== ",") break;
+        pos++;
+      }
+      pos++;
+    } else if (text[pos] === "[") {
+      pos++;
+      skip();
+      while (text[pos] !== "]") {
+        descend(depth + 1);
+        skip();
+        if (text[pos] !== ",") break;
+        pos++;
+      }
+      pos++;
+    } else if (text[pos] === '"') {
+      string();
+    } else {
+      while (pos < text.length && !/^[,}\]\t\n\r ]$/.test(text[pos]!)) pos++;
+    }
+  }
+  descend(0);
+}
+
+export async function readJson(source: Request | Response, limit = MAX_BODY, strict = false): Promise<unknown> {
   const reader = source.body?.getReader();
   if (!reader) throw new HttpError(400, "invalid_payload");
   const chunks: Uint8Array[] = [];
@@ -65,7 +115,9 @@ export async function readJson(source: Request | Response, limit = MAX_BODY): Pr
     const body = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
-    const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body));
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body);
+    const data: unknown = JSON.parse(text);
+    if (strict) rejectDuplicateKeys(text);
     const pending: [unknown, number][] = [[data, 0]];
     while (pending.length) {
       const [value, depth] = pending.pop()!;

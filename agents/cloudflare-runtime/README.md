@@ -109,6 +109,46 @@ the example offers two choices:
    model test. The paid provider receives input text and, if requested by a
    tool call, the meter snapshot. This is separate from ChatGPT/Codex login.
 
+## Queue runner with an application-owned job ledger
+
+`src/leased/` is a separate, opt-in mode. An application that already owns the
+job ledger should use this mode, **not** create a shadow job in the standalone
+Durable Object. The platform delivers a single opaque job ID. The runner
+claims the job from an independently authenticated authority, executes an
+installed read-only operation and submits the result with a fenced claim and
+stable idempotency key. Only the authority can accept the result or attest
+that a job is terminal or durably deferred. Transient failures and rejected
+leases are retried; queue retry exhaustion is not a terminal ledger state.
+
+- `runner.ts`: queue lifecycle and integration interfaces. Bind the real
+  queue in your application's Worker; the sample standalone Wrangler config
+  does not provision queues or enable this mode.
+- `https.ts`: reference transport with an operator-pinned HTTPS origin,
+  endpoints and service credential. Its generic fixture API is not a deployed
+  application's API. Replace the adapter if the application has different
+  endpoints or authentication. Never use a browser session or treat the
+  encrypted envelope as sender authentication.
+- `envelope.ts`: strict ML-KEM-1024 / AES-256-GCM decoder for PKCS#8 recipient
+  keys (Java accepts the paired SPKI for the public key). The integration
+  supplies its agreed AAD prefix, key allowlist, instance and recipient.
+  Keep plaintext and envelope out of queue messages, persisted state and
+  logs. Enable the [modern Web Crypto compatibility flag](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/#modern-algorithms).
+- `openrouter.ts`: provider adapter with a fixed OpenRouter endpoint, no
+  redirects and an operator-pinned model. The adapter receives the credential
+  separately from prompt content. As a bounded first slice, each run can call
+  the provider once. The request may still be repeated on a future claim
+  after an ambiguous failure.
+
+To require the synthetic Java 25 sender test locally, use
+`JAVA_25=/path/to/jdk-25/bin/java REQUIRE_JAVA_INTEROP=1 npm run check`.
+This verifies Java JCA encapsulation and GCM against workerd, not a live
+application, Vault, or provider. The reference workerd fixture also exercises
+service credentials, queue delivery, stale completion and cancellation
+responses, and tamper rejection. Production claim/recovery, job-scoped
+permissions and refresh rotation remain application integration work. The
+lease mode must not replace the authority's checks on every application
+data read and result write.
+
 ## Execution and boundaries
 
 - Runs use alarms for bounded, sequential model/tool steps. Each completed
@@ -128,8 +168,8 @@ the example offers two choices:
   identity, request digest, event timestamps and final output are retained for
   up to 24 hours, then the cleanup alarm deletes the record. The demo output
   itself can contain the input. Raw upstream errors are not returned.
-- This is a bounded single-run profile, **not** a conformant Standard Agent
-  Specification 0.2.0 runtime. It does not yet support imported packages,
+- This is a bounded single-run profile, **not** a conformant [Standard Agent
+  Specification 0.2.0 runtime](https://standardagentspec.org/0.2.0/infrastructure/runtime/). It does not yet support imported packages,
   persistent multi-turn threads, client streaming, subagents, attachments,
   approvals, effects or isolated `runCode`. Production deployment and live
   provider credentials are not part of this change.
