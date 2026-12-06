@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ohagent-cloudflare-runtime",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-30",
+  "workers_dev": false,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [{ "name": "RUNS", "class_name": "AgentRun" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AgentRun"] }]
+}

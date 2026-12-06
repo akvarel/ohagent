@@ -1,0 +1,135 @@
+# ohAgent Cloudflare Runtime
+
+A standalone, first-party runtime for installed TypeScript agents. The Worker
+authenticates nothing itself: it accepts jobs only from an operator-controlled
+Worker through a **private service binding**. An SQLite-backed Durable Object
+per (tenant ID, task ID) owns the job, its execution and its result. No Jcode,
+Rust daemon, Node host, Standard Agents Builder account or uploaded code is
+needed at runtime. Node is used for build and local tests only.
+
+## Run locally
+
+```sh
+cd agents/cloudflare-runtime
+npm ci
+npm run check
+```
+
+This typechecks and bundles the deployable Worker with Wrangler, then runs the
+bundle under Miniflare/workerd. The smoke tests call the runtime across a real
+local Worker service binding. The scripted and HTTP-mock providers use no
+credentials, external model calls, Cloudflare account or production data.
+
+## Connect a dev Worker
+
+The included `wrangler.jsonc` declares the SQLite migration and disables
+`workers.dev` and preview URLs. Provision only on an approved dev account and
+do not add public routes. Add the following service binding to the calling
+Worker's Wrangler configuration; deploy the runtime before the caller:
+
+```json
+{ "services": [
+  { "binding": "AGENT_RUNTIME", "service": "ohagent-cloudflare-runtime" }
+] }
+```
+
+The caller authenticates its clients and authorizes agent/version, tenant,
+model and deployment. Construct `identity` on that trusted Worker rather than
+forwarding arbitrary client JSON. Treat the runtime binding as a credential:
+any Worker that owns one is trusted to submit, read and cancel for any
+tenant. Do not mount the runtime directly on an Internet-facing route.
+
+Minimal invocation from that **trusted** Worker:
+
+```ts
+const invocation = {
+  schema_version: 1,
+  identity: {
+    tenant_id: "dev-tenant",
+    task_id: crypto.randomUUID(),
+    agent_id: "demo.echo",
+    agent_version: "1",
+    deployment_id: "cf-dev",
+    model_id: "none",
+  },
+  request: "hello",
+  input: { synthetic: true },
+};
+const response = await env.AGENT_RUNTIME.fetch("https://agent.internal/runs", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(invocation),
+});
+```
+
+| Private endpoint | Contract |
+| --- | --- |
+| `POST /runs` | Accepts the invocation; 202 for a pending job, 200 for a terminal duplicate. |
+| `POST /runs/status` | Accepts the full `identity` object; 200 with status and event history, 404 if missing/mismatched. |
+| `POST /runs/cancel` | Accepts the full `identity`; aborts a pending job and fences late results. Terminal jobs are unchanged. |
+| `POST /invoke` | Compatibility with the deployment router's private WorkerAdapter wire shape. Waits up to 20 seconds; on 200 returns the identity fields plus `output`. A 504 `run_pending` is not cancellation; use status to recover it. Prefer the async API for long work. |
+
+Request IDs must be unique within a tenant. During the 24-hour retention
+window an exact logical duplicate rejoins the same job; different input,
+routing identity or text under the same ID gets 409. Object key order in JSON
+does not matter. Once expired, the caller must not replay old IDs expecting
+deduplication. Use a new task ID to explicitly run again. State transitions
+are discoverable as queued, running, succeeded, failed or cancelled.
+
+The router PR is separate: configure its existing private WorkerAdapter
+binding key to point here and register matching identities in its registry.
+No existing router, Rust service or AaaS rollout is changed by this module.
+
+## Agent catalog and model providers
+
+- `demo.echo@1` with model ID `none`: deterministic offline sanity check.
+  Use synthetic, non-secret input; the output deliberately echoes it.
+- `example.meter-intent@1` with model alias `meter-default`: an example that
+  takes `{ "meters": [{ "id": "m1", "name": "Water" }] }`, runs the
+  allowlisted read-only `meter_context` tool over this snapshot and returns
+  a reading proposal or a clarification. An unknown meter cannot be
+  proposed. No changes are written to Flatly. This example does not import
+  Flatly's existing agent package or implement its full interface.
+
+To add another agent, register its `(id, version)` in `src/catalog.ts` with
+a validator, decision callback, allowlisted read-only handlers and final
+output validator. The runtime loop in `src/run.ts` does not need to
+change. Agent IDs, versions and model aliases are restricted by the installed code. Setup for
+the example offers two choices:
+
+1. Bind a private `MODEL_PROVIDER` Worker. It receives
+   `{ model, request, results }` at `POST /decide` and responds with
+   `{ kind: "tool", id, name: "meter_context" }` or
+   `{ kind: "final", output: proposal }`. Inspect the fixture in the test file for
+   the complete shape and tool-result round trip.
+2. Pin `OPENAI_MODEL` as an operator-owned Worker variable and configure
+   `OPENAI_API_KEY` as a Cloudflare secret. The adapter sends Chat
+   Completions to a fixed OpenAI endpoint. Select a model supporting JSON
+   mode and function tools; the wire format is covered by a mock, not a live
+   model test. The paid provider receives input text and, if requested by a
+   tool call, the meter snapshot. This is separate from ChatGPT/Codex login.
+
+## Execution and boundaries
+
+- Runs use alarms for bounded, sequential model/tool steps. Each completed
+  tool result is stored before the next model step; durable checkpoints
+  between steps can resume. A watchdog fails an interrupted in-flight
+  step rather than replaying a potentially paid model request. This is
+  intentionally not a guarantee of exactly-once external effects.
+- A cancellation fences the result even if an upstream call is already in
+  flight. Aborting the wait, or cancelling after a request has left the
+  Worker, cannot undo work already accepted by a provider.
+- The example is proposal-only. There is no generic shell, arbitrary HTTP,
+  untrusted script execution, tool URL, DB write or uploaded agent loader.
+  Callers own tenant-level authorization, quotas, consent, data selection,
+  and any approval/write workflow downstream.
+- Requests are capped at 48,000 bytes. Model steps, tool calls and response
+  sizes are bounded. Terminal jobs discard original input and tool context;
+  identity, request digest, event timestamps and final output are retained for
+  up to 24 hours, then the cleanup alarm deletes the record. The demo output
+  itself can contain the input. Raw upstream errors are not returned.
+- This is a bounded single-run profile, **not** a conformant Standard Agent
+  Specification 0.2.0 runtime. It does not yet support imported packages,
+  persistent multi-turn threads, client streaming, subagents, attachments,
+  approvals, effects or isolated `runCode`. Production deployment and live
+  provider credentials are not part of this change.
