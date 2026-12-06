@@ -1,0 +1,108 @@
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { Buffer } from "node:buffer";
+import type { Message, ScheduledEffect } from "@standardagents/spec";
+import type { CreateThreadInput, QueueEntry, ThreadRecord } from "./.engine/store.js";
+import { SqliteThreadFiles } from "./files";
+
+export class SqliteThreadStore {
+  readonly sql;
+  constructor(readonly storage: DurableObjectStorage, private readonly key: Buffer) {
+    this.sql = storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_files(id TEXT, path TEXT, record TEXT NOT NULL, PRIMARY KEY(id,path))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_file_parts(id TEXT,path TEXT,part INT,data BLOB NOT NULL,PRIMARY KEY(id,path,part))");
+  }
+  get<T>(id: string, kind: string, fallback: T): T {
+    const row = this.sql.exec<{ payload: string }>("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id, kind).toArray()[0];
+    if (!row) return fallback;
+    if (row.payload !== "chunks") return JSON.parse(row.payload) as T;
+    const parts = this.sql.exec<{ data: ArrayBuffer }>(
+      "SELECT data FROM sa_document_parts WHERE id=? AND kind=? ORDER BY part", id, kind,
+    ).toArray();
+    const text = new TextDecoder("utf8", { fatal: true, ignoreBOM: false });
+    return JSON.parse(parts.map(part => text.decode(part.data, { stream: true })).join("") + text.decode()) as T;
+  }
+  put(id: string, kind: string, value: unknown) {
+    const payload = JSON.stringify(value);
+    const bytes = new TextEncoder().encode(payload);
+    const chunk = 256 * 1024;
+    this.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM sa_document_parts WHERE id=? AND kind=?", id, kind);
+      if (bytes.length <= chunk) {
+        this.sql.exec("INSERT OR REPLACE INTO sa_documents VALUES(?,?,?)", id, kind, payload);
+        return;
+      }
+      this.sql.exec("INSERT OR REPLACE INTO sa_documents VALUES(?,?,?)", id, kind, "chunks");
+      for (let k = 0; k < bytes.length; k += chunk)
+        this.sql.exec("INSERT INTO sa_document_parts VALUES(?,?,?,?)", id, kind, k / chunk, bytes.slice(k, k + chunk).buffer);
+    });
+  }
+  create(input: CreateThreadInput): ThreadRecord {
+    const record: ThreadRecord = {
+      id: crypto.randomUUID(), agent_id: input.agentId, user_id: input.userId ?? null,
+      created_at: Date.now() * 1000, terminated: null,
+      status: { state: "idle", since: 0, reason: null }, arguments: input.arguments ?? {},
+      env: input.env ?? {}, envTypes: {}, children: [], parent_id: input.parentId ?? null,
+      owning_side: input.owningSide ?? null, relationship: input.relationship ?? null,
+      thread_name: input.threadName ?? null, blocking: input.blocking ?? false,
+    };
+    this.save(record);
+    return record;
+  }
+  save(record: ThreadRecord) {
+    const env = Object.fromEntries(Object.entries(record.env).map(([name, value]) => {
+      const iv = randomBytes(12);
+      const cipher = createCipheriv("aes-256-gcm", this.key, iv);
+      cipher.setAAD(Buffer.from(JSON.stringify([record.id, name])));
+      const payload = Buffer.concat([iv, cipher.update(value, "utf8"), cipher.final(), cipher.getAuthTag()]);
+      return [name, payload.toString("base64")];
+    }));
+    this.put(record.id, "thread", { ...record, env });
+  }
+  load(id: string): ThreadRecord | null {
+    const record = this.get<ThreadRecord | null>(id, "thread", null);
+    if (!record) return null;
+    record.env = Object.fromEntries(Object.entries(record.env).map(([name, value]) => {
+      const input = Buffer.from(value, "base64");
+      if (input.length < 28) throw Error("Invalid encrypted thread environment");
+      const decipher = createDecipheriv("aes-256-gcm", this.key, input.subarray(0, 12));
+      decipher.setAAD(Buffer.from(JSON.stringify([id, name])));
+      decipher.setAuthTag(input.subarray(-16));
+      return [name, Buffer.concat([decipher.update(input.subarray(12, -16)), decipher.final()]).toString("utf8")];
+    }));
+    return record;
+  }
+  list(): ThreadRecord[] {
+    return this.sql.exec<{ id: string }>("SELECT id FROM sa_documents WHERE kind='thread'")
+      .toArray().map(x => this.load(x.id)!).sort((a, b) => a.created_at - b.created_at);
+  }
+  loadMessages(id: string) { return this.get<Message[]>(id, "messages", []); }
+  saveMessages(id: string, messages: Message[]) { this.put(id, "messages", messages); }
+  loadQueue(id: string) { return this.get<QueueEntry[]>(id, "queue", []); }
+  saveQueue(id: string, queue: QueueEntry[]) { this.put(id, "queue", queue); }
+  loadEffects(id: string) { return this.get<ScheduledEffect[]>(id, "effects", []); }
+  saveEffects(id: string, effects: ScheduledEffect[]) { this.put(id, "effects", effects); }
+  loadKv(id: string): Record<string, unknown> {
+    return Object.assign(Object.create(null), this.get<Record<string, unknown>>(id, "kv", {}));
+  }
+  saveKv(id: string, kv: Record<string, unknown>) {
+    const encoder = new TextEncoder();
+    const entries = Object.entries(kv);
+    if (entries.length > 1024) throw Error("Thread KV 1024-key cap exceeded");
+    for (const [name, value] of entries) {
+      if (encoder.encode(name).length > 512) throw Error("Thread KV 512-byte key cap exceeded");
+      if (encoder.encode(JSON.stringify(value)).length > 64 * 1024) throw Error("Thread KV 64-KiB value cap exceeded");
+    }
+    if (encoder.encode(JSON.stringify(kv)).length > 1024 * 1024) throw Error("Thread KV 1-MiB store cap exceeded");
+    this.put(id, "kv", kv);
+  }
+  filesRoot(id: string) { return id; }
+  files(id: string) { return new SqliteThreadFiles(this, id); }
+  destroy(id: string) {
+    for (const child of this.load(id)?.children ?? []) this.destroy(child.reference);
+    this.storage.transactionSync(() => {
+      for (const table of ["sa_file_parts", "sa_files", "sa_document_parts", "sa_documents"]) this.sql.exec("DELETE FROM " + table + " WHERE id=?", id);
+    });
+  }
+}

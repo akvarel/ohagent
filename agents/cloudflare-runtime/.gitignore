@@ -3,3 +3,6 @@ node_modules/
 .wrangler/
 .dev.vars*
 .env*
+.engine/
+.private-flat/
+.private-flat-wrangler.jsonc

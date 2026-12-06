@@ -1,0 +1,133 @@
+import { mkdir, readFile, writeFile, copyFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+const require = createRequire(import.meta.url);
+const dist = dirname(require.resolve("@t-works/standardagents-runtime"));
+const out = new URL("../src/standard/.engine/", import.meta.url);
+await mkdir(out, { recursive: true });
+
+function replace(source, needle, value) {
+  if (source.split(needle).length !== 2) throw Error("Pinned runtime patch no longer matches: " + needle);
+  return source.replace(needle, value);
+}
+
+for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", "files", "util", "contract", "provider"]) {
+  const name = part + ".js";
+  const target = new URL(name, out);
+  if (part === "store") {
+    await writeFile(target, 'export { SqliteThreadStore as ThreadStore } from "../store.ts";\n');
+  } else if (part === "files") {
+    await writeFile(target, 'export {};\n');
+  } else {
+    let source = await readFile(join(dist, name), "utf8");
+    if (part === "thread") {
+      source = replace(source, 'import { ThreadFiles } from "./files.js";\n', "");
+      source = replace(source, "new ThreadFiles(runtime.store.filesRoot(data.id))",
+        "runtime.store.files(data.id)");
+      source = replace(source, "async persist(input) {", "async persist(input, acceptedId) {");
+      source = replace(source, "let message = {\n            id: newId(),", "let message = {\n            id: acceptedId ?? newId(),");
+      source = replace(source, "        this.messages.push(message);",
+        "        if (acceptedId) message.id = acceptedId;\n        this.messages.push(message);");
+      // A retry after persisting a queued message has the same message ID.
+      // Never clear messages before their durable writes have completed.
+      source = replace(source, `        this.store.saveQueue(this.data.id, []);
+        for (const entry of queue) {
+            if (entry.kind === 'message') {
+                const attachments = await this.materializeAttachments(entry.attachments ?? []);
+                await this.persist({
+                    role: entry.role,
+                    content: entry.content,
+                    silent: entry.silent,
+                    metadata: { ...entry.metadata, queued: undefined },
+                    attachments: attachments.length ? attachments : null,
+                });
+            }
+        }
+        return queue.filter((entry) => entry.kind === 'tool');`, `        for (const entry of queue) {
+            if (entry.kind === 'message' && !this.messages.some(message => message.id === entry.id)) {
+                const attachments = await this.materializeAttachments(entry.attachments ?? []);
+                await this.persist({
+                    role: entry.role,
+                    content: entry.content,
+                    silent: entry.silent,
+                    metadata: { ...entry.metadata, queued: undefined },
+                    attachments: attachments.length ? attachments : null,
+                }, entry.id);
+            }
+        }
+        const drained = new Set(queue.map(entry => entry.id));
+        this.store.saveQueue(this.data.id, this.store.loadQueue(this.data.id).filter(entry => !drained.has(entry.id)));
+        return queue.filter((entry) => entry.kind === 'tool');`);
+
+    }
+    if (part === "loader") {
+      const validation = source.indexOf("export function validateRegistry(");
+      if (validation < 0) throw Error("Missing registry validation");
+      source = `import { parseQualifiedName, validateAgentDefinition } from "@standardagents/spec";
+export const unqualify = name => parseQualifiedName(name)[1];
+const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached", "user_value_changed"]);
+` + source.slice(validation);
+    }
+    if (part === "runtime") {
+      // Upstream cache binds provider context to the first thread of each model.
+      // Scope it by thread so child runs do not inherit another thread's provider state.
+      source = replace(source, "this.providers.get(model.name)",
+        "this.providers.get(JSON.stringify([thread.threadId, model.name]))");
+      source = replace(source, "this.providers.set(model.name, provider)",
+        "this.providers.set(JSON.stringify([thread.threadId, model.name]), provider)");
+      source = 'import { AsyncLocalStorage } from "node:async_hooks";\n' + source;
+      source = replace(source, "toolCallStack = [];", "toolCaller = new AsyncLocalStorage();");
+      source = replace(source, "this.toolCallStack[this.toolCallStack.length - 1]", "this.toolCaller.getStore()");
+      source = replace(source, `this.toolCallStack.push({ uses: tool.uses });
+            try {
+                return normalizeToolResult(await tool.execute(thread, validated.value));
+            }
+            finally {
+                this.toolCallStack.pop();
+            }`, `return this.toolCaller.run({ uses: tool.uses },
+                async () => normalizeToolResult(await tool.execute(thread, validated.value)));`);
+
+    }
+    if (part === "sandbox") {
+      source = replace(source, "import { stripTypeScriptTypes } from 'node:module';",
+        'import { stripTypeScriptTypes, getQuickJS } from "../quickjs.ts";');
+      source = replace(source, "import { getQuickJS } from 'quickjs-emscripten';", "");
+      source = replace(source, "const engine = getQuickJS();", "const engine = { then(ok, fail) { return getQuickJS().then(ok, fail); } };");
+      source = replace(source, "setImmediate(resolve)", "setTimeout(resolve, 0)");
+      // Worker wall-clock time may remain constant during tight JS execution.
+      // Bound the guest using QuickJS interrupt checkpoints as well as a deadline.
+      source = replace(source, "const MEMORY_CEILING_BYTES = 32768 * 64 * 1024;",
+        "const MEMORY_CEILING_BYTES = 64 * 1024 * 1024;");
+      source = replace(source, "runtime.setMemoryLimit(memoryLimitBytes);", `runtime.setMemoryLimit(memoryLimitBytes);
+    let checkpoints = 0;
+    runtime.setInterruptHandler(() => {
+        if (handle.termination.requested) return true;
+        if (++checkpoints < 1000 && Date.now() - started < 2500) return false;
+        handle.terminate("Worker sandbox resource limit");
+        return true;
+    });
+    const watchdog = setTimeout(() => handle.terminate("Worker sandbox deadline"), 2500);`);
+      source = replace(source, "dropBridgedPromises(context);", "clearTimeout(watchdog);\n        dropBridgedPromises(context);");
+      source = replace(source, "const finishFailure = (dumped) => {", `const finishFailure = (dumped) => {
+        if (termination.requested)
+            return finish('terminated', { error: { name: 'Error', message: termination.reason ?? TERMINATED_BY_CALLER } });`);
+
+    }
+    if (part === "util") {
+      for (const prefix of ["import { mkdirSync", "import { dirname"]) {
+        const line = source.split("\n").find(x => x.startsWith(prefix));
+        if (!line) throw Error("Unexpected utility imports");
+        source = replace(source, line + "\n", "");
+      }
+      const from = source.indexOf("export function readJson(");
+      const to = source.indexOf("export function parseJson(");
+      if (from < 0 || to < from) throw Error("Unexpected utility boundary");
+      source = source.slice(0, from) + source.slice(to);
+    }
+    await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
+  }
+  await copyFile(join(dist, part + ".d.ts"), new URL(part + ".d.ts", out));
+}
+await copyFile(join(dist, "..", "LICENSE"), new URL("UPSTREAM-LICENSE", out));
+
+await copyFile(require.resolve("@jitl/quickjs-wasmfile-release-sync/wasm"), new URL("quickjs.wasm", out));

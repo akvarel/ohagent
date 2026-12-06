@@ -109,6 +109,12 @@ the example offers two choices:
    model test. The paid provider receives input text and, if requested by a
    tool call, the meter snapshot. This is separate from ChatGPT/Codex login.
 
+## Standard Agent Specification port (experimental)
+
+The [0.2.0 Workers port and compatibility checklist](STANDARD-COMPATIBILITY.md)
+documents the separate packed-agent host and workerd tests. It is not enabled
+by the standalone runner configuration or by the leased queue runner.
+
 ## Queue runner with an application-owned job ledger
 
 `src/leased/` is a separate, opt-in mode. An application that already owns the

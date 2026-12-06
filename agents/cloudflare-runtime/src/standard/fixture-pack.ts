@@ -1,0 +1,96 @@
+import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook } from "@standardagents/spec";
+import type { ProviderRequest, ProviderResponse, DecisionProviderFactory } from "@standardagents/spec";
+import { z } from "zod";
+import type { PackedModule } from "./registry";
+
+const agent = defineAgent({ name: "probe", description: "Synthetic proof of transport",
+  sideA: { prompt: "probe_prompt", maxSteps: 4, stopOnResponse: true,
+    subagents: [{ agent: "child_probe", as: "worker", maxInstances: 2, initUserMessageProperty: "task" }] }, sideB: { human: true } });
+const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler",
+  sideA: { handler: "mirror" }, sideB: { human: true } });
+const childAgent = defineAgent({ name: "child_probe", description: "Synthetic internal child",
+  sideA: { handler: "mirror" }, sideB: { human: true } });
+const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Synthetic probe",
+  prompt: "Deterministic standard agent fixture", model: "scripted", includeChat: true,
+  tools: ["arithmetic", "record", "recall", "schedule"], hooks: ["fixture_system"] });
+const model = defineModel({ name: "scripted", model: "scripted", provider: () => {
+  async function generate(req: ProviderRequest): Promise<ProviderResponse> {
+    const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    const last = req.messages.at(-1);
+    const system = req.messages.find(m => m.role === "system");
+    if (!JSON.stringify(system?.content).includes("/ fixture-hook")) throw new Error("Hook did not execute");
+    const input = last?.role === "user" ? JSON.stringify(last.content) : "";
+    const name = input.includes("loop-probe") || input.includes("arithmetic") ? "arithmetic"
+      : input.includes("spawn-child") ? "subagent_create"
+      : input.includes("recall") ? "recall" : input.includes("schedule") ? "schedule" : input.includes("record") ? "record" : "";
+    if (name) return { finishReason: "tool_calls", usage, content: null,
+      toolCalls: [{ id: crypto.randomUUID(), name, arguments: name === "subagent_create"
+        ? { agent: "worker", name: "fixture-child", arguments: { task: "child input" } }
+        : name === "arithmetic" ? { loop: input.includes("loop-probe") } : {} }] };
+    return { finishReason: "stop", usage, content: "fixture-ok" };
+  }
+  return { name: "Fixture", specificationVersion: "1", generate, async stream(request) {
+    const output = await generate(request);
+    return (async function* () {
+      if (output.content) yield { type: "content-delta" as const, delta: output.content };
+      yield { type: "content-done" as const };
+    })();
+  } };
+} });
+
+const arithmetic = defineTool({ description: "Run synthetic arithmetic in QuickJS", args: z.object({ loop: z.boolean().optional() }),
+  async execute(state, args) {
+    const output = await state.runCode(args.loop ? "while (true) {}" : "const x: number = 6; export default x * 7;");
+    return { status: "success", result: JSON.stringify(output) };
+  } });
+const record = defineTool({ description: "Store a value and attachment", args: z.object({}),
+  async execute(state) {
+    await state.setValue("fixture", 42);
+    await state.writeFile("/fixture.txt", "durable attachment", "text/plain");
+    return { status: "success", result: "recorded" };
+  } });
+const recall = defineTool({ description: "Read a persisted value and file", args: z.object({}),
+  async execute(state) {
+    const file = await state.readFile("/fixture.txt");
+    return { status: "success",
+      result: JSON.stringify({ value: await state.getValue("fixture"), file: file && new TextDecoder().decode(file) }) };
+  } });
+const schedule = defineTool({ description: "Schedule a fixture effect", args: z.object({}),
+  async execute(state) {
+    await state.scheduleEffect("tick", {}, 80);
+    return { status: "success", result: "scheduled" };
+  } });
+const decisionProvider = (() => ({
+  name: "fixture", kind: "decision", specificationVersion: "1",
+  async decide(req: { model: string }) {
+    return { model: req.model, answers: { yes: { type: "boolean", probability: 1 } },
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+  },
+})) as unknown as DecisionProviderFactory;
+const fixtureSystem = defineHook({
+  id: "fixture_system", hook: "after_system_message",
+  async execute(_state, systemMessage) { return systemMessage + " / fixture-hook"; },
+});
+const tick = defineEffect("Persist a fixture marker", z.object({}), async state => {
+  if (state.execution) throw new Error("Expected an idle thread");
+  const decision = await state.decide({ model: "scripted", context: "fixture", provider: decisionProvider,
+    questions: { yes: { type: "boolean", instructions: "Is this a fixture?" } } });
+  if (decision.answers.yes.probability !== 1) throw new Error("Fixture decision failed");
+  await state.setValue("effect", "executed");
+  await state.injectMessage({ role: "assistant", content: "effect-fired: idle decide returned 1" });
+});
+const mirror = defineHandler({ description: "Echo on handler-backed turns",
+  async execute(state, input) {
+    await state.injectMessage({ role: "assistant", content: "handler:" + (input.content ?? "") });
+  } });
+
+export const fixturePack: PackedModule = {
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe"], packedAt: 0 },
+  agents: { probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent },
+  prompts: { probe_prompt: async () => prompt },
+  models: { scripted: async () => model },
+  tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule },
+  hooks: { fixture_system: async () => fixtureSystem },
+  handlers: { mirror: async () => mirror },
+  effects: { tick: async () => tick },
+};
