@@ -1,16 +1,19 @@
+import { parseQualifiedName, SPEC_VERSION } from "@standardagents/spec";
+import type { PackageSignature, ParentHookRequirement } from "@standardagents/spec";
 import { hasErrors, validateRegistry } from "./.engine/loader.js";
-import type { Registry } from "./.engine/loader.js";
+import type { AnyHook, Registry } from "./.engine/loader.js";
 
 const CATEGORIES = ["agents", "prompts", "tools", "models", "hooks", "handlers", "effects"] as const;
 type Loader = () => Promise<unknown>;
 export type PackedModule = Partial<Record<typeof CATEGORIES[number], Record<string, Loader>>> & {
-  __meta: { packageId: string; version: string; entryAgents: string[]; packedAt: number };
+  __meta: { packageId: string; version: string; entryAgents: string[]; packedAt: number; parentHooks?: Record<string, ParentHookRequirement[]> };
 };
 const definitionName = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
 const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
-export async function registerPacked(pack: PackedModule) {
+async function loadPacked(pack: PackedModule) {
   const { packageId, version, entryAgents, packedAt } = pack.__meta;
+  if (SPEC_VERSION !== "0.2.0") throw Error("Unexpected Standard Agent SDK spec version");
   if (!packageName.test(packageId) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version) ||
       !Number.isSafeInteger(packedAt) || !Array.isArray(entryAgents) || entryAgents.length === 0)
     throw Error("Invalid packed agent metadata");
@@ -27,13 +30,95 @@ export async function registerPacked(pack: PackedModule) {
         const d = definition as { name?: unknown; id?: unknown };
         if ((kind === "hooks" ? d.id : d.name) !== name) throw Error("Packed definition name mismatch");
       }
-      (registry[kind] as Map<string, unknown>).set(name, definition);
+      const signature: PackageSignature = { packageId, version, source: "local", packedAt };
+      const decorated = Array.isArray(definition)
+        ? Object.assign([...definition], definition, { __package: signature })
+        : Object.assign(Object.create(Object.getPrototypeOf(definition)), definition, { __package: signature });
+      (registry[kind] as Map<string, unknown>).set(name, decorated);
       registry.sources[kind + ":" + name] = packageId + "/" + name;
     }
   }
   if (new Set(entryAgents).size !== entryAgents.length ||
     entryAgents.some(name => !registry.agents.has(name))) throw Error("Invalid packed entry agents");
-  const issues = validateRegistry(registry);
-  if (hasErrors(issues)) throw Error("Invalid packed agent registry: " + JSON.stringify(issues));
+  function declaration(x: readonly ParentHookRequirement[]) {
+    return JSON.stringify(x.map(item => [item.hook, item.stage ?? "after_parent", item.reason]));
+  }
+  for (const name of entryAgents) {
+    const actual = registry.agents.get(name)?.parentHooks ?? [];
+    const disclosed = pack.__meta.parentHooks?.[name] ?? [];
+    if (declaration(actual) !== declaration(disclosed))
+      throw Error("Packed parent-hook declarations do not match");
+  }
+  for (const name of Object.keys(pack.__meta.parentHooks ?? {})) {
+    if (!entryAgents.includes(name)) throw Error("Parent-hook metadata names a private agent");
+  }
   return { registry, packageId, version, entryAgents: new Set(entryAgents) };
+}
+
+type Installed = Awaited<ReturnType<typeof loadPacked>>;
+type Category = typeof CATEGORIES[number];
+type Scope = Registry & { scopeForAgent(name: string): Scope; qualify(name: string): string };
+
+class Lookup<T> extends Map<string, T> {
+  constructor(values: Iterable<readonly [string, T]>, private readonly resolve: (name: string) => T | undefined) {
+    super(values);
+  }
+  override get(key: string) { return this.resolve(key); }
+  override has(key: string) { return this.get(key) !== undefined; }
+}
+
+export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
+  wrapHooks?: (packageId: string, hook: AnyHook) => AnyHook) {
+  const installed = new Map<string, Installed>();
+  for (const [id, pack] of packs) {
+    const project = await loadPacked(pack);
+    if (id !== project.packageId || installed.has(id)) throw Error("Packed package identity mismatch");
+    if (wrapHooks) for (const [name, hook] of project.registry.hooks) {
+      project.registry.hooks.set(name, wrapHooks(id, hook));
+    }
+    installed.set(id, project);
+  }
+  const views = new Map<string, Scope>();
+  function scope(id: string): Scope {
+    const previous = views.get(id);
+    if (previous) return previous;
+    const project = installed.get(id);
+    if (!project) throw Error("Package namespace not installed");
+    const view = {
+      sources: project.registry.sources,
+      qualify(ref: string) { const [explicit, short] = parseQualifiedName(ref); return (explicit ?? id) + "/" + short; },
+      scopeForAgent(ref: string) {
+        if (!view.agents.has(ref)) throw Error("Agent is not visible from this package");
+        const [explicit] = parseQualifiedName(ref);
+        return scope(explicit ?? id);
+      },
+    } as Scope;
+    for (const kind of CATEGORIES) {
+      const current = project.registry[kind] as Map<string, unknown>;
+      // Iteration intentionally exposes only this package's definitions to the
+      // loader's per-package validation. Foreign entry lookup uses qualified IDs.
+      (view as unknown as Record<Category, Map<string, unknown>>)[kind] =
+        new Lookup(current, name => {
+          const [explicit, short] = parseQualifiedName(name);
+          if (!explicit || explicit === id) return current.get(short);
+          const target = installed.get(explicit);
+          if (kind !== "agents" || !target?.entryAgents.has(short)) return undefined;
+          return target.registry.agents.get(short);
+        });
+    }
+    views.set(id, view);
+    return view;
+  }
+  for (const id of installed.keys()) {
+    const issues = validateRegistry(scope(id));
+    if (hasErrors(issues)) throw Error("Invalid packed agent registry: " + JSON.stringify(issues));
+  }
+  return { installed, scope,
+    versions: () => [...installed.values()].map(({ packageId, version }) => [packageId, version]).sort((a,b) => a[0]!.localeCompare(b[0]!)),
+  };
+}
+
+export async function registerPacked(pack: PackedModule) {
+  const catalog = await registerCatalog(new Map([[pack.__meta.packageId, pack]]));
+  return { ...catalog.installed.get(pack.__meta.packageId)!, registry: catalog.scope(pack.__meta.packageId) };
 }

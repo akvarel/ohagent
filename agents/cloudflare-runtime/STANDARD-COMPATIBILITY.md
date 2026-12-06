@@ -17,9 +17,13 @@ evidence, not a proof of the Workers port or a certification suite.
   executable package at request time.
 - The caller is a trusted service binding. Only it can resolve tenant and root
   tree. Never expose the sample Worker or forward a caller-supplied tenant.
-  A SQLite-backed Durable Object owns a root thread and its children. The
-  experimental host has one packed namespace per tree; it does not yet support
-  cross-package composition.
+  A SQLite-backed Durable Object owns a root thread and its children. Each
+  thread stores the qualified identity of its executing agent. Trusted packages
+  installed in the Worker have separate registries: a foreign entry agent
+  can be composed by qualified name, but foreign tools, prompts, models,
+  effects and non-entry agents do not resolve. Required parent hooks are
+  verified against package metadata and run in the declaring package's
+  namespace while operating on the parent thread.
 - The supported core includes prompt/handler/human sides, tools and hooks
   from the reused engine, persisted messages and tool results, thread KV,
   copied file bytes, child threads, effects triggered by alarms, and
@@ -54,14 +58,19 @@ deterministic prompt/tool round trip and system-message hook, real
 TypeScript execution in QuickJS, interrupted synchronous code, durable KV and
 attachments after workerd restart, handler restart and ordered accepted
 messages, isolated tenant lookups, an internal subagent and recursive
-termination, and deferred effects with decision inference outside a turn.
+termination, deferred effects with decision inference outside a turn,
+and cross-package child composition with colliding local definition names.
+The cross-package tests include the required parent hook, refusal to resolve
+foreign private definitions, recovery of the child's namespace after workerd
+restart, and a cross-package handoff that keeps a single thread and avoids
+colliding tool and provider names.
 They make no external model or provider calls.
 
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
-| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Qualified multi-package visibility, metadata/signature parity, packed endpoint routing and parent-hook imports across installed packages. Current loader keeps distinct trees, not a composable multi-package registry. |
+| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility and required parent hooks are covered. Remaining: unpacked/global definitions and discovery, additional package manifest validation and packed endpoint routing. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | Fault injection across queue drain, handler delivery, tool checkpoints, effects and eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped bootstrap, parent/child attachment transfer in both directions. Check prompt and handoff tools, not just function tools. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Mount package-defined endpoints at rest with access policy and route precedence. Not implemented. |

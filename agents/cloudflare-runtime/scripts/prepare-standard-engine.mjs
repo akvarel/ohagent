@@ -1,3 +1,4 @@
+import { namespacePatch } from "./namespace-patch.mjs";
 import { mkdir, readFile, writeFile, copyFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -72,9 +73,9 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       // Upstream cache binds provider context to the first thread of each model.
       // Scope it by thread so child runs do not inherit another thread's provider state.
       source = replace(source, "this.providers.get(model.name)",
-        "this.providers.get(JSON.stringify([thread.threadId, model.name]))");
+        "this.providers.get(JSON.stringify([thread.threadId, this.registry.qualify(model.name)]))");
       source = replace(source, "this.providers.set(model.name, provider)",
-        "this.providers.set(JSON.stringify([thread.threadId, model.name]), provider)");
+        "this.providers.set(JSON.stringify([thread.threadId, this.registry.qualify(model.name)]), provider)");
       source = 'import { AsyncLocalStorage } from "node:async_hooks";\n' + source;
       source = replace(source, "toolCallStack = [];", "toolCaller = new AsyncLocalStorage();");
       source = replace(source, "this.toolCallStack[this.toolCallStack.length - 1]", "this.toolCaller.getStore()");
@@ -124,6 +125,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       if (from < 0 || to < from) throw Error("Unexpected utility boundary");
       source = source.slice(0, from) + source.slice(to);
     }
+    source = namespacePatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   await copyFile(join(dist, part + ".d.ts"), new URL(part + ".d.ts", out));

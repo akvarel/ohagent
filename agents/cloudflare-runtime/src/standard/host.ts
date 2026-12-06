@@ -1,10 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { parseQualifiedName } from "@standardagents/spec";
 import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { HttpError, handle, json, parse, readJson } from "../contracts";
 import { Runtime } from "./.engine/runtime.js";
-import type { ThreadStore } from "./.engine/store.js";
-import { registerPacked } from "./registry";
+import type { RuntimeOptions } from "./.engine/runtime.js";
+import type { Thread } from "./.engine/thread.js";
+import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
+import { registerCatalog } from "./registry";
 import type { PackedModule } from "./registry";
 import { SqliteThreadStore } from "./store";
 
@@ -25,8 +29,32 @@ function decodeKey(value: unknown) {
   return Buffer.from(value, "hex");
 }
 
+type Catalog = Awaited<ReturnType<typeof registerCatalog>>;
 class CloudRuntime extends Runtime {
-  // Durable Objects own wake scheduling, not request-bound setTimeout handles.
+  constructor(options: RuntimeOptions, private readonly catalog: Catalog,
+    private readonly rootPackage: string, private readonly namespace: AsyncLocalStorage<string>) {
+    super(options);
+    Object.defineProperty(this, "registry", {
+      get: () => catalog.scope(namespace.getStore() ?? rootPackage),
+    });
+  }
+  private packageOf(ref: string) { return parseQualifiedName(ref)[0] ?? this.rootPackage; }
+  registryFor(ref: string) { return this.catalog.scope(this.packageOf(ref)); }
+  override createThread(input: CreateThreadInput): Promise<Thread> {
+    return this.namespace.run(this.packageOf(input.agentId), () => super.createThread(input));
+  }
+  override start(thread: Thread, side: "a" | "b" = "a") {
+    return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.start(thread, side));
+  }
+  override runEffect(threadId: string, effectId: string) {
+    const row = this.store.load(threadId);
+    // Qualified scheduled effects keep their originating package even if a
+    // supported cross-package handoff changed the agent on the thread.
+    const effect = this.store.loadEffects(threadId).find(e => e.id === effectId);
+    const origin = effect ? parseQualifiedName(effect.name)[0] : undefined;
+    return this.namespace.run(origin ?? this.packageOf(row?.agent_id ?? ""),
+      () => super.runEffect(threadId, effectId));
+  }
   override scheduleEffect() {}
 }
 
@@ -35,7 +63,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
   class StandardTree extends DurableObject<StandardEnv> {
     #store: SqliteThreadStore;
     #active: Promise<void> | undefined;
-    #project: ReturnType<typeof registerPacked> | undefined;
+    #catalog: ReturnType<typeof registerCatalog> | undefined;
+    #namespace = new AsyncLocalStorage<string>();
     #runtime: CloudRuntime | undefined;
 
     constructor(ctx: DurableObjectState, env: StandardEnv) {
@@ -48,10 +77,21 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       if (!pack || pack.__meta.packageId !== packageId) throw new HttpError(404, "package_not_installed");
       const expected = this.#store.get<string | null>("", "package", null);
       if (expected && expected !== packageId + "@" + pack.__meta.version) throw new HttpError(409, "package_version_conflict");
-      this.#project ??= registerPacked(pack).catch(error => { this.#project = undefined; throw error; });
-      const installed = await this.#project;
-      if (installed.packageId !== packageId) throw new HttpError(409, "package_version_conflict");
-      return installed;
+      this.#catalog ??= registerCatalog(packages, (origin, hook) => ({
+        ...hook, execute: (...args: Parameters<typeof hook.execute>) =>
+          this.#namespace.run(origin, () => hook.execute(...args)),
+      })).catch(error => { this.#catalog = undefined; throw error; });
+      const catalog = await this.#catalog;
+      const versions = catalog.versions();
+      const checkpoint = this.#store.get<unknown | null>("", "package_versions", null);
+      if (checkpoint && JSON.stringify(checkpoint) !== JSON.stringify(versions))
+        throw new HttpError(409, "package_version_conflict");
+      return { catalog, project: catalog.installed.get(packageId)! };
+    }
+    #createRuntime(catalog: Catalog, packageId: string) {
+      return new CloudRuntime({ registry: catalog.scope(packageId),
+        store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0 },
+        catalog, packageId, this.#namespace);
     }
 
     #kick() {
@@ -68,9 +108,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const full = this.#store.get<string | null>("", "package", null);
       if (!full) { await this.ctx.storage.deleteAlarm(); return; }
       const packageId = full.slice(0, full.lastIndexOf("@"));
-      const project = await this.#getProject(packageId);
-      this.#runtime ??= new CloudRuntime({ registry: project.registry,
-        store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0 });
+      const { catalog } = await this.#getProject(packageId);
+      this.#runtime ??= this.#createRuntime(catalog, packageId);
       const runtime = this.#runtime;
       for (const row of this.#store.list()) {
         if (row.terminated) continue;
@@ -108,18 +147,21 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         if (path === "/threads/create") {
           const value = parse(create, raw);
           return this.ctx.blockConcurrencyWhile(() => handle(async () => {
-            const project = await this.#getProject(value.package);
+            const { catalog, project } = await this.#getProject(value.package);
+            const qualified = value.package + "/" + value.agent;
             if (!project.entryAgents.has(value.agent)) throw new HttpError(404, "not_an_entry_agent");
             const existing = this.#store.get<string | null>("", "root", null);
             if (existing) {
               const root = this.#store.load(existing);
-              if (!root || root.agent_id !== value.agent) throw new HttpError(409, "thread_conflict");
+              const createdWith = this.#store.get<string>("", "root_agent", root?.agent_id ?? "");
+              if (!root || (createdWith !== qualified && createdWith !== value.agent)) throw new HttpError(409, "thread_conflict");
               return json({ thread: existing, package: project.packageId, version: project.version });
             }
             this.#store.put("", "package", project.packageId + "@" + project.version);
-            this.#runtime ??= new CloudRuntime({ registry: project.registry,
-              store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0 });
-            const thread = await this.#runtime.createThread({ agentId: value.agent });
+            this.#store.put("", "package_versions", catalog.versions());
+            this.#runtime ??= this.#createRuntime(catalog, value.package);
+            const thread = await this.#runtime.createThread({ agentId: qualified });
+            this.#store.put("", "root_agent", qualified);
             this.#store.put("", "root", thread.threadId);
             this.#kick();
             return json({ thread: thread.threadId, package: project.packageId, version: project.version }, 201);
@@ -150,9 +192,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         if (path === "/threads/terminate") {
           const full = this.#store.get<string>("", "package", "");
           if (!full) throw new HttpError(404, "thread_not_found");
-          const project = await this.#getProject(full.slice(0, full.lastIndexOf("@")));
-          this.#runtime ??= new CloudRuntime({ registry: project.registry, store: this.#store as unknown as ThreadStore,
-            instanceEnv: key => envLookup(this.env, key), providerRetries: 0 });
+          const packageId = full.slice(0, full.lastIndexOf("@"));
+          const { catalog } = await this.#getProject(packageId);
+          this.#runtime ??= this.#createRuntime(catalog, packageId);
           await this.#runtime.threadFor(record).terminate();
           return json({ terminated: true });
         }

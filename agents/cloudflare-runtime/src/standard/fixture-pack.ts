@@ -5,14 +5,17 @@ import type { PackedModule } from "./registry";
 
 const agent = defineAgent({ name: "probe", description: "Synthetic proof of transport",
   sideA: { prompt: "probe_prompt", maxSteps: 4, stopOnResponse: true,
-    subagents: [{ agent: "child_probe", as: "worker", maxInstances: 2, initUserMessageProperty: "task" }] }, sideB: { human: true } });
+    subagents: [
+      { agent: "child_probe", as: "worker", maxInstances: 2, initUserMessageProperty: "task" },
+      { agent: "@fixtures/secondary/probe", as: "foreign_worker", maxInstances: 1, initUserMessageProperty: "task" },
+    ] }, sideB: { human: true } });
 const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler",
   sideA: { handler: "mirror" }, sideB: { human: true } });
 const childAgent = defineAgent({ name: "child_probe", description: "Synthetic internal child",
   sideA: { handler: "mirror" }, sideB: { human: true } });
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Synthetic probe",
   prompt: "Deterministic standard agent fixture", model: "scripted", includeChat: true,
-  tools: ["arithmetic", "record", "recall", "schedule"], hooks: ["fixture_system"] });
+  tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe"], hooks: ["fixture_system"] });
 const model = defineModel({ name: "scripted", model: "scripted", provider: () => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -20,12 +23,19 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: () =>
     const system = req.messages.find(m => m.role === "system");
     if (!JSON.stringify(system?.content).includes("/ fixture-hook")) throw new Error("Hook did not execute");
     const input = last?.role === "user" ? JSON.stringify(last.content) : "";
-    const name = input.includes("loop-probe") || input.includes("arithmetic") ? "arithmetic"
-      : input.includes("spawn-child") ? "subagent_create"
+    if (!JSON.stringify(system?.content).includes("/ foreign-hook-verified")) throw Error("Required parent hook missing");
+    const namedTools = (req.tools ?? []).map(t => (t as unknown as { function: { name: string } }).function.name);
+    const foreignAlias = namedTools.find(t => t.startsWith("packed_probe_"));
+    if (!foreignAlias || !namedTools.includes("probe")) throw Error("Tool alias collision");
+    const foreign = input.includes("spawn-foreign");
+    const name = input.includes("handoff-foreign") ? foreignAlias
+      : input.includes("loop-probe") || input.includes("arithmetic") ? "arithmetic"
+      : (foreign || input.includes("spawn-child")) ? "subagent_create"
+      : input.includes("check-scope") ? "scope_probe"
       : input.includes("recall") ? "recall" : input.includes("schedule") ? "schedule" : input.includes("record") ? "record" : "";
     if (name) return { finishReason: "tool_calls", usage, content: null,
       toolCalls: [{ id: crypto.randomUUID(), name, arguments: name === "subagent_create"
-        ? { agent: "worker", name: "fixture-child", arguments: { task: "child input" } }
+        ? { agent: foreign ? "foreign_worker" : "worker", name: foreign ? "foreign-child" : "fixture-child", arguments: { task: "child input" } }
         : name === "arithmetic" ? { loop: input.includes("loop-probe") } : {} }] };
     return { finishReason: "stop", usage, content: "fixture-ok" };
   }
@@ -54,6 +64,22 @@ const recall = defineTool({ description: "Read a persisted value and file", args
     const file = await state.readFile("/fixture.txt");
     return { status: "success",
       result: JSON.stringify({ value: await state.getValue("fixture"), file: file && new TextDecoder().decode(file) }) };
+  } });
+const probeTool = defineTool({ description: "Local tool whose name matches a foreign agent", args: z.object({}),
+  async execute() { return { status: "success", result: "local-probe" }; } });
+const scopeProbe = defineTool({ description: "Verify foreign internals are not visible", args: z.object({}),
+  async execute(state) {
+    let hidden = 0;
+    for (const ref of ["@fixtures/secondary/private_probe", "other-unknown/probe"]) {
+      try { await state.loadAgent(ref); } catch { hidden++; }
+    }
+    try { await state.loadPrompt("@fixtures/secondary/probe_prompt"); } catch { hidden++; }
+    try { await state.scheduleEffect("@fixtures/secondary/private_effect", {}, 0); } catch { hidden++; }
+    const visible = await state.loadAgent("@fixtures/secondary/probe");
+    const foreignTool = await state.invokeTool("@fixtures/secondary/record", {});
+    return { status: "success", result: JSON.stringify({
+      hidden, visible: (visible as { name?: unknown }).name, foreignTool: foreignTool.status,
+    }) };
   } });
 const schedule = defineTool({ description: "Schedule a fixture effect", args: z.object({}),
   async execute(state) {
@@ -89,7 +115,7 @@ export const fixturePack: PackedModule = {
   agents: { probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent },
   prompts: { probe_prompt: async () => prompt },
   models: { scripted: async () => model },
-  tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule },
+  tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool },
   hooks: { fixture_system: async () => fixtureSystem },
   handlers: { mirror: async () => mirror },
   effects: { tick: async () => tick },

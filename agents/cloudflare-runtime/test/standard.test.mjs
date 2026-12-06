@@ -134,3 +134,40 @@ test("accepted handler messages retain their IDs and are delivered once, in pers
   assert.deepEqual(done.messages.filter(m => m.role === "assistant").map(m => m.content),
     ["handler:ordered one", "handler:ordered two"]);
 });
+
+test("foreign entry agent resolves its own colliding model, prompt and private tool", async () => {
+  const parent = await make();
+  const actual = await turn(parent, "spawn-foreign", body => body.children.some(c => c.threadName === "foreign-child"));
+  const child = actual.children.find(c => c.threadName === "foreign-child");
+  const ref = { ...parent, thread: child.reference };
+  const childState = await waitFor(ref, hasText("secondary-ok"));
+  assert(hasText("recorded-in-secondary")(childState));
+  assert.equal((await post("/threads/status", { ...ref, tenant: "another" })).status, 404);
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(ref, "continue after restart", body =>
+    body.messages.filter(m => m.content === "secondary-ok").length === 2);
+  assert.equal(resumed.messages.filter(m => m.content === "recorded-in-secondary").length, 2);
+});
+
+test("qualified lookups expose foreign entry agents, not private agents, prompts or tools", async () => {
+  const parent = await make();
+  const result = await turn(parent, "check-scope", hasText("fixture-ok"));
+  const scope = result.messages.find(m => m.role === "tool" && m.name === "scope_probe");
+  assert(scope, JSON.stringify(result));
+  assert.deepEqual(JSON.parse(scope.content), { hidden: 4, visible: "probe", foreignTool: "error" });
+});
+
+
+test("cross-package handoff uses a unique tool alias and keeps the original thread", async () => {
+  const parent = await make();
+  const handoff = await turn(parent, "handoff-foreign", hasText("Handed off to probe"));
+  const call = handoff.messages.find(m => m.role === "tool");
+  assert.match(call.name, /^packed_probe_[a-f0-9]{16}$/);
+  const resumed = await turn(parent, "continue after handoff", hasText("secondary-ok"));
+  assert(hasText("recorded-in-secondary")(resumed));
+  const createdAgain = await post("/threads/create", {
+    tenant: parent.tenant, tree: parent.tree, package: "ohagent-standard-fixture", agent: "probe",
+  });
+  assert.equal(createdAgain.body.thread, parent.thread);
+});
