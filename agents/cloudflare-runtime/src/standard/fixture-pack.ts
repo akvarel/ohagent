@@ -1,4 +1,4 @@
-import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook } from "@standardagents/spec";
+import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook, defineThreadEndpoint, defineController } from "@standardagents/spec";
 import type { ProviderRequest, ProviderResponse, DecisionProviderFactory } from "@standardagents/spec";
 import { z } from "zod";
 import type { PackedModule } from "./registry";
@@ -107,6 +107,10 @@ const tick = defineEffect("Persist a fixture marker", z.object({}), async state 
 });
 const mirror = defineHandler({ description: "Echo on handler-backed turns",
   async execute(state, input) {
+    if (input.content === "active-endpoint-probe") {
+      await state.setValue("activeStarted", true);
+      await new Promise(resolve => setTimeout(resolve, 750));
+    }
     await state.injectMessage({ role: "assistant", content: "handler:" + (input.content ?? "") });
   } });
 
@@ -119,4 +123,23 @@ export const fixturePack: PackedModule = {
   hooks: { fixture_system: async () => fixtureSystem },
   handlers: { mirror: async () => mirror },
   effects: { tick: async () => tick },
+  threadEndpoints: {
+    index: async () => defineThreadEndpoint((_req, state, _params, auth) =>
+      Response.json({ id: state.threadId, auth, execution: state.execution }), { access: "public" }),
+    "files/current.GET": async () => defineThreadEndpoint(async (_req, state, _params, auth) =>
+      Response.json({ route: "static", auth, total: (await state.getMessages()).total })),
+    "files/[id].get": async () => defineThreadEndpoint((_req, _state, params) =>
+      Response.json({ route: "dynamic", value: params.id })),
+    "files/[*].get": async () => defineThreadEndpoint((_req, _state, params) =>
+      Response.json({ route: "catch-all", value: params["*"] })),
+    "admin/sync.post": async () => defineThreadEndpoint(async (req, state) => {
+      const body = await req.json();
+      await state.setValue("endpoint-payload", body);
+      return Response.json({ body, atRest: state.execution === null, started: await state.getValue("activeStarted"),
+        code: await state.runCode("export default (20 as number) + 22"), query: new URL(req.url).search });
+    }),
+    "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "controller.patch": async () => defineController(({ caller, env }) => ({ caller, env })),
+  },
 };

@@ -171,3 +171,83 @@ test("cross-package handoff uses a unique tool alias and keeps the original thre
   });
   assert.equal(createdAgain.body.thread, parent.thread);
 });
+
+async function endpoint(id, path, { token, method = "GET", data, headers = {} } = {}) {
+  const request = await mf.dispatchFetch("http://runtime/standard/threads/" +
+    (id.thread ? id.thread + path : path), {
+    method,
+    headers: {
+      "x-fixture-tree": id.tree,
+      "x-fixture-tenant": id.tenant,
+      ...(token ? { authorization: "Bearer " + token } : {}),
+      ...headers,
+    },
+    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+  });
+  return { status: request.status, body: await request.json() };
+}
+
+test("packed endpoint auth resolves public callers and gates authenticated handlers", async () => {
+  const id = await make("handler_probe");
+  const anonymous = await endpoint(id, "", { token: "wrong", headers: { "x-caller": "owner" } });
+  assert.equal(anonymous.status, 200);
+  assert.deepEqual(anonymous.body, { id: id.thread, auth: { caller: null, threadAccess: false }, execution: null });
+  const denied = await endpoint(id, "/", { token: "fixture-visitor" });
+  assert.deepEqual(denied.body.auth, { caller: { id: "visitor", username: "visitor", role: "fixture" }, threadAccess: false });
+  const allowed = await endpoint(id, "/", { token: "fixture-owner" });
+  assert.equal(allowed.body.auth.threadAccess, true);
+  assert.equal(allowed.body.auth.caller.id, "owner");
+  assert.equal(allowed.body.auth.caller.credential, undefined);
+  assert.equal((await endpoint(id, "/files/current")).status, 401);
+  assert.equal((await endpoint(id, "/files/current", { token: "fixture-visitor" })).status, 403);
+  const deniedWrite = await endpoint(id, "/admin/sync", { token: "fixture-visitor", method: "POST", data: { forbidden: true } });
+  assert.equal(deniedWrite.status, 403);
+  assert.deepEqual((await endpoint(id, "/admin/payload", { token: "fixture-owner" })).body, { payload: null });
+  const own = await endpoint(id, "/files/current", { token: "fixture-owner" });
+  assert.equal(own.status, 200);
+  assert.equal(own.body.route, "static");
+  const otherTenant = await endpoint({ ...id, tenant: "tenant-2" }, "/", { token: "fixture-owner" });
+  assert.equal(otherTenant.status, 404);
+  assert.equal(otherTenant.body.error.code, "thread_not_found");
+});
+
+test("packed endpoint precedence, method suffixes, parameters, and standard errors", async () => {
+  const id = await make();
+  const auth = { token: "fixture-owner" };
+  assert.deepEqual((await endpoint(id, "/files/%67reen", auth)).body, { route: "dynamic", value: "green" });
+  assert.deepEqual((await endpoint(id, "/files/green/blue", auth)).body, { route: "catch-all", value: "green/blue" });
+  assert.deepEqual((await endpoint(id, "/files/", auth)).body, { route: "catch-all", value: "" });
+  assert.equal((await endpoint(id, "/files/a%2Fb", auth)).status, 404);
+  assert.equal((await endpoint(id, "/files/%ZZ", auth)).status, 404);
+  const miss = await endpoint(id, "/admin/sync", auth); // wrong method
+  assert.equal(miss.status, 404);
+  assert.deepEqual(Object.keys(miss.body.error).sort(), ["code", "message"]);
+  const noId = await endpoint({ tenant: id.tenant, tree: id.tree }, "", auth);
+  assert.equal(noId.status, 400);
+  assert.equal(noId.body.error.code, "missing_thread_id");
+  const controller = await endpoint(id, "/controller", { ...auth, method: "PATCH" });
+  assert.deepEqual(controller.body, { caller: { id: "owner", username: "owner", role: "fixture" }, env: {} });
+  const foreign = await endpoint(id, "/foreign", auth);
+  assert.deepEqual(foreign.body, { model: "secondary-model", thread: id.thread });
+});
+
+test("packed handlers receive the original request and at-rest state during an active turn", async () => {
+  const id = await make("handler_probe");
+  assert.equal((await post("/threads/message", { ...id, content: "active-endpoint-probe" })).status, 202);
+  await waitFor(id, state => state.status.state === "running");
+  const result = await endpoint(id, "/admin/sync?case=in-flight", {
+    token: "fixture-owner", method: "POST", data: { value: 17 },
+  });
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.equal(result.body.started, true);
+  assert.equal(result.body.atRest, true);
+  assert.equal(result.body.code.status, "success");
+  assert.equal(result.body.code.value ?? result.body.code.result, 42);
+  assert.equal(result.body.query, "?case=in-flight");
+  assert.deepEqual(result.body.body, { value: 17 });
+  await waitFor(id, hasText("handler:active-endpoint-probe"));
+  await mf.dispose();
+  mf = await start(dir);
+  const restored = await endpoint(id, "/admin/payload", { token: "fixture-owner" });
+  assert.deepEqual(restored.body, { payload: { value: 17 } });
+});

@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ThreadEndpointAuth, ThreadState, ThreadUser } from "@standardagents/spec";
 import { parseQualifiedName } from "@standardagents/spec";
 import { Buffer } from "node:buffer";
 import { z } from "zod";
@@ -11,6 +12,18 @@ import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
 import { registerCatalog } from "./registry";
 import type { PackedModule } from "./registry";
 import { SqliteThreadStore } from "./store";
+import { endpointCaller, endpointError, invokeEndpoint, parseEndpointPath, registerEndpoints } from "./endpoints";
+
+export interface StandardEndpointIngress {
+  prefix?: string;
+  // These callbacks are a trusted application boundary. The location must
+  // come from an application-owned directory, not an unverified tenant header.
+  locate(req: Request, env: StandardEnv, thread: string): Promise<{ tenant: string; tree: string } | null>;
+  authenticate(req: Request, env: StandardEnv): Promise<ThreadUser | null>;
+  // Evaluated against resolved canonical location and thread, never just a role string.
+  canAccess(caller: ThreadUser, location: { tenant: string; tree: string }, thread: string,
+    env: StandardEnv): boolean | Promise<boolean>;
+}
 
 export interface StandardEnv {
   STANDARD_TREES: DurableObjectNamespace;
@@ -44,7 +57,7 @@ class CloudRuntime extends Runtime {
     return this.namespace.run(this.packageOf(input.agentId), () => super.createThread(input));
   }
   override start(thread: Thread, side: "a" | "b" = "a") {
-    return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.start(thread, side));
+    return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.start(this.threadFor(thread.data), side));
   }
   override runEffect(threadId: string, effectId: string) {
     const row = this.store.load(threadId);
@@ -59,7 +72,11 @@ class CloudRuntime extends Runtime {
 }
 
 export function standardHost(packages: ReadonlyMap<string, PackedModule>,
-  envLookup: (env: StandardEnv, name: string) => string | undefined = () => undefined) {
+  envLookup: (env: StandardEnv, name: string) => string | undefined = () => undefined,
+  ingress?: StandardEndpointIngress) {
+  const prefix = ingress?.prefix ?? "/standard/threads";
+  if (!/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(prefix)) throw Error("Invalid thread endpoint prefix");
+  const matchEndpoint = registerEndpoints(packages);
   class StandardTree extends DurableObject<StandardEnv> {
     #store: SqliteThreadStore;
     #active: Promise<void> | undefined;
@@ -140,6 +157,38 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       await this.#active;
     }
 
+    // A Worker Service/DO binding is the only caller of this internal RPC.
+    async invokePackedEndpoint(req: Request, threadId: string, auth: ThreadEndpointAuth) {
+      const parsed = parseEndpointPath(new URL(req.url), prefix);
+      if (!parsed || "error" in parsed || parsed.thread !== threadId)
+        return endpointError(400, "invalid_thread_id", "Invalid thread ID");
+      const record = this.#store.load(threadId);
+      if (!record) return endpointError(404, "thread_not_found", "Thread not found");
+      const found = matchEndpoint(req.method, parsed.path);
+      if (!found) return endpointError(404, "endpoint_not_found", "Thread endpoint not found");
+      try {
+        const full = this.#store.get<string>("", "package", "");
+        const packageId = full.slice(0, full.lastIndexOf("@"));
+        const { catalog } = await this.#getProject(packageId);
+        this.#runtime ??= this.#createRuntime(catalog, packageId);
+        const live = this.#runtime.threadFor(record);
+        // Keep the canonical thread/store and concurrent execution untouched.
+        // Endpoint methods still see at-rest context even during an active turn.
+        const atRest = new Proxy(live, {
+          get: (target, key, receiver) =>
+            key === "execution" || key === "activePrompt" || key === "activeSide" ? null :
+              key === "activeEnvDefaults" ? {} : Reflect.get(target, key, receiver),
+        });
+        const response = await this.#namespace.run(found.packageId, async () =>
+          invokeEndpoint(await found.handler(), req, atRest as unknown as ThreadState, found.params, auth));
+        // Handlers can enqueue work or schedule effects between turns.
+        this.#kick();
+        return response;
+      } catch {
+        return endpointError(500, "endpoint_failed", "Thread endpoint failed");
+      }
+    }
+
     override async fetch(req: Request) {
       return handle(async () => {
         const path = new URL(req.url).pathname;
@@ -205,6 +254,25 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
 
   return { StandardTree, worker: {
     async fetch(req: Request, env: StandardEnv) {
+      const parsed = ingress && parseEndpointPath(new URL(req.url), prefix);
+      if (ingress && parsed) {
+        if (parsed.error) return parsed.error;
+        const { thread } = parsed;
+        if (!z.uuid().safeParse(thread).success)
+          return endpointError(404, "thread_not_found", "Thread not found");
+        try {
+          const caller = endpointCaller(await ingress.authenticate(req, env));
+          const location = await ingress.locate(req, env, thread);
+          if (!location) return endpointError(404, "thread_not_found", "Thread not found");
+          const { tenant, tree } = base.parse(location);
+          const threadAccess = caller !== null && await ingress.canAccess(caller, { tenant, tree }, thread, env);
+          const trees = env.STANDARD_TREES as unknown as DurableObjectNamespace<StandardTree>;
+          const stub = trees.get(trees.idFromName(JSON.stringify([tenant, tree])));
+          return await stub.invokePackedEndpoint(req, thread, { caller, threadAccess });
+        } catch {
+          return endpointError(500, "endpoint_failed", "Thread endpoint failed");
+        }
+      }
       return handle(async () => {
         if (req.method !== "POST") throw new HttpError(405, "method_not_allowed");
         if (!paths.has(new URL(req.url).pathname)) throw new HttpError(404, "not_found");

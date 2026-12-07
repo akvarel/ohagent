@@ -24,6 +24,15 @@ evidence, not a proof of the Workers port or a certification suite.
   effects and non-entry agents do not resolve. Required parent hooks are
   verified against package metadata and run in the declaring package's
   namespace while operating on the parent thread.
+- Packed `threadEndpoints` share a method-aware URL namespace at
+  `/standard/threads/{threadId}/{path}` (configurable prefix). The host requires
+  a trusted ingress adapter for thread location, credential verification and
+  thread access; without it the endpoint routes are not served. The fixture
+  credentials and locator headers are for workerd tests only. Duplicate route
+  shapes fail at host configuration. Each handler executes in its declaring
+  package. The at-rest endpoint view shares the thread's persisted state but
+  does not expose active execution or its abort signal. The bound Worker calls
+  the Durable Object through internal RPC, not through client-set identity headers.
 - The supported core includes prompt/handler/human sides, tools and hooks
   from the reused engine, persisted messages and tool results, thread KV,
   copied file bytes, child threads, effects triggered by alarms, and
@@ -64,16 +73,20 @@ The cross-package tests include the required parent hook, refusal to resolve
 foreign private definitions, recovery of the child's namespace after workerd
 restart, and a cross-package handoff that keeps a single thread and avoids
 colliding tool and provider names.
-They make no external model or provider calls.
+The packed endpoint tests exercise access levels, verified and anonymous
+callers, denied mutation, static/dynamic/catch-all precedence, standard error
+responses, controller mounting, foreign package scope, request body forwarding,
+at-rest QuickJS execution during an active turn, and endpoint writes after
+restart. They make no external model or provider calls.
 
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
-| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility and required parent hooks are covered. Remaining: unpacked/global definitions and discovery, additional package manifest validation and packed endpoint routing. |
+| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility and required parent hooks are covered. Remaining: unpacked/global definitions and discovery, additional package manifest validation. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | Fault injection across queue drain, handler delivery, tool checkpoints, effects and eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped bootstrap, parent/child attachment transfer in both directions. Check prompt and handoff tools, not just function tools. |
-| [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Mount package-defined endpoints at rest with access policy and route precedence. Not implemented. |
+| [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Remaining: unpacked/local endpoint discovery and collision handling in the combined namespace; real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility: named routes, bearer authentication, single-use tickets, WebSocket frames, stop semantics and files. The private fixture API is not this API. |
 | Sandbox | Run the complete isolation, linking, export-resolution, cloning, memory-limit and termination suite in workerd, including timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |

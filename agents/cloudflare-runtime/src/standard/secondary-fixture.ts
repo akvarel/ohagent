@@ -1,4 +1,4 @@
-import { defineAgent, defineModel, definePrompt, defineTool, defineHook, defineEffect } from "@standardagents/spec";
+import { defineThreadEndpoint, defineAgent, defineModel, definePrompt, defineTool, defineHook, defineEffect } from "@standardagents/spec";
 import type { ParentHookRequirement, ProviderRequest, ProviderResponse } from "@standardagents/spec";
 import { z } from "zod";
 import type { PackedModule } from "./registry";
@@ -48,4 +48,10 @@ export const secondaryFixture: PackedModule = {
   hooks: { foreign_system: async () => hook },
   tools: { record: async () => record },
   effects: { private_effect: async () => privateEffect },
+  threadEndpoints: {
+    "foreign.get": async () => defineThreadEndpoint(async (_req, state) => {
+      const resolved = await state.loadModel("scripted");
+      return Response.json({ model: (resolved as { model?: unknown }).model, thread: state.threadId });
+    }),
+  },
 };

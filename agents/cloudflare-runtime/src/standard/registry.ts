@@ -6,6 +6,7 @@ import type { AnyHook, Registry } from "./.engine/loader.js";
 const CATEGORIES = ["agents", "prompts", "tools", "models", "hooks", "handlers", "effects"] as const;
 type Loader = () => Promise<unknown>;
 export type PackedModule = Partial<Record<typeof CATEGORIES[number], Record<string, Loader>>> & {
+  threadEndpoints?: Record<string, Loader>;
   __meta: { packageId: string; version: string; entryAgents: string[]; packedAt: number; parentHooks?: Record<string, ParentHookRequirement[]> };
 };
 const definitionName = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
