@@ -107,6 +107,7 @@ const tick = defineEffect("Persist a fixture marker", z.object({}), async state 
 });
 const mirror = defineHandler({ description: "Echo on handler-backed turns",
   async execute(state, input) {
+    if (input.content === "silent-reply") state.emit("mirror", { fixture: true });
     if (input.content === "active-endpoint-probe") {
       await state.setValue("activeStarted", true);
       await new Promise(resolve => setTimeout(resolve, 750));

@@ -12,6 +12,7 @@ import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
 import { registerCatalog } from "./registry";
 import type { PackedModule } from "./registry";
 import { SqliteThreadStore } from "./store";
+import { StreamTickets, publishMessage, publishRuntimeEvent, ticketPath, upgradeStream, wantsUpgrade } from "./client-stream";
 import { clientMessageResponse, hasClientMessageRoute } from "./client-messages";
 import { endpointCaller, endpointError, invokeEndpoint, parseEndpointPath, registerEndpoints } from "./endpoints";
 
@@ -19,7 +20,7 @@ export interface StandardEndpointIngress {
   prefix?: string;
   // Intermediate HTTP conformance harness only. Leave disabled for deployment
   // until the full client route set and WebSocket contract are implemented.
-  testClientMessages?: true;
+  testClientApi?: true;
   // These callbacks are a trusted application boundary. The location must
   // come from an application-owned directory, not an unverified tenant header.
   locate(req: Request, env: StandardEnv, thread: string): Promise<{ tenant: string; tree: string } | null>;
@@ -81,16 +82,34 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
   const prefix = ingress?.prefix ?? "/standard/threads";
   if (!/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(prefix)) throw Error("Invalid thread endpoint prefix");
   const matchEndpoint = registerEndpoints(packages);
+  const apiPrefix = prefix.slice(0, -"/threads".length);
+  if (ingress?.testClientApi && !prefix.endsWith("/threads"))
+    throw Error("The client fixture must use a threads prefix");
+  const ticketsKey = "ohagent.standard.stream-ticket-authority.v1";
+  const upgradePath = "/__ohagent_standard_stream";
   class StandardTree extends DurableObject<StandardEnv> {
     #store: SqliteThreadStore;
     #active: Promise<void> | undefined;
     #catalog: ReturnType<typeof registerCatalog> | undefined;
     #namespace = new AsyncLocalStorage<string>();
     #runtime: CloudRuntime | undefined;
+    #tickets: StreamTickets | undefined;
 
     constructor(ctx: DurableObjectState, env: StandardEnv) {
       super(ctx, env);
       this.#store = new SqliteThreadStore(ctx.storage, decodeKey(env.STANDARD_STORAGE_KEY));
+      if (ingress?.testClientApi)
+        ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
+    }
+
+    async issueStreamTicket(pathname: string, caller: ThreadUser) {
+      this.#tickets ??= new StreamTickets(this.ctx.storage.sql);
+      return this.#tickets.issue(pathname, caller);
+    }
+
+    async redeemStreamTicket(ticket: string, pathname: string) {
+      this.#tickets ??= new StreamTickets(this.ctx.storage.sql);
+      return this.#tickets.redeem(ticket, pathname);
     }
 
     async #getProject(packageId: string) {
@@ -111,7 +130,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     }
     #createRuntime(catalog: Catalog, packageId: string) {
       return new CloudRuntime({ registry: catalog.scope(packageId),
-        store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0 },
+        store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0,
+        onEvent: ingress?.testClientApi ? event => publishRuntimeEvent(this.ctx, event) : undefined },
         catalog, packageId, this.#namespace);
     }
 
@@ -166,7 +186,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const parsed = parseEndpointPath(new URL(req.url), prefix);
       if (!parsed || "error" in parsed || parsed.thread !== threadId)
         return endpointError(400, "invalid_thread_id", "Invalid thread ID");
-      const isMessageRoute = ingress?.testClientMessages && hasClientMessageRoute(parsed.path);
+      const isMessageRoute = ingress?.testClientApi && hasClientMessageRoute(parsed.path);
       if (isMessageRoute && !auth.caller) return endpointError(401, "unauthenticated", "Authentication is required");
       if (isMessageRoute && !auth.threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
       const record = this.#store.load(threadId);
@@ -181,7 +201,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         const live = this.#runtime.threadFor(record);
         if (!found)
           return await this.#namespace.run(parseQualifiedName(record.agent_id)[0] ?? packageId,
-            () => clientMessageResponse(req, parsed.path, live, this.#store, () => this.#kick()));
+            () => clientMessageResponse(req, parsed.path, live, this.#store, () => this.#kick(),
+              message => publishMessage(this.ctx, threadId, message)));
         // Keep the canonical thread/store and concurrent execution untouched.
         // Endpoint methods still see at-rest context even during an active turn.
         const atRest = new Proxy(live, {
@@ -202,6 +223,16 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     }
 
     override async fetch(req: Request) {
+      const url = new URL(req.url);
+      // This route is reachable only over the private Durable Object binding.
+      // The public Worker constructs the request after evaluating authorization.
+      if (ingress?.testClientApi && url.pathname === upgradePath) {
+        const thread = url.searchParams.get("thread") ?? "";
+        const record = this.#store.load(thread);
+        if (!record) return endpointError(404, "thread_not_found", "Thread not found");
+        if (!wantsUpgrade(req)) return endpointError(400, "websocket_required", "WebSocket upgrade is required");
+        return upgradeStream(this.ctx, req, thread, record.status);
+      }
       return handle(async () => {
         const path = new URL(req.url).pathname;
         const raw = await readJson(req);
@@ -266,22 +297,52 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
 
   return { StandardTree, worker: {
     async fetch(req: Request, env: StandardEnv) {
-      const parsed = ingress && parseEndpointPath(new URL(req.url), prefix);
+      const url = new URL(req.url);
+      const trees = env.STANDARD_TREES as unknown as DurableObjectNamespace<StandardTree>;
+      if (ingress?.testClientApi && url.pathname === apiPrefix + "/auth/websocket-ticket" && req.method === "POST") {
+        try {
+          const caller = endpointCaller(await ingress.authenticate(req, env));
+          if (!caller) return endpointError(401, "unauthenticated", "Authentication is required");
+          const path = await ticketPath(req, apiPrefix);
+          const credentials = await trees.getByName(ticketsKey).issueStreamTicket(path, caller);
+          return Response.json(credentials, { headers: { "Cache-Control": "no-store" } });
+        } catch (error) {
+          if (error instanceof HttpError) return endpointError(400, error.code, error.message);
+          return endpointError(500, "ticket_failed", "Stream ticket failed");
+        }
+      }
+      const parsed = ingress && parseEndpointPath(url, prefix);
       if (ingress && parsed) {
         if (parsed.error) return parsed.error;
         const { thread } = parsed;
         if (!z.uuid().safeParse(thread).success)
           return endpointError(404, "thread_not_found", "Thread not found");
         try {
-          const caller = endpointCaller(await ingress.authenticate(req, env));
-          if (ingress.testClientMessages && hasClientMessageRoute(parsed.path) && !caller)
+          const stream = ingress.testClientApi && parsed.path.length === 1 && parsed.path[0] === "stream";
+          let caller: ThreadUser | null;
+          if (stream && url.searchParams.has("ticket")) {
+            if (!wantsUpgrade(req)) return endpointError(400, "websocket_required", "WebSocket upgrade is required");
+            const tickets = url.searchParams.getAll("ticket");
+            caller = tickets.length === 1 ? await trees.getByName(ticketsKey).redeemStreamTicket(tickets[0]!, url.pathname) : null;
+          } else {
+            caller = endpointCaller(await ingress.authenticate(req, env));
+          }
+          if (ingress.testClientApi && (stream || hasClientMessageRoute(parsed.path)) && !caller)
             return endpointError(401, "unauthenticated", "Authentication is required");
           const location = await ingress.locate(req, env, thread);
           if (!location) return endpointError(404, "thread_not_found", "Thread not found");
           const { tenant, tree } = base.parse(location);
           const threadAccess = caller !== null && await ingress.canAccess(caller, { tenant, tree }, thread, env);
-          const trees = env.STANDARD_TREES as unknown as DurableObjectNamespace<StandardTree>;
-          const stub = trees.get(trees.idFromName(JSON.stringify([tenant, tree])));
+          const stub = trees.getByName(JSON.stringify([tenant, tree]));
+          if (stream) {
+            if (!threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
+            const dest = new URL(upgradePath, "https://standard.internal");
+            for (const key of ["depth", "includeSilent", "reasoning"]) {
+              if (url.searchParams.has(key)) dest.searchParams.set(key, url.searchParams.get(key)!);
+            }
+            dest.searchParams.set("thread", thread);
+            return await stub.fetch(dest, wantsUpgrade(req) ? { headers: { Upgrade: "websocket" } } : {});
+          }
           return await stub.invokePackedEndpoint(req, thread, { caller, threadAccess });
         } catch {
           return endpointError(500, "endpoint_failed", "Thread endpoint failed");

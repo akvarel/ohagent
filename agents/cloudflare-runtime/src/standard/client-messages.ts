@@ -83,7 +83,7 @@ export function hasClientMessageRoute(path: readonly string[]) {
 
 /** Called only after trusted ingress resolves and authorizes the addressed thread. */
 export async function clientMessageResponse(req: Request, path: readonly string[], thread: Thread,
-  store: SqliteThreadStore, kick: () => void) {
+  store: SqliteThreadStore, kick: () => void, pending?: (message: Message) => void) {
   const [route, targetMessageId] = path;
   const id = thread.threadId;
   if (route === "fs" && path.length > 1 && req.method === "GET") return readFile(store, id, path.slice(1));
@@ -108,7 +108,7 @@ export async function clientMessageResponse(req: Request, path: readonly string[
   const wake = await store.storage.getAlarm();
   if (wake === null) await store.storage.setAlarm(Date.now() + 1);
   const messageId = crypto.randomUUID();
-  store.storage.transactionSync(() => {
+  const queuedMessage = store.storage.transactionSync(() => {
     const record = store.load(id);
     if (!record) throw new HttpError(404, "thread_not_found");
     if (record.terminated) throw new HttpError(423, "thread_terminated");
@@ -124,10 +124,17 @@ export async function clientMessageResponse(req: Request, path: readonly string[
       return { id: fileId, type: "file", path, name, mimeType, size: file.size, ...(width && { width }), ...(height && { height }) };
     });
     const queued = store.loadQueue(id);
-    queued.push({ kind: "message", id: messageId, side: triggerSideFor(input.role), role: input.role,
-      content: input.content ?? "", silent: false, metadata: {}, attachments, createdAt: Date.now() * 1000 });
+    const message = { kind: "message" as const, id: messageId, side: triggerSideFor(input.role), role: input.role,
+      content: input.content ?? "", silent: false, metadata: {}, attachments, createdAt: Date.now() * 1000 };
+    queued.push(message);
     store.saveQueue(id, queued);
+    return message;
   });
+  pending?.({ id: messageId, role: queuedMessage.role, content: queuedMessage.content, depth: 0,
+    created_at: queuedMessage.createdAt, silent: false, metadata: {}, status: "pending",
+    name: null, tool_calls: null, tool_call_id: null, tool_status: null, parent_id: null,
+    attachments: queuedMessage.attachments.length ? queuedMessage.attachments : null,
+    reasoning_content: null, reasoning_details: null, prompt: null });
   kick();
   return Response.json({ status: "queued", messageId }, { status: 202 });
 }

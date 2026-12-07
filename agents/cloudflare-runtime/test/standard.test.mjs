@@ -328,3 +328,122 @@ test("client HTTP deletion cascades from an assistant tool call to its results",
   const after = await endpoint(id, "/messages?depth=5&includeSilent=true", owner);
   assert(!after.body.messages.some(m => m.id === ownerMessage.id || m.role === "tool"));
 });
+
+async function streamTicket(pathname, token = "fixture-owner") {
+  return mf.dispatchFetch("http://runtime/standard/auth/websocket-ticket", {
+    method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ pathname }),
+  });
+}
+
+function streamPath(id) { return "/standard/threads/" + id.thread + "/stream"; }
+
+async function upgrade(id, query = "", options = {}) {
+  const { token, upgradeHeader = "websocket" } = options;
+  return mf.dispatchFetch("http://runtime" + streamPath(id) + query, {
+    headers: {
+      "x-fixture-tree": id.tree, "x-fixture-tenant": id.tenant,
+      ...(token ? { authorization: "Bearer " + token } : {}),
+      ...(upgradeHeader ? { upgrade: upgradeHeader } : {}),
+    },
+  });
+}
+
+function connect(response) {
+  assert.equal(response.status, 101);
+  const ws = response.webSocket;
+  const frames = [];
+  ws.addEventListener("message", event => {
+    frames.push(event.data === "stream_pong" ? event.data : JSON.parse(event.data));
+  });
+  ws.accept();
+  return { ws, frames };
+}
+
+async function frameUntil(connection, test) {
+  const stop = Date.now() + 3500;
+  while (Date.now() < stop) {
+    const found = connection.frames.find(test);
+    if (found) return found;
+    await sleep(12);
+  }
+  assert.fail(JSON.stringify(connection.frames));
+}
+
+test("stream tickets are exact-path, authenticated, single-use and durable", async () => {
+  const id = await make("handler_probe"), wrongThread = await make("handler_probe");
+  for (const path of ["/elsewhere", "/standard//threads", "/standard/./test", "/standard/%2E", "/standard/%2f", streamPath(id) + "?x=1", streamPath(id) + "/", streamPath(id) + "#x"]) {
+    const bad = await streamTicket(path);
+    assert.equal(bad.status, 400, path);
+    assert.equal((await bad.json()).error.code, "invalid_ticket_path");
+  }
+  const rejected = await streamTicket(streamPath(id), "wrong");
+  assert.equal(rejected.status, 401);
+  assert.equal((await rejected.json()).error.code, "unauthenticated");
+  const issued = await streamTicket(streamPath(id));
+  assert.equal(issued.status, 200);
+  assert.equal(issued.headers.get("cache-control"), "no-store");
+  const { ticket, expires_in } = await issued.json();
+  assert(expires_in > 0 && expires_in <= 60);
+  assert.equal((await endpoint(id, "/messages", { token: ticket })).status, 401);
+
+  const query = "?ticket=" + ticket;
+  const wrong = await upgrade(wrongThread, query);
+  assert.equal(wrong.status, 401);
+  assert.equal((await wrong.json()).error.code, "unauthenticated");
+  const notUpgrade = await upgrade(id, query, { upgradeHeader: null });
+  assert.equal(notUpgrade.status, 400);
+  assert.equal((await notUpgrade.json()).error.code, "websocket_required");
+
+  await mf.dispose();
+  mf = await start(dir);
+  const concurrent = await Promise.all([upgrade(id, query), upgrade(id, query)]);
+  assert.deepEqual(concurrent.map(r => r.status).sort(), [101, 401]);
+  const conn = connect(concurrent.find(r => r.status === 101));
+  try {
+    await frameUntil(conn, f => f.type === "thread_status");
+    assert.equal(conn.frames[0].status.state, "idle");
+  } finally { conn.ws.close(1000); }
+  const refused = await upgrade(id, query, { token: "fixture-owner" });
+  assert.equal(refused.status, 401, "a supplied invalid ticket cannot fall back to bearer authentication");
+  const denied = await upgrade(id, "", { token: "fixture-visitor" });
+  assert.equal(denied.status, 403);
+  const otherTenant = await upgrade({ ...id, tenant: "tenant-2" }, "", { token: "fixture-owner" });
+  assert.equal(otherTenant.status, 403);
+});
+
+test("stream emits first status, pending, settled, events and filtered message data with private heartbeat", async () => {
+  const id = await make("handler_probe");
+  const c1 = connect(await upgrade(id, "", { token: "fixture-owner" }));
+  const c2 = connect(await upgrade(id, "?includeSilent=true&depth=1", { token: "fixture-owner" }));
+  try {
+    await frameUntil(c1, f => f.type === "thread_status");
+    await frameUntil(c2, f => f.type === "thread_status");
+    assert.equal(c1.frames[0].type, "thread_status");
+    c1.ws.send("stream_ping");
+    assert.equal(await frameUntil(c1, f => f === "stream_pong"), "stream_pong");
+    assert(!c2.frames.includes("stream_pong"));
+    const accepted = await endpoint(id, "/messages", {
+      token: "fixture-owner", method: "POST", data: { role: "user", content: "silent-reply" },
+    });
+    const mid = accepted.body.messageId;
+    assert.equal(accepted.status, 202);
+    await frameUntil(c1, f => f.type === "event" && f.eventType === "mirror");
+    const silent = await frameUntil(c2, f => f.type === "message_data" && f.data.content === "handler:silent-reply");
+    assert.equal(silent.data.silent, true);
+    for (const c of [c1, c2]) {
+      const completed = await frameUntil(c, f => f.type === "message_data" && f.message_id === mid && f.data.status === "completed");
+      const pending = c.frames.findIndex(f => f.type === "message_data" && f.message_id === mid && f.data.status === "pending");
+      assert(pending >= 0 && pending < c.frames.indexOf(completed));
+      assert.equal(c.frames[pending].data.id, mid);
+      assert.equal(c.frames[pending].data.attachments, null);
+      const event = await frameUntil(c, f => f.type === "event" && f.eventType === "mirror");
+      assert.deepEqual(event.data, { fixture: true });
+      assert(event.timestamp > 1000000000000 && event.timestamp < 10000000000000);
+      assert(c.frames.some(f => f.type === "thread_status" && f.status.state === "running"));
+      const persisted = await endpoint(id, "/messages", { token: "fixture-owner" });
+      const updated = await frameUntil(c, f => f.type === "message_data" && f.message_id === mid && f.data.metadata.handler_delivered);
+      assert.deepEqual(updated.data, persisted.body.messages.find(m => m.id === mid));
+    }
+    assert(!c1.frames.some(f => f.type === "message_data" && f.data.silent));
+  } finally { c1.ws.close(1000); c2.ws.close(1000); }
+});

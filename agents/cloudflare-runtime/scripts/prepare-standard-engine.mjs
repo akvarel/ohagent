@@ -70,6 +70,10 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
 ` + source.slice(validation);
     }
     if (part === "runtime") {
+      source = replace(source,
+        "this.thread.store.saveMessages(this.thread.threadId, this.thread.messages);",
+        `this.thread.store.saveMessages(this.thread.threadId, this.thread.messages);
+            this.runtime.notify({ type: 'message_updated', threadId: this.thread.threadId, message });`);
       // Upstream cache binds provider context to the first thread of each model.
       // Scope it by thread so child runs do not inherit another thread's provider state.
       source = replace(source, "this.providers.get(model.name)",
