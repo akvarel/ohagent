@@ -83,6 +83,11 @@ class CloudRuntime extends Runtime {
   }
   private packageOf(ref: string) { return parseQualifiedName(ref)[0] ?? this.rootPackage; }
   registryFor(ref: string) { return this.catalog.scope(this.packageOf(ref)); }
+  currentToolNamespace() { return this.namespace.getStore() ?? this.rootPackage; }
+  withQueuedToolNamespace<T>(origin: string | undefined, callback: () => T): T {
+    // Older entries have no origin and retain the current agent's scope.
+    return this.namespace.run(origin ?? this.currentToolNamespace(), callback);
+  }
   override createThread(input: CreateThreadInput, suppressStarts = false): Promise<Thread> {
     return this.namespace.run(this.packageOf(input.agentId), () =>
       this.#deferStart.run(suppressStarts || this.#deferStart.getStore() === true, () => super.createThread(input)));

@@ -155,6 +155,40 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     }
     source = stopPatch(part, streamPatch(part, namespacePatch(part, source, replace), replace), replace);
     if (part === "runtime") {
+      // Named requests do not use model-facing aliases. Store the caller's
+      // package separately from the target so qualified names do not grant
+      // access to otherwise private tools.
+      source = replace(source, `    async invokeToolUnredacted(thread, name, args) {
+        const caller = this.toolCaller.getStore();
+        if (caller?.uses && !caller.uses.some((target) => this.registry.qualify(target) === this.registry.qualify(name))) {
+            return { status: 'error', error: \`Tool '\${name}' is not declared in this tool's 'uses' list\` };
+        }`, `    toolDependencyError(name) {
+        const caller = this.toolCaller.getStore();
+        if (caller?.uses && !caller.uses.some((target) => this.registry.qualify(target) === this.registry.qualify(name))) {
+            return \`Tool '\${name}' is not declared in this tool's 'uses' list\`;
+        }
+    }
+    async invokeToolUnredacted(thread, name, args) {
+        const denied = this.toolDependencyError(name);
+        if (denied) return { status: 'error', error: denied };`);
+      source = replace(source,
+        "const entry = { kind: 'tool', id: newId(), side: thread.activeSide ?? 'a', name, args };",
+        `const denied = this.toolDependencyError(name);
+        if (denied) throw new Error(denied);
+        const entry = { kind: 'tool', id: newId(), side: thread.activeSide ?? 'a', name, args,
+            namespace: this.currentToolNamespace() };`);
+      source = replace(source, "    async executeQueuedTool(entry) {", `    async executeQueuedTool(entry) {
+        return this.runtime.withQueuedToolNamespace(entry.namespace, () =>
+            this.runtime.toolCaller.run(undefined, () => this.executeScopedQueuedTool(entry)));
+    }
+    async executeScopedQueuedTool(entry) {`);
+      source = replace(source,
+        "await this.executeToolCall({ id: entry.id, name: entry.name, arguments: entry.args }, entry.side, null, this.thread.activePrompt);",
+        `await this.executeToolCall({ id: entry.id, name: entry.name, arguments: entry.args },
+            entry.side, null, this.thread.activePrompt, this.runtime.globalToolSpec(entry.name));`);
+      source = replace(source, "async executeToolCall(call, side, config, promptName) {\n        const spec = this.toolSpecs.find((entry) => entry.name === call.name);",
+        `async executeToolCall(call, side, config, promptName, namedSpec) {
+        const spec = namedSpec === undefined ? this.toolSpecs.find((entry) => entry.name === call.name) : namedSpec;`);
       // Retain a durable claim before running side effects. An interruption
       // is observable without re-executing an invocation of unknown outcome.
       source = replace(source, `            metadata.handler_delivered = true;
@@ -194,9 +228,11 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");
   if (part === "contract") declaration = replace(declaration, "export type RuntimeEvent = ",
     "export type RuntimeEvent = { type: 'handler_failed'; threadId: string; messageId: string; handler: string } | ");
-  await writeFile(new URL(part + ".d.ts", out), part === "store"
-    ? replace(declaration, "role: 'user' | 'assistant';", "role: 'user' | 'assistant' | 'system';")
-    : stopDeclarations(part, streamDeclarations(part, declaration, replace), replace));
+  if (part === "store") {
+    declaration = replace(declaration, "role: 'user' | 'assistant';", "role: 'user' | 'assistant' | 'system';");
+    declaration = replace(declaration, "    args: Record<string, unknown>;", "    args: Record<string, unknown>;\n    namespace?: string;");
+  }
+  await writeFile(new URL(part + ".d.ts", out), stopDeclarations(part, streamDeclarations(part, declaration, replace), replace));
 }
 await copyFile(join(dist, "..", "LICENSE"), new URL("UPSTREAM-LICENSE", out));
 

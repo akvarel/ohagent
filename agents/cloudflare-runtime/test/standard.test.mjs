@@ -640,6 +640,50 @@ test("workerd restart marks an interrupted handler and delivers its queued succe
   assert.equal(resumed.messages.filter(m => m.content === "handler:after interruption").length, 1);
 });
 
+test("named queueTool enforces declared dependencies and runs registry tools without a prompt", async () => {
+  const id = await make("handler_probe");
+  const done = await turn(id, "queue-tool-fixture", body =>
+    body.messages.filter(m => m.role === "tool").length >= 2 && body.status.state === "idle");
+  const caller = done.messages.find(m => m.content?.startsWith("queue-caller:"));
+  assert(caller);
+  const dependency = JSON.parse(caller.content.slice("queue-caller:".length));
+  assert.equal(dependency.rejected, true);
+  assert.match(dependency.empty, /uses/);
+  const results = done.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => [m.name, m.tool_status]), [
+    ["ohagent-standard-fixture/queue_target", "success"], ["queue_target", "error"],
+  ]);
+  assert.equal(results[0].content, "queued:allowed");
+  assert.match(results[1].content, /label/);
+  const drafts = done.messages.filter(m => m.metadata?.queued_tool);
+  assert.equal(drafts.length, 2, "rejected requests do not create a durable tool call");
+  for (const [i, draft] of drafts.entries()) {
+    assert.equal(JSON.parse(draft.tool_calls)[0].id, results[i].tool_call_id);
+  }
+});
+
+test("a tool queued by a foreign endpoint retains its originating package after workerd restart", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = await endpoint(id, "/messages", {
+    ...owner, method: "POST", data: { role: "user", content: "handler-crash-fixture" },
+  });
+  assert.equal(submit.status, 202);
+  await waitFor(id, hasText("handler:before-interruption"));
+  const queued = await endpoint(id, "/foreign/queue", { ...owner, method: "POST" });
+  assert.deepEqual(queued, { status: 200, body: { queued: true } });
+  assert(!(await post("/threads/status", id)).body.messages.some(m => m.metadata?.queued_tool));
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const recovered = await waitFor(id, body => body.messages.filter(m => m.role === "tool").length === 2);
+  const results = recovered.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => [m.name, m.tool_status, m.content]), [
+    ["record", "success", "recorded-in-secondary"],
+    ["ohagent-standard-fixture/record", "error", "Unknown tool 'ohagent-standard-fixture/record'"],
+  ]);
+});
+
 test("workerd recovers a queued handler input after persistence but before its first claim", async () => {
   await mf.dispose();
   mf = await start(dir, true);

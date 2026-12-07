@@ -46,6 +46,11 @@ export const secondaryFixture: PackedModule = {
   tools: { record: async () => record },
   effects: { private_effect: async () => privateEffect },
   threadEndpoints: {
+    "foreign/queue.post": async () => defineThreadEndpoint((_req, state) => {
+      state.queueTool("record", {});
+      state.queueTool("ohagent-standard-fixture/record", {});
+      return Response.json({ queued: true });
+    }),
     "foreign.get": async () => defineThreadEndpoint(async (_req, state) => {
       const resolved = await state.loadModel("scripted");
       return Response.json({ model: (resolved as { model?: unknown }).model, thread: state.threadId });

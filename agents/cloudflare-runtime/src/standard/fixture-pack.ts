@@ -94,6 +94,28 @@ const recall = defineTool({ description: "Read a persisted value and file", args
   } });
 const probeTool = defineTool({ description: "Local tool whose name matches a foreign agent", args: z.object({}),
   async execute() { return { status: "success", result: "local-probe" }; } });
+const queueTarget = defineTool({ description: "Synthetic queued target", args: z.object({ label: z.string() }),
+  async execute(_state, args) { return { status: "success", result: "queued:" + args.label }; } });
+const emptyQueueCaller = defineTool({ description: "Synthetic tool without dependencies", args: z.object({}), uses: [],
+  async execute(state) {
+    try {
+      // @ts-expect-error Exercise runtime validation when callers bypass SDK types.
+      state.queueTool("queue_target", { label: "empty-list" });
+    }
+    catch (error) { return { status: "error", error: String(error) }; }
+    return { status: "success", result: "unexpectedly queued" };
+  } });
+const queueCaller = defineTool({ description: "Synthetic named queue caller", args: z.object({}),
+  uses: ["queue_target", "empty_queue_caller"],
+  async execute(state) {
+    state.queueTool("ohagent-standard-fixture/queue_target", { label: "allowed" });
+    state.queueTool("queue_target", {}); // Invalid args must be persisted as a tool error.
+    let rejected = false;
+    try { state.queueTool("@fixtures/secondary/queue_target", { label: "foreign" }); }
+    catch (error) { rejected = String(error).includes("uses"); }
+    const empty = await state.invokeTool("empty_queue_caller", {});
+    return { status: "success", result: JSON.stringify({ rejected, empty: empty.error }) };
+  } });
 const scopeProbe = defineTool({ description: "Verify foreign internals are not visible", args: z.object({}),
   async execute(state) {
     let hidden = 0;
@@ -147,6 +169,10 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
       const commits = await state.getValue("queue-fixture-commits");
       await state.injectMessage({ role: "assistant", content: "queue-fixture-commits:" + (commits ?? 0) });
     }
+    if (input.content === "queue-tool-fixture") {
+      const result = await state.invokeTool("queue_caller", {});
+      await state.injectMessage({ role: "assistant", content: "queue-caller:" + result.result });
+    }
     if (input.content === "silent-reply") state.emit("mirror", { fixture: true });
     if (input.content === "read-immediate-fixture") {
       const first = state.children.find(child => child.relationship === "immediate_child");
@@ -192,7 +218,8 @@ export const fixturePack: PackedModule = {
     grandchild_probe: async () => grandchildAgent },
   prompts: { probe_prompt: async () => prompt },
   models: { scripted: async () => model },
-  tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool },
+  tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
+    queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller },
   hooks: { fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit },
   handlers: { mirror: async () => mirror },
   effects: { tick: async () => tick },
