@@ -102,6 +102,10 @@ export function publishMessage(ctx: DurableObjectState, threadId: string, messag
 export function publishRuntimeEvent(ctx: DurableObjectState, event: RuntimeEvent) {
   if (event.type === "status") send(ctx, event.threadId, statusFrame(event.status));
   else if (event.type === "message" || event.type === "message_updated") publishMessage(ctx, event.threadId, event.message);
+  else if (event.type === "model_chunk") send(ctx, event.threadId, {
+    type: event.kind === "content" ? "message_chunk" : "reasoning_chunk",
+    message_id: event.messageId, depth: event.depth, chunk: event.chunk,
+  }, prefs => event.depth <= prefs.depth && (event.kind === "content" || prefs.reasoning));
   else if (event.type === "event") send(ctx, event.threadId, {
     type: "event", eventType: event.event, timestamp: Date.now(), data: event.data ?? null,
   });

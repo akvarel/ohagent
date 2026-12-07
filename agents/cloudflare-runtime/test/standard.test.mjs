@@ -447,3 +447,65 @@ test("stream emits first status, pending, settled, events and filtered message d
     assert(!c1.frames.some(f => f.type === "message_data" && f.data.silent));
   } finally { c1.ws.close(1000); c2.ws.close(1000); }
 });
+
+test("model deltas stream before persistence and reconnect preserves final reasoning through HTTP", async () => {
+  const id = await make();
+  const owner = { token: "fixture-owner" };
+  const visible = connect(await upgrade(id, "", owner));
+  const reasoning = connect(await upgrade(id, "?reasoning=true", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...owner, method: "POST", data: { role: "user", content: "stream-reply-fixture" },
+    })).status, 202);
+    const first = await frameUntil(visible, f => f.type === "message_chunk" && f.chunk === "visible ");
+    const draftId = first.message_id;
+    const pending = visible.frames.find(f => f.type === "message_data" && f.message_id === draftId);
+    assert.equal(pending.data.status, "pending");
+    assert.equal(pending.data.reasoning_content, null);
+    assert.equal(first.depth, 0);
+    const before = await endpoint(id, "/messages", owner);
+    assert(!before.body.messages.some(m => m.id === draftId), "the first chunk arrived before persistence");
+    assert.equal((await endpoint(id, "/test/continue-stream", { ...owner, method: "POST" })).status, 200);
+    for (const c of [visible, reasoning]) {
+      const completed = await frameUntil(c, f => f.type === "message_data" && f.message_id === draftId && f.data.status === "completed");
+      assert.deepEqual(c.frames.filter(f => f.type === "message_chunk" && f.message_id === draftId).map(f => f.chunk),
+        ["visible ", "answer"]);
+      assert.equal(completed.data.content, "visible answer");
+      assert.equal(completed.data.reasoning_content, "check done");
+      assert.deepEqual(JSON.parse(completed.data.reasoning_details),
+        [{ type: "encrypted", id: "fixture-detail", data: "fixture-opaque" }]);
+      assert.equal(completed.data.created_at, pending.data.created_at);
+    }
+    assert(!visible.frames.some(f => f.type === "reasoning_chunk"));
+    assert.deepEqual(reasoning.frames.filter(f => f.type === "reasoning_chunk" && f.message_id === draftId).map(f => f.chunk),
+      ["check ", "done"]);
+    const completed = visible.frames.find(f => f.type === "message_data" && f.message_id === draftId && f.data.status === "completed");
+    assert.deepEqual(completed.data, reasoning.frames.find(f => f.type === "message_data" && f.message_id === draftId && f.data.status === "completed").data);
+    const reconnected = connect(await upgrade(id, "?reasoning=1", owner));
+    try {
+      await frameUntil(reconnected, f => f.type === "thread_status");
+      reconnected.ws.send("stream_ping");
+      await frameUntil(reconnected, f => f === "stream_pong");
+      assert(!reconnected.frames.some(f => f.message_id === draftId), "updates are not replayed");
+      const history = await endpoint(id, "/messages", owner);
+      assert.deepEqual(history.body.messages.find(m => m.id === draftId), completed.data);
+    } finally { reconnected.ws.close(1000); }
+  } finally { visible.ws.close(1000); reasoning.ws.close(1000); }
+});
+
+test("a partially streamed failure ends the same draft without replay", async () => {
+  const id = await make();
+  const owner = { token: "fixture-owner" };
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...owner, method: "POST", data: { role: "user", content: "stream-error-fixture" },
+    })).status, 202);
+    const first = await frameUntil(c, f => f.type === "message_chunk");
+    const failed = await frameUntil(c, f => f.type === "message_data" && f.message_id === first.message_id && f.data.status === "failed");
+    assert.equal(failed.data.content, "visible ");
+    await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+    const history = await endpoint(id, "/messages", owner);
+    assert.deepEqual(history.body.messages.filter(m => m.role === "assistant"), [failed.data]);
+  } finally { c.ws.close(1000); }
+});

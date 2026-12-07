@@ -93,8 +93,14 @@ hash in SQLite, expire after 45 seconds, and consume atomically on the exact
 path. Tests cover refusal, concurrent reuse, persistence across workerd
 restart, concurrent connections, first status, pending/completed messages,
 silent-message filtering, application events and per-connection heartbeat.
-Incremental model content and reasoning frames are not implemented. This is
-not a deployment profile.
+With the client fixture enabled, assistant turns consume the Standard provider
+stream. A workerd test gates the second provider delta until the first is visible
+on the socket and absent from HTTP history. Visible deltas reach both sockets;
+transient reasoning deltas reach only the opted-in socket, whereas finalized
+reasoning and opaque reasoning details reach both and match HTTP after reconnect.
+A failed partial stream settles the same draft without retrying published output.
+Nested prompt message projection and built-in/provider-specific streaming parity
+are still open. This is not a deployment profile.
 
 ## Full release: open requirements
 
@@ -104,7 +110,7 @@ not a deployment profile.
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | Fault injection across queue drain, handler delivery, tool checkpoints, effects and eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped bootstrap, parent/child attachment transfer in both directions. Check prompt and handoff tools, not just function tools. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Remaining: unpacked/local endpoint discovery and collision handling in the combined namespace; real identity and thread-directory binding are deployment integration. |
-| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, pending/completed message and event frames, silent filtering and heartbeat. Remaining: agent/thread management and directory, stop, production identity, incremental content/reasoning frames, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
+| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. Remaining: agent/thread management and directory, stop, production identity, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Run the complete isolation, linking, export-resolution, cloning, memory-limit and termination suite in workerd, including timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 

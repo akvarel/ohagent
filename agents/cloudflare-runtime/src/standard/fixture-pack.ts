@@ -1,5 +1,6 @@
 import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook, defineThreadEndpoint, defineController } from "@standardagents/spec";
-import type { ProviderRequest, ProviderResponse, DecisionProviderFactory } from "@standardagents/spec";
+import { fixtureProviderStream } from "./fixture-provider-stream";
+import type { ProviderRequest, ProviderResponse, ProviderStreamChunk, DecisionProviderFactory } from "@standardagents/spec";
 import { z } from "zod";
 import type { PackedModule } from "./registry";
 
@@ -16,7 +17,7 @@ const childAgent = defineAgent({ name: "child_probe", description: "Synthetic in
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Synthetic probe",
   prompt: "Deterministic standard agent fixture", model: "scripted", includeChat: true,
   tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe"], hooks: ["fixture_system"] });
-const model = defineModel({ name: "scripted", model: "scripted", provider: () => {
+const model = defineModel({ name: "scripted", model: "scripted", provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     const last = req.messages.at(-1);
@@ -40,10 +41,23 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: () =>
     return { finishReason: "stop", usage, content: "fixture-ok" };
   }
   return { name: "Fixture", specificationVersion: "1", generate, async stream(request) {
-    const output = await generate(request);
-    return (async function* () {
-      if (output.content) yield { type: "content-delta" as const, delta: output.content };
-      yield { type: "content-done" as const };
+    const last = request.messages.at(-1);
+    const input = last?.role === "user" ? JSON.stringify(last.content) : "";
+    if (!input.includes("stream-reply-fixture") && !input.includes("stream-error-fixture"))
+      return fixtureProviderStream(await generate(request));
+    return (async function* (): AsyncGenerator<ProviderStreamChunk> {
+      yield { type: "reasoning-delta", delta: "check " };
+      yield { type: "content-delta", delta: "visible " };
+      if (input.includes("stream-error-fixture")) { yield { type: "error", error: "fixture interruption" }; return; }
+      const until = Date.now() + 3000;
+      while (!await context?.state?.getValue("continue-model-stream")) {
+        if (Date.now() >= until) throw Error("Stream fixture gate timed out");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      yield { type: "content-delta", delta: "answer" };
+      yield { type: "reasoning-delta", delta: "done" };
+      yield { type: "finish", finishReason: "stop", usage: { promptTokens: 7, completionTokens: 8, totalTokens: 15 },
+        reasoningDetails: [{ type: "encrypted", id: "fixture-detail", data: "fixture-opaque" }] };
     })();
   } };
 } });
@@ -142,6 +156,10 @@ export const fixturePack: PackedModule = {
     }),
     "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/continue-stream.post": async () => defineThreadEndpoint(async (_req, state) => {
+      await state.setValue("continue-model-stream", true);
+      return Response.json({ ok: true });
+    }),
     "controller.patch": async () => defineController(({ caller, env }) => ({ caller, env })),
   },
 };

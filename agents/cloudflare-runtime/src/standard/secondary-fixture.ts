@@ -1,3 +1,4 @@
+import { fixtureProviderStream } from "./fixture-provider-stream";
 import { defineThreadEndpoint, defineAgent, defineModel, definePrompt, defineTool, defineHook, defineEffect } from "@standardagents/spec";
 import type { ParentHookRequirement, ProviderRequest, ProviderResponse } from "@standardagents/spec";
 import { z } from "zod";
@@ -21,11 +22,7 @@ const model = defineModel({ name: "scripted", model: "secondary-model", provider
         toolCalls: [{ id: "secondary-" + crypto.randomUUID(), name: "record", arguments: {} }] };
   }
   return { name: "Secondary", specificationVersion: "1", generate, async stream(request) {
-    const result = await generate(request);
-    return (async function* () {
-      if (result.content) yield { type: "content-delta" as const, delta: result.content };
-      yield { type: "content-done" as const };
-    })();
+    return fixtureProviderStream(await generate(request));
   } };
 } });
 const record = defineTool({ description: "Foreign private record implementation", args: z.object({}),

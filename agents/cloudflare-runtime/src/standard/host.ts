@@ -131,6 +131,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     #createRuntime(catalog: Catalog, packageId: string) {
       return new CloudRuntime({ registry: catalog.scope(packageId),
         store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0,
+        streamAssistant: ingress?.testClientApi,
         onEvent: ingress?.testClientApi ? event => publishRuntimeEvent(this.ctx, event) : undefined },
         catalog, packageId, this.#namespace);
     }
