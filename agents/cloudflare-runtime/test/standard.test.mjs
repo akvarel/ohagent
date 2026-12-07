@@ -751,6 +751,47 @@ test("client thread creation stays idle, tags and owner persist, and access foll
   assert(messages.some(m => m.content === "handler:managed message"));
 });
 
+test("managed create persists immediate descendants without starting any execution", async () => {
+  const agent_id = "ohagent-standard-fixture/handler_probe";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id, env: { IMMEDIATE_FIXTURE: "true" } });
+  assert.equal(made.status, 200);
+  const root = made.body.threadId;
+  async function childOf(agent, parent) {
+    const filter = "?agent_id=" + encodeURIComponent("ohagent-standard-fixture/" + agent);
+    const list = await managed("/threads" + filter);
+    assert.equal(list.status, 200);
+    const matches = list.body.threads.filter(t => t.parent === parent);
+    assert.equal(matches.length, 1, "immediate " + agent + " must exist before the first turn");
+    return matches[0].id;
+  }
+  async function untouched(id) {
+    const info = await managed("/threads/" + id);
+    assert.equal(info.status, 200);
+    assert.deepEqual(info.body.status, { state: "idle", since: 0, reason: null });
+    assert.equal((await managed("/threads/" + id + "/messages")).body.total, 0);
+  }
+  const child = await childOf("child_probe", root);
+  const grandchild = await childOf("grandchild_probe", child);
+  for (const id of [root, child, grandchild]) await untouched(id);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal(await childOf("child_probe", root), child);
+  assert.equal(await childOf("grandchild_probe", child), grandchild);
+  for (const id of [root, child, grandchild]) await untouched(id);
+  const path = "/threads/" + root + "/messages";
+  assert.equal((await managed(path, "fixture-owner", "POST", { role: "user", content: "read-immediate-fixture" })).status, 202);
+  const until = Date.now() + 3000;
+  let reply;
+  do {
+    const messages = (await managed(path)).body.messages;
+    reply = messages.find(m => m.role === "assistant" && m.content?.startsWith("{"));
+    if (!reply) await sleep(12);
+  } while (!reply && Date.now() < until);
+  assert(reply, "the first handler must run after explicit input");
+  assert.deepEqual(JSON.parse(reply.content), { child, grandchild, childCount: 1, grandchildCount: 1 });
+  for (const id of [child, grandchild]) await untouched(id);
+});
+
 test("owned thread listing respects pagination and admin cannot cross tenants", async () => {
   const agent_id = "@fixtures/secondary/probe";
   const own = await managed("/threads", "fixture-owner", "POST", { agent_id });

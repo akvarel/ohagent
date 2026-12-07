@@ -11,9 +11,15 @@ const agent = defineAgent({ name: "probe", description: "Synthetic proof of tran
       { agent: "@fixtures/secondary/probe", as: "foreign_worker", maxInstances: 1, initUserMessageProperty: "task" },
     ] }, sideB: { human: true } });
 const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler", hooks: ["fixture_message_commit"],
-  sideA: { handler: "mirror" }, sideB: { human: true } });
+  sideA: { handler: "mirror", subagents: [
+    { agent: "child_probe", as: "immediate_child", immediate: true, optional: "IMMEDIATE_FIXTURE" },
+  ] }, sideB: { human: true } });
 const childAgent = defineAgent({ name: "child_probe", description: "Synthetic internal child",
-  sideA: { handler: "mirror" }, sideB: { human: true } });
+  sideA: { handler: "mirror", subagents: [
+    { agent: "grandchild_probe", as: "immediate_grandchild", immediate: true, optional: "IMMEDIATE_FIXTURE" },
+  ] }, sideB: { human: true } });
+const grandchildAgent = defineAgent({ name: "grandchild_probe", description: "Synthetic internal grandchild",
+  sideA: { prompt: "probe_prompt", stopOnResponse: true }, sideB: { human: true } });
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Synthetic probe",
   prompt: "Deterministic standard agent fixture", model: "scripted", includeChat: true,
   tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe"], hooks: ["fixture_system"] });
@@ -142,6 +148,15 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
       await state.injectMessage({ role: "assistant", content: "queue-fixture-commits:" + (commits ?? 0) });
     }
     if (input.content === "silent-reply") state.emit("mirror", { fixture: true });
+    if (input.content === "read-immediate-fixture") {
+      const first = state.children.find(child => child.relationship === "immediate_child");
+      const child = first ? await state.getChildThread(first.reference) : null;
+      const second = child?.children.find(next => next.relationship === "immediate_grandchild");
+      await state.injectMessage({ role: "assistant", content: JSON.stringify({
+        child: first?.reference, grandchild: second?.reference, childCount: state.children.length,
+        grandchildCount: child?.children.length,
+      }) });
+    }
     if (input.content === "handler-throw-fixture") {
       await state.injectMessage({ role: "assistant", content: "handler:before-throw" });
       await state.setValue("handler-is-waiting", true);
@@ -173,7 +188,8 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
 
 export const fixturePack: PackedModule = {
   __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe"], packedAt: 0 },
-  agents: { probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent },
+  agents: { probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
+    grandchild_probe: async () => grandchildAgent },
   prompts: { probe_prompt: async () => prompt },
   models: { scripted: async () => model },
   tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool },

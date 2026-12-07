@@ -94,10 +94,6 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
 ` + source.slice(validation);
     }
     if (part === "runtime") {
-      source = replace(source, "    async createThread(input) {",
-        "    async createThread(input, deferBootstrap = false) {");
-      source = replace(source, "        await this.spawnImmediate(thread);",
-        "        if (deferBootstrap) this.store.put(thread.threadId, 'defer_bootstrap', true);\n        else await this.spawnImmediate(thread);");
       source = replace(source,
         "this.thread.store.saveMessages(this.thread.threadId, this.thread.messages);",
         `this.thread.store.saveMessages(this.thread.threadId, this.thread.messages);
@@ -198,8 +194,6 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");
   if (part === "contract") declaration = replace(declaration, "export type RuntimeEvent = ",
     "export type RuntimeEvent = { type: 'handler_failed'; threadId: string; messageId: string; handler: string } | ");
-  if (part === "runtime") declaration = replace(declaration, "createThread(input: CreateThreadInput)",
-    "createThread(input: CreateThreadInput, deferBootstrap?: boolean)");
   await writeFile(new URL(part + ".d.ts", out), part === "store"
     ? replace(declaration, "role: 'user' | 'assistant';", "role: 'user' | 'assistant' | 'system';")
     : stopDeclarations(part, streamDeclarations(part, declaration, replace), replace));

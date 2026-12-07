@@ -83,9 +83,12 @@ class CloudRuntime extends Runtime {
   }
   private packageOf(ref: string) { return parseQualifiedName(ref)[0] ?? this.rootPackage; }
   registryFor(ref: string) { return this.catalog.scope(this.packageOf(ref)); }
-  override createThread(input: CreateThreadInput, deferBootstrap = false): Promise<Thread> {
+  override createThread(input: CreateThreadInput, suppressStarts = false): Promise<Thread> {
     return this.namespace.run(this.packageOf(input.agentId), () =>
-      this.#deferStart.run(deferBootstrap, () => super.createThread(input, deferBootstrap)));
+      this.#deferStart.run(suppressStarts || this.#deferStart.getStore() === true, () => super.createThread(input)));
+  }
+  override spawnImmediate(thread: Thread): Promise<void> {
+    return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.spawnImmediate(thread));
   }
   hasRecordedStop(thread: Thread) {
     const store = this.store as unknown as SqliteThreadStore;
@@ -107,6 +110,7 @@ class CloudRuntime extends Runtime {
     const store = this.store as unknown as SqliteThreadStore;
     if (store.deletionRoot(thread.threadId)) return Promise.resolve();
     this.recoverHandler(this.threadFor(thread.data));
+    // Compatibility for existing rows created by the deferred-bootstrap build.
     if (!store.get(thread.threadId, "defer_bootstrap", false))
       return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.start(this.threadFor(thread.data), side));
     return this.namespace.run(this.packageOf(thread.data.agent_id), async () => {
@@ -276,7 +280,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       this.#runtime ??= this.#createRuntime(catalog, packageId);
       const thread = await this.#runtime.createThread({ agentId: qualified, userId: owner, env }, true);
       this.#store.put(thread.threadId, "tags", tags);
-      // The client create route does not kick the execution pump.
+      // Immediate relationships exist now, but this request must not run a turn.
       return { threadId: thread.threadId, agent_id: qualified };
     }
 

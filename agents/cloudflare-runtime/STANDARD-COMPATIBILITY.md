@@ -141,8 +141,12 @@ The fixture now lists executable package entry agents and supports creating,
 listing, reading and updating client-managed threads. The identity resolver
 supplies an authoritative tenant; ordinary listings show only the caller's
 threads, and administrative listings remain tenant-scoped. Client-created
-threads start idle; automatic child bootstrap is deferred to the first
-execution. Tested metadata and queued work survive workerd restart. The
+threads start idle; enabled immediate child relationships are persisted
+recursively during creation without kicking execution. A workerd test
+checks the idle parent, child, and grandchild before any input and after
+restart, then verifies that the first handler sees the same descendant IDs.
+Previously deferred experimental records still bootstrap on their first run.
+Tested metadata and queued work survive workerd restart. The
 fixture directory groups rows by tenant and initial package and fans out
 across the installed catalog; a production deployment still needs bounded
 indexing, a real identity adapter, and a public-endpoint locator where needed.
@@ -162,7 +166,7 @@ storage and crash coverage is still release work.
 | --- | --- |
 | [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility and required parent hooks are covered. Remaining: unpacked/global definitions and discovery, additional package manifest validation. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Remaining: other queue boundaries, ambiguous external effects, tool checkpoints and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
-| Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped bootstrap, parent/child attachment transfer in both directions. Check prompt and handoff tools, not just function tools. |
+| Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped/object-form bootstrap and immediate-child edge cases beyond the tested boolean handler relationship, parent/child attachment transfer in both directions. Check prompt and handoff tools, not just function tools. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Remaining: unpacked/local endpoint discovery and collision handling in the combined namespace; real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Run the complete isolation, linking, export-resolution, cloning, memory-limit and termination suite in workerd, including timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
