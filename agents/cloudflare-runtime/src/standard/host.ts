@@ -184,9 +184,15 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       return new CloudRuntime({ registry: catalog.scope(packageId),
         store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0,
         streamAssistant: ingress?.testClientApi,
-        onEvent: ingress?.testClientApi ? event => {
-          if (!this.#store.deletionRoot(event.threadId)) publishRuntimeEvent(this.ctx, event);
-        } : undefined },
+        onEvent: event => {
+          if (event.type === "handler_failed") {
+            // Exception text may include provider responses or instance
+            // secrets. Log the runtime failure and its correlation IDs only.
+            console.error(JSON.stringify({ origin: "standard-runtime", ...event }));
+          }
+          if (ingress?.testClientApi && !this.#store.deletionRoot(event.threadId))
+            publishRuntimeEvent(this.ctx, event);
+        } },
         catalog, packageId, this.#namespace);
     }
 

@@ -142,6 +142,15 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
       await state.injectMessage({ role: "assistant", content: "queue-fixture-commits:" + (commits ?? 0) });
     }
     if (input.content === "silent-reply") state.emit("mirror", { fixture: true });
+    if (input.content === "handler-throw-fixture") {
+      await state.injectMessage({ role: "assistant", content: "handler:before-throw" });
+      await state.setValue("handler-is-waiting", true);
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline && !await state.getValue("continue-handler")) {
+        await new Promise(resolve => setTimeout(resolve, 12));
+      }
+      throw Error("Injected handler failure");
+    }
     if (input.content === "handler-stop-fixture") {
       const signal = state.execution!.abortSignal;
       await state.setValue("handler-is-waiting", true);
@@ -187,6 +196,10 @@ export const fixturePack: PackedModule = {
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
     "test/waiting.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ waiting: Boolean(await state.getValue("handler-is-waiting")) })),
+    "test/continue-handler.post": async () => defineThreadEndpoint(async (_req, state) => {
+      await state.setValue("continue-handler", true);
+      return Response.json({ ok: true });
+    }),
     "test/continue-stream.post": async () => defineThreadEndpoint(async (_req, state) => {
       await state.setValue("continue-model-stream", true);
       return Response.json({ ok: true });

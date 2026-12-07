@@ -588,6 +588,33 @@ test("standard stop signals a cooperative handler and preserves the next accepte
   } finally { c.ws.close(1000); }
 });
 
+test("a throwing handler fails only that delivery, keeps prior writes and never retries automatically", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = content => endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+  const conn = connect(await upgrade(id, "", owner));
+  try {
+    const first = await submit("handler-throw-fixture");
+    assert.equal(first.status, 202);
+    await frameUntil(conn, f => f.type === "message_data" && f.data.content === "handler:before-throw");
+    const next = await submit("after handler failure");
+    assert.equal(next.status, 202);
+    assert.equal((await endpoint(id, "/test/continue-handler", { ...owner, method: "POST" })).status, 200);
+    const failed = await frameUntil(conn, f => f.type === "message_data" && f.message_id === first.body.messageId &&
+      f.data.metadata?.handler_outcome === "failed");
+    assert.equal(failed.data.status, "completed", "the failed turn must not discard the persisted inbound message");
+    const reply = await frameUntil(conn, f => f.type === "message_data" && f.data.content === "handler:after handler failure");
+    assert(conn.frames.indexOf(failed) < conn.frames.indexOf(reply));
+    assert(!conn.frames.some(f => f.type === "thread_status" && f.status.state === "failed"));
+  } finally { conn.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(id, "after restart", hasText("handler:after restart"));
+  assert.equal(resumed.terminated, null);
+  assert.equal(resumed.messages.find(m => m.content === "handler-throw-fixture").metadata?.handler_outcome, "failed");
+  assert.equal(resumed.messages.filter(m => m.content === "handler:before-throw").length, 1);
+});
+
 async function managed(path, token = "fixture-owner", method = "GET", data, headers = {}) {
   const r = await mf.dispatchFetch("http://runtime/standard" + path, { method,
     headers: { authorization: "Bearer " + token, ...headers },

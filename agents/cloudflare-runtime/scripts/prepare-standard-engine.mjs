@@ -140,9 +140,27 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       source = source.slice(0, from) + source.slice(to);
     }
     source = stopPatch(part, streamPatch(part, namespacePatch(part, source, replace), replace), replace);
+    if (part === "runtime") {
+      // A failure belongs to this delivery, not the thread or session. Do
+      // not retry an invocation that may have already caused side effects.
+      source = replace(source, `                this.runtime.onEvent?.({ type: 'error', threadId: this.thread.threadId, message: \`Handler '\${config.handler}' failed: \${errorMessage(error)}\` });
+                this.log('error', \`Handler '\${config.handler}' failed: \${errorMessage(error)}\`);`, `                this.runtime.notify({ type: 'handler_failed', threadId: this.thread.threadId,
+                    messageId: message.id, handler: config.handler });
+                // A handler may have updated or explicitly removed its input.
+                const current = this.thread.messages.find(item => item.id === message.id);
+                if (current) {
+                    const status = { ...current.metadata, handler_outcome: 'failed' };
+                    this.thread.store.saveMessages(this.thread.threadId, this.thread.messages.map(item =>
+                        item === current ? { ...current, metadata: status } : item));
+                    current.metadata = status;
+                    this.runtime.notify({ type: 'message_updated', threadId: this.thread.threadId, message: current });
+                }`);
+    }
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");
+  if (part === "contract") declaration = replace(declaration, "export type RuntimeEvent = ",
+    "export type RuntimeEvent = { type: 'handler_failed'; threadId: string; messageId: string; handler: string } | ");
   if (part === "runtime") declaration = replace(declaration, "createThread(input: CreateThreadInput)",
     "createThread(input: CreateThreadInput, deferBootstrap?: boolean)");
   await writeFile(new URL(part + ".d.ts", out), part === "store"

@@ -108,6 +108,14 @@ The alarm retries the same message ID, the handler sees the create hook's
 persisted result, and both message and reply appear once after restart.
 This does not prove recovery during a handler invocation or its side effects.
 
+An exception thrown by a handler records a failed delivery on the input
+message (`metadata.handler_outcome`), logs a runtime-origin error with
+correlation IDs but without raw exception text, and does not fail the thread
+or replay that invocation. A workerd test queues another message before the
+exception, checks its successful delivery, and confirms after restart that
+the failed input and the handler's pre-error write were preserved once.
+An abrupt process loss inside a handler remains a separate release gate.
+
 The fixture also exercises authenticated HTTP Stop. Stop signals only an active
 execution, settles it as idle with `aborted_by_user`, leaves the thread open,
 and does not emit a new frame or store a message on an idle repeat. Tests cover
@@ -141,7 +149,7 @@ storage and crash coverage is still release work.
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
 | [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility and required parent hooks are covered. Remaining: unpacked/global definitions and discovery, additional package manifest validation. |
-| [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write is retried and checked in workerd. Remaining: other queue drain boundaries, handler delivery, tool checkpoints, effects and eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
+| [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. Remaining: other queue drain boundaries, interrupted handler delivery, tool checkpoints, effects and eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped bootstrap, parent/child attachment transfer in both directions. Check prompt and handoff tools, not just function tools. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Remaining: unpacked/local endpoint discovery and collision handling in the combined namespace; real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
