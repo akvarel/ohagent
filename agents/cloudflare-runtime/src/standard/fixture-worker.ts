@@ -3,6 +3,8 @@ import { fixturePack } from "./fixture-pack";
 
 import { secondaryFixture } from "./secondary-fixture";
 
+let failedFirstWrite = false;
+
 const host = standardHost(new Map([
   [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
 ]),
@@ -11,6 +13,12 @@ const host = standardHost(new Map([
   // use the test location header as an authorization decision in an app.
   {
     testClientApi: true,
+    beforeFixtureMessageWrite(messages) {
+      if (!failedFirstWrite && messages.at(-1)?.content === "queue-message-write-failure-fixture") {
+        failedFirstWrite = true;
+        throw Error("Injected message write failure");
+      }
+    },
     failFixtureDeletionAfterFence: req => req.headers.get("x-fixture-delete-failure") === "after-fence",
     managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
     managedAdmin: caller => caller.id === "admin",

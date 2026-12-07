@@ -6,7 +6,8 @@ import { SqliteThreadFiles } from "./files";
 
 export class SqliteThreadStore {
   readonly sql;
-  constructor(readonly storage: DurableObjectStorage, private readonly key: Buffer) {
+  constructor(readonly storage: DurableObjectStorage, private readonly key: Buffer,
+    private readonly beforeFixtureMessageWrite?: (messages: readonly Message[]) => void) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -84,7 +85,10 @@ export class SqliteThreadStore {
       .toArray().map(x => this.load(x.id)!).sort((a, b) => a.created_at - b.created_at);
   }
   loadMessages(id: string) { return this.get<Message[]>(id, "messages", []); }
-  saveMessages(id: string, messages: Message[]) { this.put(id, "messages", messages); }
+  saveMessages(id: string, messages: Message[]) {
+    this.beforeFixtureMessageWrite?.(messages);
+    this.put(id, "messages", messages);
+  }
   loadQueue(id: string) { return this.get<QueueEntry[]>(id, "queue", []); }
   saveQueue(id: string, queue: QueueEntry[]) { this.put(id, "queue", queue); }
   loadEffects(id: string) { return this.get<ScheduledEffect[]>(id, "effects", []); }

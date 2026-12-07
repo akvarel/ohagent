@@ -29,8 +29,12 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
         "runtime.store.files(data.id)");
       source = replace(source, "async persist(input) {", "async persist(input, acceptedId) {");
       source = replace(source, "let message = {\n            id: newId(),", "let message = {\n            id: acceptedId ?? newId(),");
-      source = replace(source, "        this.messages.push(message);",
-        "        if (acceptedId) message.id = acceptedId;\n        this.messages.push(message);");
+      // Do not publish a phantom message to the live cache if SQLite rejects
+      // its write. A subsequent drain must retry persistence and its hooks.
+      source = replace(source, `        this.messages.push(message);
+        this.store.saveMessages(this.data.id, this.messages);`, `        if (acceptedId) message.id = acceptedId;
+        this.store.saveMessages(this.data.id, [...this.messages, message]);
+        this.messages.push(message);`);
       // A retry after persisting a queued message has the same message ID.
       // Never clear messages before their durable writes have completed.
       source = replace(source, `        this.store.saveQueue(this.data.id, []);

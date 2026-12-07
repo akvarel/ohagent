@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ThreadEndpointAuth, ThreadState, ThreadUser } from "@standardagents/spec";
+import type { Message, ThreadEndpointAuth, ThreadState, ThreadUser } from "@standardagents/spec";
 import { parseQualifiedName } from "@standardagents/spec";
 import { Buffer } from "node:buffer";
 import { z } from "zod";
@@ -26,6 +26,7 @@ export interface StandardEndpointIngress {
   // a verified identity; do not let an external caller select the partition.
   managedTenant?(caller: ThreadUser, env: StandardEnv): string | Promise<string>;
   managedAdmin?(caller: ThreadUser, env: StandardEnv): boolean | Promise<boolean>;
+  beforeFixtureMessageWrite?(messages: readonly Message[]): void;
   failFixtureDeletionAfterFence?(req: Request): boolean;
   // These callbacks are a trusted application boundary. The location must
   // come from an application-owned directory, not an unverified tenant header.
@@ -147,7 +148,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
 
     constructor(ctx: DurableObjectState, env: StandardEnv) {
       super(ctx, env);
-      this.#store = new SqliteThreadStore(ctx.storage, decodeKey(env.STANDARD_STORAGE_KEY));
+      this.#store = new SqliteThreadStore(ctx.storage, decodeKey(env.STANDARD_STORAGE_KEY),
+        ingress?.testClientApi ? ingress.beforeFixtureMessageWrite : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }

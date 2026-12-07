@@ -135,6 +135,23 @@ test("accepted handler messages retain their IDs and are delivered once, in pers
     ["handler:ordered one", "handler:ordered two"]);
 });
 
+test("a failed message write retries the accepted queue entry without an in-memory phantom", async () => {
+  const id = await make("handler_probe");
+  const content = "queue-message-write-failure-fixture";
+  const accepted = await post("/threads/message", { ...id, content });
+  assert.equal(accepted.status, 202);
+  const completed = await waitFor(id, hasText("handler:" + content));
+  assert.deepEqual(completed.messages.filter(m => m.role === "user").map(m => m.id), [accepted.body.messageId]);
+  assert.equal(completed.messages.filter(m => m.content === "handler:" + content).length, 1);
+  assert.deepEqual(completed.messages.filter(m => m.content?.startsWith("queue-fixture-commits:"))
+    .map(m => m.content), ["queue-fixture-commits:1"], "a handler must see a durably created message after its create hook");
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(id, "after retry", hasText("handler:after retry"));
+  assert.equal(resumed.messages.filter(m => m.id === accepted.body.messageId).length, 1);
+  assert.equal(resumed.messages.filter(m => m.content === "handler:" + content).length, 1);
+});
+
 test("foreign entry agent resolves its own colliding model, prompt and private tool", async () => {
   const parent = await make();
   const actual = await turn(parent, "spawn-foreign", body => body.children.some(c => c.threadName === "foreign-child"));

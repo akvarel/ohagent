@@ -10,7 +10,7 @@ const agent = defineAgent({ name: "probe", description: "Synthetic proof of tran
       { agent: "child_probe", as: "worker", maxInstances: 2, initUserMessageProperty: "task" },
       { agent: "@fixtures/secondary/probe", as: "foreign_worker", maxInstances: 1, initUserMessageProperty: "task" },
     ] }, sideB: { human: true } });
-const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler",
+const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler", hooks: ["fixture_message_commit"],
   sideA: { handler: "mirror" }, sideB: { human: true } });
 const childAgent = defineAgent({ name: "child_probe", description: "Synthetic internal child",
   sideA: { handler: "mirror" }, sideB: { human: true } });
@@ -118,6 +118,15 @@ const fixtureSystem = defineHook({
   id: "fixture_system", hook: "after_system_message",
   async execute(_state, systemMessage) { return systemMessage + " / fixture-hook"; },
 });
+const fixtureMessageCommit = defineHook({
+  id: "fixture_message_commit", hook: "after_create_message",
+  async execute(state, message) {
+    if (message.role === "user" && message.content === "queue-message-write-failure-fixture") {
+      const commits = Number(await state.getValue("queue-fixture-commits") ?? 0);
+      await state.setValue("queue-fixture-commits", commits + 1);
+    }
+  },
+});
 const tick = defineEffect("Persist a fixture marker", z.object({}), async state => {
   if (state.execution) throw new Error("Expected an idle thread");
   const decision = await state.decide({ model: "scripted", context: "fixture", provider: decisionProvider,
@@ -128,6 +137,10 @@ const tick = defineEffect("Persist a fixture marker", z.object({}), async state 
 });
 const mirror = defineHandler({ description: "Echo on handler-backed turns",
   async execute(state, input) {
+    if (input.content === "queue-message-write-failure-fixture") {
+      const commits = await state.getValue("queue-fixture-commits");
+      await state.injectMessage({ role: "assistant", content: "queue-fixture-commits:" + (commits ?? 0) });
+    }
     if (input.content === "silent-reply") state.emit("mirror", { fixture: true });
     if (input.content === "handler-stop-fixture") {
       const signal = state.execution!.abortSignal;
@@ -152,7 +165,7 @@ export const fixturePack: PackedModule = {
   prompts: { probe_prompt: async () => prompt },
   models: { scripted: async () => model },
   tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool },
-  hooks: { fixture_system: async () => fixtureSystem },
+  hooks: { fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit },
   handlers: { mirror: async () => mirror },
   effects: { tick: async () => tick },
   threadEndpoints: {
