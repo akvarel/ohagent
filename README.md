@@ -49,6 +49,14 @@ It does not expose the daemon's administration or conversation content.
 See [Progress panel setup and security boundaries](docs/PROGRESS_PANEL.md) for
 build instructions, remote configuration, limitations and browser acceptance tests.
 
+## Portable agent routing
+
+The first deployment-aware TS/JS routing slice lives in
+[`agents/deployment-router`](agents/deployment-router/README.md). It provides a
+tenant-scoped agent/model/deployment registry, policy-first JevRouter integration,
+and trusted Jcode-host/Worker adapters. Local CLI and actual workerd acceptance
+tests are included. It is not activated in the existing AaaS pilot or production.
+
 ## Quick Start
 
 ### Docker (recommended)
