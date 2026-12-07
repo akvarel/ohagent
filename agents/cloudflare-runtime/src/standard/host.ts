@@ -26,6 +26,7 @@ export interface StandardEndpointIngress {
   // a verified identity; do not let an external caller select the partition.
   managedTenant?(caller: ThreadUser, env: StandardEnv): string | Promise<string>;
   managedAdmin?(caller: ThreadUser, env: StandardEnv): boolean | Promise<boolean>;
+  pauseFixtureHandlerClaim?(message: Message, env: StandardEnv): Promise<void> | undefined;
   beforeFixtureMessageWrite?(messages: readonly Message[]): void;
   failFixtureDeletionAfterFence?(req: Request): boolean;
   // These callbacks are a trusted application boundary. The location must
@@ -165,7 +166,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     constructor(ctx: DurableObjectState, env: StandardEnv) {
       super(ctx, env);
       this.#store = new SqliteThreadStore(ctx.storage, decodeKey(env.STANDARD_STORAGE_KEY),
-        ingress?.testClientApi ? ingress.beforeFixtureMessageWrite : undefined);
+        ingress?.testClientApi ? ingress.beforeFixtureMessageWrite : undefined,
+        ingress?.testClientApi && ingress.pauseFixtureHandlerClaim
+          ? message => ingress.pauseFixtureHandlerClaim?.(message, env) : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }

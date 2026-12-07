@@ -9,7 +9,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
 let mf, dir, num = 0;
-async function start(root) {
+async function start(root, pauseHandlerClaim = false) {
   const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
   assert(wasm, "Wasm must be statically bundled");
   return new Miniflare({
@@ -20,7 +20,8 @@ async function start(root) {
       ],
       compatibilityDate: "2026-11-30", compatibilityFlags: ["nodejs_compat"],
       durableObjects: { STANDARD_TREES: { className: "StandardTree", useSQLite: true } },
-      bindings: { STANDARD_STORAGE_KEY: "ab".repeat(32) },
+      bindings: { STANDARD_STORAGE_KEY: "ab".repeat(32),
+        FIXTURE_PAUSE_HANDLER_CLAIM: pauseHandlerClaim ? "yes" : "no" },
     }),
     resourcePersistencePath: root,
   });
@@ -637,6 +638,55 @@ test("workerd restart marks an interrupted handler and delivers its queued succe
   assert.equal(resumed.messages.filter(m => m.content === "handler:before-interruption").length, 1);
   assert.equal(resumed.messages.filter(m => m.id === next.body.messageId).length, 1);
   assert.equal(resumed.messages.filter(m => m.content === "handler:after interruption").length, 1);
+});
+
+test("workerd recovers a queued handler input after persistence but before its first claim", async () => {
+  await mf.dispose();
+  mf = await start(dir, true);
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const conn = connect(await upgrade(id, "", owner));
+  const content = "handler-pre-claim-fixture";
+  let mid;
+  try {
+    const accepted = await endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+    assert.equal(accepted.status, 202);
+    mid = accepted.body.messageId;
+    await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_before_handler_claim" && f.data.messageId === mid);
+    const persisted = (await post("/threads/status", id)).body;
+    assert.equal(persisted.messages.find(m => m.id === mid).metadata.handler_delivered, undefined);
+    assert(!hasText("handler:" + content)(persisted));
+  } finally { conn.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  // Wake without accepting a new message that could mask a lost queue item.
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const recovered = await waitFor(id, hasText("handler:" + content));
+  assert.deepEqual(recovered.messages.filter(m => m.role === "user").map(m => m.id), [mid]);
+  assert.equal(recovered.messages.find(m => m.id === mid).metadata.handler_delivered, true);
+  const final = await turn(id, "after pre-claim recovery", hasText("handler:after pre-claim recovery"));
+  assert.deepEqual(final.messages.filter(m => m.role === "assistant").map(m => m.content),
+    ["handler:" + content, "handler:after pre-claim recovery"]);
+});
+
+test("deleting an unclaimed handler input also drops its durable wake", async () => {
+  await mf.dispose();
+  mf = await start(dir, true);
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const conn = connect(await upgrade(id, "", owner));
+  const content = "handler-pre-claim-fixture";
+  try {
+    const accepted = await endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+    assert.equal(accepted.status, 202);
+    const mid = accepted.body.messageId;
+    await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_before_handler_claim" && f.data.messageId === mid);
+    assert.equal((await endpoint(id, "/messages/" + mid, { ...owner, method: "DELETE" })).status, 200);
+  } finally { conn.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(id, "after pending deletion", hasText("handler:after pending deletion"));
+  assert.deepEqual(resumed.messages.map(m => m.content), ["after pending deletion", "handler:after pending deletion"]);
 });
 
 async function managed(path, token = "fixture-owner", method = "GET", data, headers = {}) {

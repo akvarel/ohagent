@@ -35,6 +35,10 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
         this.store.saveMessages(this.data.id, this.messages);`, `        if (acceptedId) message.id = acceptedId;
         this.store.saveMessages(this.data.id, [...this.messages, message]);
         this.messages.push(message);`);
+      source = replace(source, `        this.messages = this.messages.filter((message) => message.id !== messageId && !(message.role === 'tool' && message.tool_call_id && toolCallIds.has(message.tool_call_id)));
+        this.store.saveMessages(this.data.id, this.messages);`, `        const remaining = this.messages.filter((message) => message.id !== messageId && !(message.role === 'tool' && message.tool_call_id && toolCallIds.has(message.tool_call_id)));
+        this.store.saveMessageDeletion(this.data.id, remaining, messageId);
+        this.messages = remaining;`);
       // A retry after persisting a queued message has the same message ID.
       // Never clear messages before their durable writes have completed.
       source = replace(source, `        this.store.saveQueue(this.data.id, []);
@@ -62,8 +66,22 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
                 }, entry.id);
             }
         }
-        const drained = new Set(queue.map(entry => entry.id));
-        this.store.saveQueue(this.data.id, this.store.loadQueue(this.data.id).filter(entry => !drained.has(entry.id)));
+        // Preserve the wake until a handler for this input owns a durable
+        // claim. A prompt or human side still consumes its queue normally.
+        const persisted = new Map(this.messages.map(message => [message.id, message]));
+        const drained = new Set(queue.filter(entry => {
+            if (entry.kind !== 'message') return true;
+            const message = persisted.get(entry.id);
+            if (!message || message.role === 'tool' || message.role === 'system' || message.metadata?.handler_delivered)
+                return true;
+            const recorded = message.metadata?.side;
+            const origin = recorded === 'a' || recorded === 'b' ? recorded : message.role === 'assistant' ? 'a' : 'b';
+            const target = origin === 'a' ? 'b' : 'a';
+            const config = target === 'a' ? this.agent.sideA : this.agent.sideB;
+            return entry.side !== target || !config?.handler;
+        }).map(entry => entry.id));
+        if (drained.size)
+            this.store.saveQueue(this.data.id, this.store.loadQueue(this.data.id).filter(entry => !drained.has(entry.id)));
         return queue.filter((entry) => entry.kind === 'tool');`);
 
     }
@@ -145,7 +163,13 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       // is observable without re-executing an invocation of unknown outcome.
       source = replace(source, `            metadata.handler_delivered = true;
             this.thread.store.saveMessages(this.thread.threadId, this.thread.messages);`,
-        `            this.thread.store.beginHandler(this.thread.threadId, this.thread.messages, message);`);
+        `            const pause = this.thread.store.pauseFixtureHandlerClaim?.(message);
+            if (pause) {
+                this.runtime.emit(this.thread, 'fixture_before_handler_claim', { messageId: message.id });
+                await pause;
+                if (this.userAborted) break;
+            }
+            this.thread.store.beginHandler(this.thread.threadId, this.thread.messages, message);`);
       source = replace(source, `            try {
                 await handler.execute(this.thread, message);
             }

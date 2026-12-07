@@ -13,6 +13,10 @@ const host = standardHost(new Map([
   // use the test location header as an authorization decision in an app.
   {
     testClientApi: true,
+    pauseFixtureHandlerClaim(message, env) {
+      if ((env as { FIXTURE_PAUSE_HANDLER_CLAIM?: string }).FIXTURE_PAUSE_HANDLER_CLAIM === "yes" &&
+          message.content === "handler-pre-claim-fixture") return new Promise<void>(() => {});
+    },
     beforeFixtureMessageWrite(messages) {
       if (!failedFirstWrite && messages.at(-1)?.content === "queue-message-write-failure-fixture") {
         failedFirstWrite = true;

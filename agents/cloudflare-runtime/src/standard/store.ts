@@ -7,7 +7,8 @@ import { SqliteThreadFiles } from "./files";
 export class SqliteThreadStore {
   readonly sql;
   constructor(readonly storage: DurableObjectStorage, private readonly key: Buffer,
-    private readonly beforeFixtureMessageWrite?: (messages: readonly Message[]) => void) {
+    private readonly beforeFixtureMessageWrite?: (messages: readonly Message[]) => void,
+    readonly pauseFixtureHandlerClaim?: (message: Message) => Promise<void> | undefined) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -89,11 +90,23 @@ export class SqliteThreadStore {
     this.beforeFixtureMessageWrite?.(messages);
     this.put(id, "messages", messages);
   }
+  #ackQueuedMessage(id: string, messageId: string) {
+    const queue = this.loadQueue(id);
+    const remaining = queue.filter(entry => entry.kind !== "message" || entry.id !== messageId);
+    if (remaining.length !== queue.length) this.saveQueue(id, remaining);
+  }
+  saveMessageDeletion(id: string, messages: Message[], messageId: string) {
+    this.storage.transactionSync(() => {
+      this.saveMessages(id, messages);
+      this.#ackQueuedMessage(id, messageId);
+    });
+  }
   beginHandler(id: string, messages: Message[], message: Message) {
     const metadata = { ...message.metadata, handler_delivered: true };
     this.storage.transactionSync(() => {
       this.saveMessages(id, messages.map(item => item === message ? { ...message, metadata } : item));
       this.put(id, "handler_in_flight", message.id);
+      this.#ackQueuedMessage(id, message.id);
     });
     message.metadata = metadata;
   }
