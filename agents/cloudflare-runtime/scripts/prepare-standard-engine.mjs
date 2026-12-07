@@ -128,7 +128,10 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = namespacePatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
-  await copyFile(join(dist, part + ".d.ts"), new URL(part + ".d.ts", out));
+  const declaration = await readFile(join(dist, part + ".d.ts"), "utf8");
+  await writeFile(new URL(part + ".d.ts", out), part === "store"
+    ? replace(declaration, "role: 'user' | 'assistant';", "role: 'user' | 'assistant' | 'system';")
+    : declaration);
 }
 await copyFile(join(dist, "..", "LICENSE"), new URL("UPSTREAM-LICENSE", out));
 

@@ -79,6 +79,15 @@ responses, controller mounting, foreign package scope, request body forwarding,
 at-rest QuickJS execution during an active turn, and endpoint writes after
 restart. They make no external model or provider calls.
 
+The workerd-only client HTTP harness also exercises authenticated
+message reads with filtering and pagination, message deletion (including
+tool-result cascade), and binary file reads with the required response
+headers. Message acceptance validates and writes attachments in the same
+SQLite transaction as the queue entry; a successful response returns the
+eventual message ID. The harness verifies a completed message and its file
+after restarting workerd. It is not a deployment profile, and does not
+publish pending stream frames yet.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
@@ -87,7 +96,7 @@ restart. They make no external model or provider calls.
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | Fault injection across queue drain, handler delivery, tool checkpoints, effects and eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped bootstrap, parent/child attachment transfer in both directions. Check prompt and handoff tools, not just function tools. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Remaining: unpacked/local endpoint discovery and collision handling in the combined namespace; real identity and thread-directory binding are deployment integration. |
-| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility: named routes, bearer authentication, single-use tickets, WebSocket frames, stop semantics and files. The private fixture API is not this API. |
+| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Remaining: agent/thread management and directory, stop, bearer and ticket lifecycle, all WebSocket frames (including pending accepted messages), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Run the complete isolation, linking, export-resolution, cloning, memory-limit and termination suite in workerd, including timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 

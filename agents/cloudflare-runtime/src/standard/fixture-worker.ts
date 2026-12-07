@@ -10,6 +10,7 @@ const host = standardHost(new Map([
   // Synthetic routing and identities ONLY. Never expose this fixture or
   // use the test location header as an authorization decision in an app.
   {
+    testClientMessages: true,
     async locate(req) {
       const tree = req.headers.get("x-fixture-tree");
       return tree ? { tenant: req.headers.get("x-fixture-tenant") ?? "tenant-1", tree } : null;

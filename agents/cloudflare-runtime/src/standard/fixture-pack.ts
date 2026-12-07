@@ -111,7 +111,8 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
       await state.setValue("activeStarted", true);
       await new Promise(resolve => setTimeout(resolve, 750));
     }
-    await state.injectMessage({ role: "assistant", content: "handler:" + (input.content ?? "") });
+    await state.injectMessage({ role: "assistant", content: "handler:" + (input.content ?? ""),
+      silent: input.content === "silent-reply" });
   } });
 
 export const fixturePack: PackedModule = {

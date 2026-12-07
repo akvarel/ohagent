@@ -12,10 +12,14 @@ import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
 import { registerCatalog } from "./registry";
 import type { PackedModule } from "./registry";
 import { SqliteThreadStore } from "./store";
+import { clientMessageResponse, hasClientMessageRoute } from "./client-messages";
 import { endpointCaller, endpointError, invokeEndpoint, parseEndpointPath, registerEndpoints } from "./endpoints";
 
 export interface StandardEndpointIngress {
   prefix?: string;
+  // Intermediate HTTP conformance harness only. Leave disabled for deployment
+  // until the full client route set and WebSocket contract are implemented.
+  testClientMessages?: true;
   // These callbacks are a trusted application boundary. The location must
   // come from an application-owned directory, not an unverified tenant header.
   locate(req: Request, env: StandardEnv, thread: string): Promise<{ tenant: string; tree: string } | null>;
@@ -162,16 +166,22 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const parsed = parseEndpointPath(new URL(req.url), prefix);
       if (!parsed || "error" in parsed || parsed.thread !== threadId)
         return endpointError(400, "invalid_thread_id", "Invalid thread ID");
+      const isMessageRoute = ingress?.testClientMessages && hasClientMessageRoute(parsed.path);
+      if (isMessageRoute && !auth.caller) return endpointError(401, "unauthenticated", "Authentication is required");
+      if (isMessageRoute && !auth.threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
       const record = this.#store.load(threadId);
       if (!record) return endpointError(404, "thread_not_found", "Thread not found");
-      const found = matchEndpoint(req.method, parsed.path);
-      if (!found) return endpointError(404, "endpoint_not_found", "Thread endpoint not found");
+      const found = isMessageRoute ? undefined : matchEndpoint(req.method, parsed.path);
+      if (!isMessageRoute && !found) return endpointError(404, "endpoint_not_found", "Thread endpoint not found");
       try {
         const full = this.#store.get<string>("", "package", "");
         const packageId = full.slice(0, full.lastIndexOf("@"));
         const { catalog } = await this.#getProject(packageId);
         this.#runtime ??= this.#createRuntime(catalog, packageId);
         const live = this.#runtime.threadFor(record);
+        if (!found)
+          return await this.#namespace.run(parseQualifiedName(record.agent_id)[0] ?? packageId,
+            () => clientMessageResponse(req, parsed.path, live, this.#store, () => this.#kick()));
         // Keep the canonical thread/store and concurrent execution untouched.
         // Endpoint methods still see at-rest context even during an active turn.
         const atRest = new Proxy(live, {
@@ -184,7 +194,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         // Handlers can enqueue work or schedule effects between turns.
         this.#kick();
         return response;
-      } catch {
+      } catch (error) {
+        if (isMessageRoute && error instanceof HttpError)
+          return endpointError(error.status === 413 ? 400 : error.status, error.code, error.message);
         return endpointError(500, "endpoint_failed", "Thread endpoint failed");
       }
     }
@@ -262,6 +274,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           return endpointError(404, "thread_not_found", "Thread not found");
         try {
           const caller = endpointCaller(await ingress.authenticate(req, env));
+          if (ingress.testClientMessages && hasClientMessageRoute(parsed.path) && !caller)
+            return endpointError(401, "unauthenticated", "Authentication is required");
           const location = await ingress.locate(req, env, thread);
           if (!location) return endpointError(404, "thread_not_found", "Thread not found");
           const { tenant, tree } = base.parse(location);

@@ -251,3 +251,80 @@ test("packed handlers receive the original request and at-rest state during an a
   const restored = await endpoint(id, "/admin/payload", { token: "fixture-owner" });
   assert.deepEqual(restored.body, { payload: { value: 17 } });
 });
+
+test("client HTTP slice authorizes and reads filtered message pages in chronological order", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  await turn(id, "ordinary", hasText("handler:ordinary"));
+  await turn(id, "silent-reply", hasText("handler:silent-reply"));
+  assert.equal((await endpoint(id, "/messages")).status, 401);
+  assert.equal((await endpoint(id, "/messages", { token: "fixture-visitor" })).status, 403);
+  const recent = await endpoint(id, "/messages?limit=2", owner);
+  assert.equal(recent.status, 200);
+  assert.equal(recent.body.total, 3);
+  assert.equal(recent.body.hasMore, true);
+  assert.deepEqual(recent.body.messages.map(m => m.content), ["handler:ordinary", "silent-reply"]);
+  const all = await endpoint(id, "/messages?includeSilent=true&order=asc", owner);
+  assert.equal(all.body.total, 4);
+  assert.equal(all.body.hasMore, false);
+  assert.equal(all.body.messages.at(-1).silent, true);
+  assert.equal(all.body.messages[0].attachments, null);
+  const oldest = await endpoint(id, "/messages?offset=2&limit=2", owner);
+  assert.deepEqual(oldest.body.messages.map(m => m.content), ["ordinary"]);
+  assert.equal(oldest.body.hasMore, false);
+  assert.equal((await endpoint(id, "/messages?offset=-1", owner)).status, 400);
+});
+
+test("client HTTP slice durably accepts files and messages, keeps IDs, and sends safe MIME headers", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = { ...owner, method: "POST" };
+  const valid = { name: "test %.html", data: btoa("fixture html"), mimeType: "text/html; charset=utf-8" };
+  const malformed = await endpoint(id, "/messages", { ...submit, data: { role: "user", attachments: [
+    valid, { name: "bad.txt", mimeType: "text/plain", data: "%%%" },
+  ] } });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.error.code, "invalid_attachment_data");
+  assert.equal((await endpoint(id, "/messages", owner)).body.total, 0);
+  assert.equal((await endpoint(id, "/messages", { ...submit, data: { role: "user", content: "  " } })).status, 400);
+  const accepted = await endpoint(id, "/messages", { ...submit, data: { role: "system", attachments: [valid] } });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  assert.equal(accepted.body.status, "queued");
+  await waitFor(id, state => state.messages.some(m => m.id === accepted.body.messageId));
+  await mf.dispose();
+  mf = await start(dir);
+  const page = await endpoint(id, "/messages", owner);
+  const persisted = page.body.messages.find(m => m.id === accepted.body.messageId);
+  assert.equal(persisted.role, "system");
+  assert.equal(persisted.attachments[0].name, valid.name);
+  const url = "http://runtime/standard/threads/" + id.thread + "/fs" + persisted.attachments[0].path.split("/").map(encodeURIComponent).join("/");
+  const headers = { authorization: "Bearer fixture-owner", "x-fixture-tree": id.tree };
+  const file = await mf.dispatchFetch(url, { headers });
+  assert.equal(file.status, 200);
+  assert.equal(file.headers.get("content-type"), valid.mimeType);
+  assert.equal(file.headers.get("content-disposition"), "attachment");
+  assert.equal(file.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(await file.text(), "fixture html");
+  const foreign = await mf.dispatchFetch(url, { headers: { ...headers, authorization: "Bearer fixture-visitor" } });
+  assert.equal(foreign.status, 403);
+  await foreign.body.cancel();
+  assert.equal((await endpoint(id, "/fs/missing", owner)).status, 404);
+  assert.equal((await endpoint(id, "/messages/" + persisted.id, { ...owner, method: "DELETE" })).status, 200);
+  assert.equal((await endpoint(id, "/messages/" + persisted.id, { ...owner, method: "DELETE" })).status, 404);
+  assert.equal((await post("/threads/terminate", id)).status, 200);
+  assert.equal((await endpoint(id, "/messages", { ...submit, data: { role: "user", content: "late" } })).status, 423);
+  assert.equal((await endpoint(id, "/messages", owner)).status, 200);
+});
+
+test("client HTTP deletion cascades from an assistant tool call to its results", async () => {
+  const id = await make();
+  await turn(id, "record", hasText("fixture-ok"));
+  const owner = { token: "fixture-owner" };
+  const page = await endpoint(id, "/messages?depth=5&includeSilent=true", owner);
+  const ownerMessage = page.body.messages.find(m => m.role === "assistant" && m.tool_calls);
+  assert(ownerMessage, JSON.stringify(page.body));
+  assert(page.body.messages.some(m => m.role === "tool"));
+  assert.equal((await endpoint(id, "/messages/" + ownerMessage.id, { ...owner, method: "DELETE" })).status, 200);
+  const after = await endpoint(id, "/messages?depth=5&includeSilent=true", owner);
+  assert(!after.body.messages.some(m => m.id === ownerMessage.id || m.role === "tool"));
+});
