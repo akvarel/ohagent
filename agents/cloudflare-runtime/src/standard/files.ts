@@ -20,6 +20,9 @@ function mime(p: string) {
 export class SqliteThreadFiles {
   constructor(private store: SqliteThreadStore, readonly root: string) {}
   private get sql() { return this.store.sql; }
+  private writable() {
+    if (this.store.deletionRoot(this.root)) throw Error("Thread files are closed to writes");
+  }
   private set(record: FileRecord) {
     this.sql.exec("INSERT OR REPLACE INTO sa_files VALUES(?,?,?)", this.root, record.path, JSON.stringify(record));
     return record;
@@ -42,6 +45,7 @@ export class SqliteThreadFiles {
       updatedAt: p === "/" ? 0 : now, ...(opts.width && { width: opts.width }), ...(opts.height && { height: opts.height }) };
   }
   mkdirFile(p: string): FileRecord {
+    this.writable();
     p = normalize(p);
     const original = this.statFile(p);
     if (original?.isDirectory) return original;
@@ -50,6 +54,7 @@ export class SqliteThreadFiles {
     return this.set(this.make(p, true, 0, {}));
   }
   writeFile(p: string, value: string | ArrayBuffer, type?: string, opts: WriteFileOptions = {}) {
+    this.writable();
     p = normalize(p);
     const bytes = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     if (bytes.length > MAX_FILE) throw Error("Thread file exceeds limit");
@@ -96,6 +101,7 @@ export class SqliteThreadFiles {
     return { entries: this.all().filter(x => posix.dirname(x.path) === p) };
   }
   unlinkFile(p: string) {
+    this.writable();
     const found = this.statFile(p);
     if (found?.isDirectory) throw Error("Not a file");
     this.store.storage.transactionSync(() => {
@@ -104,12 +110,14 @@ export class SqliteThreadFiles {
     });
   }
   rmdirFile(p: string) {
+    this.writable();
     const record = this.statFile(p);
     if (!record?.isDirectory || record.path === "/" || this.readdirFile(p).entries.length)
       throw Error("Cannot remove thread directory");
     this.sql.exec("DELETE FROM sa_files WHERE id=? AND path=?", this.root, record.path);
   }
   moveFile(source: string, target: string): FileRecord {
+    this.writable();
     source = normalize(source); target = normalize(target);
     if (source === "/" || !this.statFile(source) || this.statFile(target) || target.startsWith(source + "/"))
       throw Error("Invalid thread file move");

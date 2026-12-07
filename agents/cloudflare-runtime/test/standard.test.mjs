@@ -655,3 +655,67 @@ test("owned thread listing respects pagination and admin cannot cross tenants", 
   assert(first.body.threads[0].last_activity_at >= second.body.threads[0].last_activity_at);
   assert.equal((await managed("/threads/" + other.body.threadId, "fixture-admin")).status, 404);
 });
+
+async function waitManaged(predicate) {
+  const end = Date.now() + 4000;
+  let latest;
+  do {
+    latest = await managed("/threads");
+    assert.equal(latest.status, 200);
+    const found = latest.body.threads.find(predicate);
+    if (found) return found;
+    await sleep(12);
+  } while (Date.now() < end);
+  assert.fail(JSON.stringify(latest));
+}
+
+test("recursive client deletion closes streams, aborts active descendants and removes their state", async () => {
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/probe" });
+  assert.equal(made.status, 200);
+  const title = "/threads/" + made.body.threadId;
+  assert.equal((await managed(title + "/messages", "fixture-owner", "POST", { role: "user", content: "spawn-child" })).status, 202);
+  const child = await waitManaged(t => t.parent === made.body.threadId);
+  const sub = "/threads/" + child.id;
+  const rootSocket = connect(await upgrade({ thread: made.body.threadId, tree: "", tenant: "tenant-1" }, "", { token: "fixture-owner" }));
+  const childSocket = connect(await upgrade({ thread: child.id, tree: "", tenant: "tenant-1" }, "", { token: "fixture-owner" }));
+  const onClose = c => new Promise(resolve => c.ws.addEventListener("close", event => resolve(event.code), { once: true }));
+  const closeRoot = onClose(rootSocket), closeChild = onClose(childSocket);
+  try {
+    assert.equal((await managed(title, "fixture-visitor", "DELETE")).status, 403);
+    const upload = await managed(sub + "/messages", "fixture-owner", "POST", {
+      role: "user", content: "handler-stop-fixture", attachments: [{ name: "child.txt", mimeType: "text/plain", data: btoa("child") }],
+    });
+    assert.equal(upload.status, 202);
+    await frameUntil(childSocket, f => f.type === "message_data" && f.message_id === upload.body.messageId && f.data.metadata.handler_delivered);
+    const deleted = await managed(title, "fixture-owner", "DELETE");
+    assert.equal(deleted.status, 200, JSON.stringify(deleted));
+    assert.deepEqual(deleted.body, { success: true, threadId: made.body.threadId, deletedThreadIds: [made.body.threadId, child.id], deletedCount: 2 });
+    assert.equal(await closeRoot, 1000);
+    assert.equal(await closeChild, 1000);
+    assert(!childSocket.frames.some(f => f.type === "message_data" && f.data.content === "handler:handler-stop-fixture"));
+    for (const path of [title, sub, sub + "/messages", title + "/stream"]) {
+      assert.equal((await managed(path)).status, 404, path);
+    }
+    assert.equal((await managed(sub + "/messages", "fixture-owner", "POST", { role: "user", content: "late" })).status, 404);
+    assert.equal((await managed(title, "fixture-owner", "DELETE")).status, 404);
+    assert(!(await managed("/threads")).body.threads.some(t => t.id === child.id || t.id === made.body.threadId));
+  } finally { rootSocket.ws.close(1000); childSocket.ws.close(1000); }
+});
+
+test("interrupted deletion persists the fence across restart and an authorized retry completes it", async () => {
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/handler_probe" });
+  assert.equal(made.status, 200);
+  const title = "/threads/" + made.body.threadId;
+  const failure = await managed(title, "fixture-owner", "DELETE", undefined, { "x-fixture-delete-failure": "after-fence" });
+  assert.equal(failure.status, 503);
+  assert.equal((await managed(title)).status, 200, "the owner can still address the fenced root");
+  await mf.dispose();
+  mf = await start(dir);
+  const rejected = await managed(title + "/messages", "fixture-owner", "POST", { role: "user", content: "must not run" });
+  assert.equal(rejected.status, 423);
+  assert.equal((await managed(title + "/stream")).status, 503);
+  const retried = await managed(title, "fixture-owner", "DELETE");
+  assert.deepEqual(retried.body.deletedThreadIds, [made.body.threadId]);
+  assert.equal(retried.status, 200);
+  assert.equal((await managed(title + "/stream")).status, 404);
+});

@@ -121,6 +121,15 @@ fixture directory groups rows by tenant and initial package and fans out
 across the installed catalog; a production deployment still needs bounded
 indexing, a real identity adapter, and a public-endpoint locator where needed.
 
+Client-managed threads can also be deleted recursively. SQLite first fences
+the entire descendant set against new work and late writes. The runtime
+signals active runs, closes streams with code 1000, and removes message,
+attachment, queue, effect, metadata and KV rows together. The retained fence
+contains UUIDs only. A simulated post-fence failure stays closed to work after
+workerd restart, and an authorized retry finishes the deletion. Non-cooperative
+runs cause a retryable failure rather than a false confirmation; exhaustive
+storage and crash coverage is still release work.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
@@ -129,7 +138,7 @@ indexing, a real identity adapter, and a public-endpoint locator where needed.
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | Fault injection across queue drain, handler delivery, tool checkpoints, effects and eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped bootstrap, parent/child attachment transfer in both directions. Check prompt and handoff tools, not just function tools. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Remaining: unpacked/local endpoint discovery and collision handling in the combined namespace; real identity and thread-directory binding are deployment integration. |
-| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update are verified with synthetic identities. Remaining: recursive deletion and recovery, production directory and identity, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
+| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Run the complete isolation, linking, export-resolution, cloning, memory-limit and termination suite in workerd, including timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 

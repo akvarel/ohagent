@@ -11,6 +11,27 @@ export function stopPatch(part, source, replace) {
         run.endReason = 'aborted_by_user';
         run.abort.abort(new Error('aborted_by_user'));
     }
+    async waitForDeletion(ids) {
+        const draining = [];
+        for (const id of ids) {
+            const run = this.executions.get(id);
+            if (!run) continue;
+            this.abortByUser(id);
+            draining.push(run.done);
+        }
+        await Promise.allSettled(draining);
+    }
+    forgetDeleted(ids, parent) {
+        for (const id of ids) this.threads.delete(id);
+        if (parent) {
+            const thread = this.threads.get(parent);
+            if (thread) thread.data.children = thread.data.children.filter(child => !ids.includes(child.reference));
+        }
+        const deleted = new Set(ids);
+        for (const key of this.providers.keys()) {
+            if (deleted.has(JSON.parse(key)[0])) this.providers.delete(key);
+        }
+    }
     requestSessionStop(thread, options) {`);
   source = replace(source, "                this.runtime.onEvent?.({ type: 'error', threadId: this.thread.threadId, message: `Handler",
     "                if (this.userAborted) break;\n                this.runtime.onEvent?.({ type: 'error', threadId: this.thread.threadId, message: `Handler");
@@ -48,5 +69,5 @@ export function stopPatch(part, source, replace) {
 export function stopDeclarations(part, source, replace) {
   if (part !== "runtime") return source;
   return replace(source, "    isBusy(threadId: string): boolean;",
-    "    isBusy(threadId: string): boolean;\n    abortByUser(threadId: string): void;");
+    "    isBusy(threadId: string): boolean;\n    abortByUser(threadId: string): void;\n    waitForDeletion(ids: string[]): Promise<void>;\n    forgetDeleted(ids: string[], parent: string | null): void;");
 }

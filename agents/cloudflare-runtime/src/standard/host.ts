@@ -26,6 +26,7 @@ export interface StandardEndpointIngress {
   // a verified identity; do not let an external caller select the partition.
   managedTenant?(caller: ThreadUser, env: StandardEnv): string | Promise<string>;
   managedAdmin?(caller: ThreadUser, env: StandardEnv): boolean | Promise<boolean>;
+  failFixtureDeletionAfterFence?(req: Request): boolean;
   // These callbacks are a trusted application boundary. The location must
   // come from an application-owned directory, not an unverified tenant header.
   locate(req: Request, env: StandardEnv, thread: string): Promise<{ tenant: string; tree: string } | null>;
@@ -87,6 +88,7 @@ class CloudRuntime extends Runtime {
   override start(thread: Thread, side: "a" | "b" = "a") {
     if (this.#deferStart.getStore()) return Promise.resolve();
     const store = this.store as unknown as SqliteThreadStore;
+    if (store.deletionRoot(thread.threadId)) return Promise.resolve();
     if (!store.get(thread.threadId, "defer_bootstrap", false))
       return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.start(this.threadFor(thread.data), side));
     return this.namespace.run(this.packageOf(thread.data.agent_id), async () => {
@@ -96,10 +98,16 @@ class CloudRuntime extends Runtime {
         this.#bootstrap.set(thread.threadId, pending);
       }
       try { await pending; } finally { this.#bootstrap.delete(thread.threadId); }
+      if (store.deletionRoot(thread.threadId)) return;
       return super.start(this.threadFor(thread.data), side);
     });
   }
+  async drainDeletion(ids: string[]) {
+    await Promise.allSettled(ids.map(id => this.#bootstrap.get(id)));
+    await this.waitForDeletion(ids);
+  }
   override runEffect(threadId: string, effectId: string) {
+    if ((this.store as unknown as SqliteThreadStore).deletionRoot(threadId)) return Promise.resolve();
     const row = this.store.load(threadId);
     // Qualified scheduled effects keep their originating package even if a
     // supported cross-package handoff changed the agent on the thread.
@@ -135,6 +143,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     #namespace = new AsyncLocalStorage<string>();
     #runtime: CloudRuntime | undefined;
     #tickets: StreamTickets | undefined;
+    #deleting = new Map<string, Promise<string[]>>();
 
     constructor(ctx: DurableObjectState, env: StandardEnv) {
       super(ctx, env);
@@ -173,7 +182,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       return new CloudRuntime({ registry: catalog.scope(packageId),
         store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0,
         streamAssistant: ingress?.testClientApi,
-        onEvent: ingress?.testClientApi ? event => publishRuntimeEvent(this.ctx, event) : undefined },
+        onEvent: ingress?.testClientApi ? event => {
+          if (!this.#store.deletionRoot(event.threadId)) publishRuntimeEvent(this.ctx, event);
+        } : undefined },
         catalog, packageId, this.#namespace);
     }
 
@@ -196,7 +207,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const runtime = this.#runtime;
       const starts: Promise<void>[] = [];
       for (const row of this.#store.list()) {
-        if (row.terminated) continue;
+        if (row.terminated || this.#store.deletionRoot(row.id)) continue;
         if (row.status.state === "running" && !runtime.isBusy(row.id)) {
           const stopped = this.#store.get<number | null>(row.id, "user_stop_since", null) === row.status.since;
           row.status = stopped ? { state: "idle", since: Date.now() * 1000, reason: "aborted_by_user" }
@@ -213,7 +224,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       await this.ctx.blockConcurrencyWhile(async () => {
         let next = Infinity;
         for (const row of this.#store.list()) {
-          if (row.terminated) continue;
+          if (row.terminated || this.#store.deletionRoot(row.id)) continue;
           if (this.#store.loadQueue(row.id).length) next = Math.min(next, Date.now() + 1);
           for (const eff of this.#store.loadEffects(row.id)) next = Math.min(next, Math.ceil(eff.scheduledAt / 1000));
         }
@@ -245,13 +256,47 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       return record ? { owner: record.user_id } : null;
     }
 
-    async managedThreadResponse(req: Request, threadId: string) {
+    async #deleteManagedThread(threadId: string, injectedFailure: boolean) {
+      const existing = this.#deleting.get(threadId);
+      if (existing) return existing;
+      const selection = this.#store.beginDeletion(threadId);
+      if (!selection) throw new HttpError(404, "thread_not_found");
+      for (const id of selection.ids) {
+        for (const socket of this.ctx.getWebSockets(id)) {
+          try { socket.close(1000, "Thread deleted"); } catch { /* already closed */ }
+        }
+      }
+      const work = (async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            this.#runtime?.drainDeletion(selection.ids) ?? Promise.resolve(),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(Error("Thread deletion is waiting for execution to stop")), 2000);
+            }),
+          ]);
+        } finally { clearTimeout(timer); }
+        if (injectedFailure) throw Error("Fixture storage failure after deletion fence");
+        const removed = this.#store.completeDeletion(threadId, selection.parent);
+        this.#runtime?.forgetDeleted(removed, selection.parent);
+        return [threadId, ...removed.filter(id => id !== threadId)];
+      })();
+      this.#deleting.set(threadId, work);
+      try { return await work; } finally { this.#deleting.delete(threadId); }
+    }
+
+    async managedThreadResponse(req: Request, threadId: string, injectedFailure = false) {
       try {
+        if (req.method === "DELETE") {
+          const ids = await this.#deleteManagedThread(threadId, injectedFailure);
+          return Response.json({ success: true, threadId, deletedThreadIds: ids, deletedCount: ids.length });
+        }
         const input = req.method === "PATCH" ? parse(clientUpdateThread, await readJson(req, 48000, true)) : null;
         const catalog = await catalogForMetadata();
         const record = this.#store.load(threadId);
         if (!record) return endpointError(404, "thread_not_found", "Thread not found");
         if (input) {
+          if (this.#store.deletionRoot(threadId)) return endpointError(503, "thread_deleting", "Thread is being deleted");
           this.#store.storage.transactionSync(() => {
             this.#store.put(threadId, "tags", input.tags);
             this.#store.put(threadId, "tags_updated", Date.now() * 1000);
@@ -267,8 +312,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           status: record.status,
         });
       } catch (error) {
-        if (error instanceof HttpError) return endpointError(400, error.code, error.message);
-        return endpointError(500, "thread_failed", "Thread request failed");
+        if (error instanceof HttpError) return endpointError(error.status === 413 ? 400 : error.status, error.code, error.message);
+        return endpointError(503, "thread_failed", "Thread request did not complete");
       }
     }
 
@@ -301,6 +346,10 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         return endpointError(400, "unexpected_body", "Stop does not take a request body");
       const record = this.#store.load(threadId);
       if (!record) return endpointError(404, "thread_not_found", "Thread not found");
+      if (this.#store.deletionRoot(threadId))
+        return isMessageRoute && req.method === "POST"
+          ? endpointError(423, "thread_terminated", "Thread cannot accept work")
+          : endpointError(503, "thread_deleting", "Thread is being deleted");
       if (stop) {
         if (record.status.state === "running" && this.#runtime?.isBusy(threadId)) {
           // Save the request for this run before signaling. A later run
@@ -349,6 +398,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         const thread = url.searchParams.get("thread") ?? "";
         const record = this.#store.load(thread);
         if (!record) return endpointError(404, "thread_not_found", "Thread not found");
+        if (this.#store.deletionRoot(thread)) return endpointError(503, "thread_deleting", "Thread is being deleted");
         if (!wantsUpgrade(req)) return endpointError(400, "websocket_required", "WebSocket upgrade is required");
         return upgradeStream(this.ctx, req, thread, record.status);
       }
@@ -476,7 +526,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           return endpointError(404, "thread_not_found", "Thread not found");
         try {
           const manage = ingress.testClientApi && ingress.managedTenant && parsed.path.length === 0 &&
-            !url.pathname.endsWith("/") && (req.method === "GET" || req.method === "PATCH");
+            !url.pathname.endsWith("/") && (req.method === "GET" || req.method === "PATCH" || req.method === "DELETE");
           const stream = ingress.testClientApi && parsed.path.length === 1 && parsed.path[0] === "stream";
           let caller: ThreadUser | null;
           if (stream && url.searchParams.has("ticket")) {
@@ -505,7 +555,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           }
           if (manage && stub) {
             if (!threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
-            return await stub.managedThreadResponse(req, thread);
+            return await stub.managedThreadResponse(req, thread, ingress.failFixtureDeletionAfterFence?.(req) ?? false);
           }
           if (!stub) {
             const location = await ingress.locate(req, env, thread);

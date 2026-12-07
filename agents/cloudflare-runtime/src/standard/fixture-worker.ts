@@ -11,6 +11,7 @@ const host = standardHost(new Map([
   // use the test location header as an authorization decision in an app.
   {
     testClientApi: true,
+    failFixtureDeletionAfterFence: req => req.headers.get("x-fixture-delete-failure") === "after-fence",
     managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
     managedAdmin: caller => caller.id === "admin",
     async locate(req) {

@@ -11,6 +11,8 @@ export class SqliteThreadStore {
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_files(id TEXT, path TEXT, record TEXT NOT NULL, PRIMARY KEY(id,path))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_deletion_fence(id TEXT PRIMARY KEY, root TEXT NOT NULL)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS sa_deletion_root ON sa_deletion_fence(root)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_file_parts(id TEXT,path TEXT,part INT,data BLOB NOT NULL,PRIMARY KEY(id,path,part))");
   }
   get<T>(id: string, kind: string, fallback: T): T {
@@ -24,6 +26,9 @@ export class SqliteThreadStore {
     return JSON.parse(parts.map(part => text.decode(part.data, { stream: true })).join("") + text.decode()) as T;
   }
   put(id: string, kind: string, value: unknown) {
+    // A package can still unwind an interrupted promise after the deletion
+    // fence. Its late writes must not resurrect data or queue new work.
+    if (id && this.deletionRoot(id)) return;
     const payload = JSON.stringify(value);
     const bytes = new TextEncoder().encode(payload);
     const chunk = 256 * 1024;
@@ -39,6 +44,7 @@ export class SqliteThreadStore {
     });
   }
   create(input: CreateThreadInput): ThreadRecord {
+    if (input.parentId && this.deletionRoot(input.parentId)) throw Error("Parent thread is being deleted");
     const record: ThreadRecord = {
       id: crypto.randomUUID(), agent_id: input.agentId, user_id: input.userId ?? null,
       created_at: Date.now() * 1000, terminated: null,
@@ -99,6 +105,53 @@ export class SqliteThreadStore {
   }
   filesRoot(id: string) { return id; }
   files(id: string) { return new SqliteThreadFiles(this, id); }
+  deletionRoot(id: string) {
+    return this.sql.exec<{ root: string }>("SELECT root FROM sa_deletion_fence WHERE id=?", id).toArray()[0]?.root ?? null;
+  }
+
+  beginDeletion(root: string) {
+    return this.storage.transactionSync(() => {
+      const row = this.load(root);
+      if (!row) return null;
+      const byParent = new Map<string, string[]>();
+      for (const record of this.list()) {
+        if (!record.parent_id) continue;
+        const ids = byParent.get(record.parent_id) ?? [];
+        ids.push(record.id);
+        byParent.set(record.parent_id, ids);
+      }
+      const selected = new Set([root]);
+      for (const parent of selected) {
+        for (const id of byParent.get(parent) ?? []) selected.add(id);
+      }
+      for (const id of selected) {
+        const existing = this.deletionRoot(id);
+        if (existing && existing !== root) throw Error("An overlapping thread deletion remains in progress");
+        this.sql.exec("INSERT OR IGNORE INTO sa_deletion_fence VALUES(?,?)", id, root);
+      }
+      return { ids: [...selected], parent: row.parent_id };
+    });
+  }
+
+  completeDeletion(root: string, parent: string | null) {
+    return this.storage.transactionSync(() => {
+      const ids = this.sql.exec<{ id: string }>("SELECT id FROM sa_deletion_fence WHERE root=?", root).toArray().map(r => r.id);
+      if (parent) {
+        const row = this.load(parent);
+        if (row && !this.deletionRoot(parent)) {
+          row.children = row.children.filter(child => child.reference !== root);
+          this.save(row);
+        }
+      }
+      for (const id of ids) {
+        for (const table of ["sa_file_parts", "sa_files", "sa_document_parts", "sa_documents"])
+          this.sql.exec("DELETE FROM " + table + " WHERE id=?", id);
+      }
+      // The fence remains as a tombstone; it contains UUIDs, not thread data.
+      return ids;
+    });
+  }
+
   destroy(id: string) {
     for (const child of this.load(id)?.children ?? []) this.destroy(child.reference);
     this.storage.transactionSync(() => {

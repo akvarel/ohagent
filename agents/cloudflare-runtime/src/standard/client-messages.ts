@@ -111,7 +111,7 @@ export async function clientMessageResponse(req: Request, path: readonly string[
   const queuedMessage = store.storage.transactionSync(() => {
     const record = store.load(id);
     if (!record) throw new HttpError(404, "thread_not_found");
-    if (record.terminated) throw new HttpError(423, "thread_terminated");
+    if (record.terminated || store.deletionRoot(id)) throw new HttpError(423, "thread_terminated");
     const files = store.files(id);
     const attachments: AttachmentRef[] = uploads.map(attachment => {
       const fileId = crypto.randomUUID();
