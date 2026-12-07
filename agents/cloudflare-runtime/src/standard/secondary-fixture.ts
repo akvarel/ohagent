@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { PackedModule } from "./registry";
 
 const requires: ParentHookRequirement[] = [{ hook: "foreign_system", stage: "after_parent", reason: "Test namespace isolation" }];
-const probe = defineAgent({ name: "probe", description: "Foreign entry probe", toolDescription: "Invoke the foreign probe", exposeAsTool: true, parentHooks: requires,
+const probe = defineAgent({ name: "probe", description: "Foreign entry probe", primary: false, toolDescription: "Invoke the foreign probe", exposeAsTool: true, parentHooks: requires,
   sideA: { prompt: "probe_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
 const privateProbe = defineAgent({ name: "private_probe", description: "Internal implementation detail",
   sideA: { prompt: "probe_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });

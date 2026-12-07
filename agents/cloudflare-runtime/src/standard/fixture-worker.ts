@@ -11,16 +11,22 @@ const host = standardHost(new Map([
   // use the test location header as an authorization decision in an app.
   {
     testClientApi: true,
+    managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
+    managedAdmin: caller => caller.id === "admin",
     async locate(req) {
       const tree = req.headers.get("x-fixture-tree");
       return tree ? { tenant: req.headers.get("x-fixture-tenant") ?? "tenant-1", tree } : null;
     },
     async authenticate(req) {
       const token = req.headers.get("authorization");
-      if (token !== "Bearer fixture-owner" && token !== "Bearer fixture-visitor") return null;
-      const owner = token === "Bearer fixture-owner";
+      const identities = new Map([
+        ["Bearer fixture-owner", "owner"], ["Bearer fixture-visitor", "visitor"],
+        ["Bearer fixture-admin", "admin"], ["Bearer fixture-other", "other-tenant"],
+      ]);
+      const subject = identities.get(token ?? "");
+      if (!subject) return null;
       // Test that endpointCaller copies identity fields, not external secrets.
-      const user = { id: owner ? "owner" : "visitor", username: owner ? "owner" : "visitor",
+      const user = { id: subject, username: subject,
         role: "fixture", credential: "must-not-reach-endpoints" };
       return user;
     },

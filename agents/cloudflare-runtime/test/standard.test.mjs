@@ -189,7 +189,7 @@ async function endpoint(id, path, { token, method = "GET", data, headers = {} } 
 
 test("packed endpoint auth resolves public callers and gates authenticated handlers", async () => {
   const id = await make("handler_probe");
-  const anonymous = await endpoint(id, "", { token: "wrong", headers: { "x-caller": "owner" } });
+  const anonymous = await endpoint(id, "/", { token: "wrong", headers: { "x-caller": "owner" } });
   assert.equal(anonymous.status, 200);
   assert.deepEqual(anonymous.body, { id: id.thread, auth: { caller: null, threadAccess: false }, execution: null });
   const denied = await endpoint(id, "/", { token: "fixture-visitor" });
@@ -569,4 +569,89 @@ test("standard stop signals a cooperative handler and preserves the next accepte
     await frameUntil(c, f => f.type === "message_data" && f.data.content === "handler:second");
     assert(!c.frames.some(f => f.type === "message_data" && f.data.content === "handler:handler-stop-fixture"));
   } finally { c.ws.close(1000); }
+});
+
+async function managed(path, token = "fixture-owner", method = "GET", data, headers = {}) {
+  const r = await mf.dispatchFetch("http://runtime/standard" + path, { method,
+    headers: { authorization: "Bearer " + token, ...headers },
+    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+  });
+  return { status: r.status, body: await r.json() };
+}
+
+test("client agent catalog lists entry agents, reports backing and applies the primary filter", async () => {
+  const catalog = await managed("/agents");
+  assert.equal(catalog.status, 200);
+  assert.equal((await managed("/agents", "invalid")).status, 401);
+  assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
+    "@fixtures/secondary/probe", "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe",
+  ]);
+  assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");
+  assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_b_backing, "human");
+  assert.equal(catalog.body.agents.find(a => a.id === "@fixtures/secondary/probe").primary, false);
+  assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
+    ["ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe"]);
+  assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
+  assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);
+});
+
+test("client thread creation stays idle, tags and owner persist, and access follows the resolved tenant", async () => {
+  const agent_id = "ohagent-standard-fixture/handler_probe";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id, user_id: "visitor", tags: ["original"], env: { EXAMPLE: "test-secret" } });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  const path = "/threads/" + made.body.threadId;
+  assert.equal(made.body.agent_id, agent_id);
+  const initial = await managed(path);
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.thread.user_id, "owner");
+  assert.equal(initial.body.status.state, "idle");
+  assert.deepEqual(initial.body.thread.tags, ["original"]);
+  assert.equal(initial.body.thread.parent, null);
+  assert(!JSON.stringify(initial).includes("test-secret"));
+  assert(initial.body.thread.created_at > 1000000000 && initial.body.thread.created_at < 10000000000);
+  assert.equal((await managed(path + "/messages")).body.total, 0);
+  assert.equal((await managed(path, "fixture-visitor", "PATCH", { tags: ["bad"] })).status, 403);
+  assert.equal((await managed(path, "fixture-other", "GET", undefined, { "x-fixture-tenant": "tenant-1" })).status, 404);
+  assert.equal((await managed(path, "fixture-owner", "PATCH", {})).status, 400);
+  const updated = await managed(path, "fixture-owner", "PATCH", { tags: ["next", "test"] });
+  assert.deepEqual(updated.body.tags, ["next", "test"]);
+  assert.equal(updated.body.created_at, initial.body.thread.created_at);
+  await mf.dispose();
+  mf = await start(dir);
+  const restored = await managed(path);
+  assert.deepEqual(restored.body.thread.tags, ["next", "test"]);
+  assert.equal(restored.body.status.state, "idle");
+  const postMessage = await managed(path + "/messages", "fixture-owner", "POST", { role: "user", content: "managed message" });
+  assert.equal(postMessage.status, 202, JSON.stringify(postMessage));
+  const until = Date.now() + 3000;
+  let messages;
+  do {
+    messages = (await managed(path + "/messages")).body.messages;
+    if (messages.some(m => m.content === "handler:managed message")) break;
+    await sleep(12);
+  } while (Date.now() < until);
+  assert(messages.some(m => m.content === "handler:managed message"));
+});
+
+test("owned thread listing respects pagination and admin cannot cross tenants", async () => {
+  const agent_id = "@fixtures/secondary/probe";
+  const own = await managed("/threads", "fixture-owner", "POST", { agent_id });
+  const neighbor = await managed("/threads", "fixture-visitor", "POST", { agent_id });
+  const other = await managed("/threads", "fixture-other", "POST", { agent_id });
+  assert([own, neighbor, other].every(r => r.status === 200));
+  const filter = "?agent_id=" + encodeURIComponent(agent_id);
+  const total = await managed("/threads" + filter, "fixture-owner");
+  assert.equal(total.body.total, 1);
+  assert.deepEqual(total.body.threads.map(t => t.id), [own.body.threadId]);
+  assert.equal(total.body.threads[0].last_activity_at, total.body.threads[0].created_at);
+  assert.equal(total.body.threads[0].status, "idle");
+  assert.equal(total.body.threads[0].last_message_at, null);
+  const first = await managed("/threads" + filter + "&limit=1", "fixture-admin");
+  const second = await managed("/threads" + filter + "&limit=1&offset=1", "fixture-admin");
+  assert.equal(first.body.total, 2);
+  assert.equal(first.body.hasMore, true);
+  assert.equal(second.body.hasMore, false);
+  assert.deepEqual([first.body.threads[0].id, second.body.threads[0].id].sort(), [own.body.threadId, neighbor.body.threadId].sort());
+  assert(first.body.threads[0].last_activity_at >= second.body.threads[0].last_activity_at);
+  assert.equal((await managed("/threads/" + other.body.threadId, "fixture-admin")).status, 404);
 });
