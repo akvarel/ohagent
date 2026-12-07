@@ -509,3 +509,64 @@ test("a partially streamed failure ends the same draft without replay", async ()
     assert.deepEqual(history.body.messages.filter(m => m.role === "assistant"), [failed.data]);
   } finally { c.ws.close(1000); }
 });
+
+test("standard stop checks access, aborts an active provider, and does not terminate the thread", async () => {
+  const id = await make();
+  const owner = { token: "fixture-owner" };
+  const submit = { ...owner, method: "POST" };
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/stop", { method: "POST" })).status, 401);
+    assert.equal((await endpoint(id, "/stop", { token: "fixture-visitor", method: "POST" })).status, 403);
+    assert.equal((await endpoint(id, "/stop", { ...submit, data: {} })).status, 400);
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "stream-stop-fixture" },
+    })).status, 202);
+    const started = await frameUntil(c, f => f.type === "message_chunk" && f.chunk === "visible ");
+    const stopped = await endpoint(id, "/stop", submit);
+    assert.deepEqual(stopped, { status: 200, body: { status: "stopped" } });
+    const final = await frameUntil(c, f => f.type === "thread_status" && f.status.reason === "aborted_by_user");
+    assert.equal(final.status.state, "idle");
+    const interrupted = await frameUntil(c, f => f.type === "message_data" && f.message_id === started.message_id && f.data.status === "failed");
+    assert.equal(interrupted.data.content, "visible ");
+    assert.equal((await post("/threads/status", id)).body.terminated, null);
+    const before = await endpoint(id, "/messages", owner);
+    const frameCount = c.frames.length;
+    assert.equal((await endpoint(id, "/stop", submit)).status, 200);
+    c.ws.send("stream_ping");
+    await frameUntil(c, f => f === "stream_pong");
+    assert.deepEqual(c.frames.slice(frameCount), ["stream_pong"], "idempotent stop does not publish an idle update");
+    const after = await endpoint(id, "/messages", owner);
+    assert.deepEqual(after, before);
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "new turn after stop" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "fixture-ok");
+    assert(!c.frames.some(f => f.type === "thread_status" && f.status.state === "failed"));
+  } finally { c.ws.close(1000); }
+});
+
+test("standard stop signals a cooperative handler and preserves the next accepted message", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = { ...owner, method: "POST" };
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "handler-stop-fixture" },
+    })).status, 202);
+    const expires = Date.now() + 3000;
+    while (!(await endpoint(id, "/test/waiting", owner)).body.waiting) {
+      if (Date.now() > expires) assert.fail("handler had not reached the cancellation point");
+      await sleep(12);
+    }
+    const queued = await endpoint(id, "/messages", { ...submit, data: { role: "user", content: "second" } });
+    assert.equal(queued.status, 202);
+    assert.equal((await endpoint(id, "/stop", submit)).status, 200);
+    const settled = await frameUntil(c, f => f.type === "thread_status" && f.status.reason === "aborted_by_user");
+    assert.equal(settled.status.state, "idle");
+    await frameUntil(c, f => f.type === "message_data" && f.message_id === queued.body.messageId && f.data.status === "completed");
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "handler:second");
+    assert(!c.frames.some(f => f.type === "message_data" && f.data.content === "handler:handler-stop-fixture"));
+  } finally { c.ws.close(1000); }
+});

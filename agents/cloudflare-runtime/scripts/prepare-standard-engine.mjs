@@ -1,3 +1,4 @@
+import { stopPatch, stopDeclarations } from "./stop-patch.mjs";
 import { streamPatch, streamDeclarations } from "./stream-patch.mjs";
 import { namespacePatch } from "./namespace-patch.mjs";
 import { mkdir, readFile, writeFile, copyFile } from "node:fs/promises";
@@ -130,13 +131,13 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       if (from < 0 || to < from) throw Error("Unexpected utility boundary");
       source = source.slice(0, from) + source.slice(to);
     }
-    source = streamPatch(part, namespacePatch(part, source, replace), replace);
+    source = stopPatch(part, streamPatch(part, namespacePatch(part, source, replace), replace), replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   const declaration = await readFile(join(dist, part + ".d.ts"), "utf8");
   await writeFile(new URL(part + ".d.ts", out), part === "store"
     ? replace(declaration, "role: 'user' | 'assistant';", "role: 'user' | 'assistant' | 'system';")
-    : streamDeclarations(part, declaration, replace));
+    : stopDeclarations(part, streamDeclarations(part, declaration, replace), replace));
 }
 await copyFile(join(dist, "..", "LICENSE"), new URL("UPSTREAM-LICENSE", out));
 

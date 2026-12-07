@@ -40,6 +40,21 @@ const base = z.object({ tenant: id, tree: id });
 const create = base.extend({ package: z.string().min(1).max(200), agent: id }).strict();
 const access = base.extend({ thread: z.uuid() }).strict();
 const inbound = access.extend({ content: z.string().min(1).max(8192) }).strict();
+const isClientStop = (path: readonly string[]) => path.length === 1 && path[0] === "stop";
+async function hasBodyBytes(req: Request) {
+  const reader = req.body?.getReader();
+  if (!reader) return false;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) return false;
+      if (part.value.byteLength) {
+        void reader.cancel().catch(() => undefined);
+        return true;
+      }
+    }
+  } finally { reader.releaseLock(); }
+}
 const paths = new Set(["/threads/create", "/threads/message", "/threads/status", "/threads/terminate"]);
 
 function decodeKey(value: unknown) {
@@ -156,7 +171,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       for (const row of this.#store.list()) {
         if (row.terminated) continue;
         if (row.status.state === "running" && !runtime.isBusy(row.id)) {
-          row.status = { state: "failed", since: Date.now() * 1000, reason: "execution_lost" };
+          const stopped = this.#store.get<number | null>(row.id, "user_stop_since", null) === row.status.since;
+          row.status = stopped ? { state: "idle", since: Date.now() * 1000, reason: "aborted_by_user" }
+            : { state: "failed", since: Date.now() * 1000, reason: "execution_lost" };
           this.#store.save(row);
         }
         const thread = runtime.threadFor(row);
@@ -188,10 +205,24 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       if (!parsed || "error" in parsed || parsed.thread !== threadId)
         return endpointError(400, "invalid_thread_id", "Invalid thread ID");
       const isMessageRoute = ingress?.testClientApi && hasClientMessageRoute(parsed.path);
-      if (isMessageRoute && !auth.caller) return endpointError(401, "unauthenticated", "Authentication is required");
-      if (isMessageRoute && !auth.threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
+      const stop = ingress?.testClientApi && isClientStop(parsed.path);
+      if ((isMessageRoute || stop) && !auth.caller) return endpointError(401, "unauthenticated", "Authentication is required");
+      if ((isMessageRoute || stop) && !auth.threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
+      if (stop && req.method !== "POST")
+        return endpointError(404, "route_not_found", "Thread client route not found");
+      if (stop && await hasBodyBytes(req))
+        return endpointError(400, "unexpected_body", "Stop does not take a request body");
       const record = this.#store.load(threadId);
       if (!record) return endpointError(404, "thread_not_found", "Thread not found");
+      if (stop) {
+        if (record.status.state === "running" && this.#runtime?.isBusy(threadId)) {
+          // Save the request for this run before signaling. A later run
+          // has a different start timestamp and never inherits the stop.
+          this.#store.put(threadId, "user_stop_since", record.status.since);
+          this.#runtime.abortByUser(threadId);
+        }
+        return Response.json({ status: "stopped" });
+      }
       const found = isMessageRoute ? undefined : matchEndpoint(req.method, parsed.path);
       if (!isMessageRoute && !found) return endpointError(404, "endpoint_not_found", "Thread endpoint not found");
       try {
@@ -328,7 +359,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           } else {
             caller = endpointCaller(await ingress.authenticate(req, env));
           }
-          if (ingress.testClientApi && (stream || hasClientMessageRoute(parsed.path)) && !caller)
+          if (ingress.testClientApi && (stream || isClientStop(parsed.path) || hasClientMessageRoute(parsed.path)) && !caller)
             return endpointError(401, "unauthenticated", "Authentication is required");
           const location = await ingress.locate(req, env, thread);
           if (!location) return endpointError(404, "thread_not_found", "Thread not found");

@@ -43,11 +43,18 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
   return { name: "Fixture", specificationVersion: "1", generate, async stream(request) {
     const last = request.messages.at(-1);
     const input = last?.role === "user" ? JSON.stringify(last.content) : "";
-    if (!input.includes("stream-reply-fixture") && !input.includes("stream-error-fixture"))
+    if (!input.includes("stream-reply-fixture") && !input.includes("stream-error-fixture") && !input.includes("stream-stop-fixture"))
       return fixtureProviderStream(await generate(request));
     return (async function* (): AsyncGenerator<ProviderStreamChunk> {
       yield { type: "reasoning-delta", delta: "check " };
       yield { type: "content-delta", delta: "visible " };
+      if (input.includes("stream-stop-fixture")) {
+        const signal = request.signal!;
+        await new Promise((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
       if (input.includes("stream-error-fixture")) { yield { type: "error", error: "fixture interruption" }; return; }
       const until = Date.now() + 3000;
       while (!await context?.state?.getValue("continue-model-stream")) {
@@ -122,6 +129,15 @@ const tick = defineEffect("Persist a fixture marker", z.object({}), async state 
 const mirror = defineHandler({ description: "Echo on handler-backed turns",
   async execute(state, input) {
     if (input.content === "silent-reply") state.emit("mirror", { fixture: true });
+    if (input.content === "handler-stop-fixture") {
+      const signal = state.execution!.abortSignal;
+      await state.setValue("handler-is-waiting", true);
+      await new Promise<void>(resolve => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      if (signal.aborted) return;
+    }
     if (input.content === "active-endpoint-probe") {
       await state.setValue("activeStarted", true);
       await new Promise(resolve => setTimeout(resolve, 750));
@@ -156,6 +172,8 @@ export const fixturePack: PackedModule = {
     }),
     "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/waiting.get": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json({ waiting: Boolean(await state.getValue("handler-is-waiting")) })),
     "test/continue-stream.post": async () => defineThreadEndpoint(async (_req, state) => {
       await state.setValue("continue-model-stream", true);
       return Response.json({ ok: true });
