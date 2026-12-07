@@ -141,20 +141,33 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     }
     source = stopPatch(part, streamPatch(part, namespacePatch(part, source, replace), replace), replace);
     if (part === "runtime") {
-      // A failure belongs to this delivery, not the thread or session. Do
-      // not retry an invocation that may have already caused side effects.
-      source = replace(source, `                this.runtime.onEvent?.({ type: 'error', threadId: this.thread.threadId, message: \`Handler '\${config.handler}' failed: \${errorMessage(error)}\` });
-                this.log('error', \`Handler '\${config.handler}' failed: \${errorMessage(error)}\`);`, `                this.runtime.notify({ type: 'handler_failed', threadId: this.thread.threadId,
-                    messageId: message.id, handler: config.handler });
-                // A handler may have updated or explicitly removed its input.
-                const current = this.thread.messages.find(item => item.id === message.id);
-                if (current) {
-                    const status = { ...current.metadata, handler_outcome: 'failed' };
-                    this.thread.store.saveMessages(this.thread.threadId, this.thread.messages.map(item =>
-                        item === current ? { ...current, metadata: status } : item));
-                    current.metadata = status;
-                    this.runtime.notify({ type: 'message_updated', threadId: this.thread.threadId, message: current });
-                }`);
+      // Retain a durable claim before running side effects. An interruption
+      // is observable without re-executing an invocation of unknown outcome.
+      source = replace(source, `            metadata.handler_delivered = true;
+            this.thread.store.saveMessages(this.thread.threadId, this.thread.messages);`,
+        `            this.thread.store.beginHandler(this.thread.threadId, this.thread.messages, message);`);
+      source = replace(source, `            try {
+                await handler.execute(this.thread, message);
+            }
+            catch (error) {
+                if (this.userAborted) break;
+                this.runtime.onEvent?.({ type: 'error', threadId: this.thread.threadId, message: \`Handler '\${config.handler}' failed: \${errorMessage(error)}\` });
+                this.log('error', \`Handler '\${config.handler}' failed: \${errorMessage(error)}\`);
+            }`, `            let failed = false;
+            try {
+                await handler.execute(this.thread, message);
+            }
+            catch {
+                if (!this.userAborted) {
+                    failed = true;
+                    this.runtime.notify({ type: 'handler_failed', threadId: this.thread.threadId,
+                        messageId: message.id, handler: config.handler });
+                }
+            }
+            const result = this.thread.store.finishHandler(this.thread.threadId, this.thread.messages,
+                this.userAborted ? 'aborted' : failed ? 'failed' : null);
+            if (result?.message)
+                this.runtime.notify({ type: 'message_updated', threadId: this.thread.threadId, message: result.message });`);
     }
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }

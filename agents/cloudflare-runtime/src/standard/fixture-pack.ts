@@ -151,7 +151,10 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
       }
       throw Error("Injected handler failure");
     }
-    if (input.content === "handler-stop-fixture") {
+    if (input.content === "handler-stop-fixture" || input.content === "handler-crash-fixture") {
+      if (input.content === "handler-crash-fixture") {
+        await state.injectMessage({ role: "assistant", content: "handler:before-interruption" });
+      }
       const signal = state.execution!.abortSignal;
       await state.setValue("handler-is-waiting", true);
       await new Promise<void>(resolve => {

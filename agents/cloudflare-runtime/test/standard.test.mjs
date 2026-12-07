@@ -615,6 +615,30 @@ test("a throwing handler fails only that delivery, keeps prior writes and never 
   assert.equal(resumed.messages.filter(m => m.content === "handler:before-throw").length, 1);
 });
 
+test("workerd restart marks an interrupted handler and delivers its queued successor without a replay", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = content => endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+  const first = await submit("handler-crash-fixture");
+  assert.equal(first.status, 202);
+  await waitFor(id, hasText("handler:before-interruption"));
+  const next = await submit("after interruption");
+  assert.equal(next.status, 202);
+  await mf.dispose();
+  mf = await start(dir);
+  const started = (await post("/threads/status", id)).body;
+  assert.equal(started.status.state, "running", "workerd was reset before the original handler settled");
+  assert(!hasText("handler:after interruption")(started));
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200); // wake the tree
+  const resumed = await waitFor(id, hasText("handler:after interruption"));
+  assert.equal(resumed.terminated, null);
+  const interrupted = resumed.messages.find(m => m.id === first.body.messageId);
+  assert.equal(interrupted.metadata.handler_outcome, "interrupted");
+  assert.equal(resumed.messages.filter(m => m.content === "handler:before-interruption").length, 1);
+  assert.equal(resumed.messages.filter(m => m.id === next.body.messageId).length, 1);
+  assert.equal(resumed.messages.filter(m => m.content === "handler:after interruption").length, 1);
+});
+
 async function managed(path, token = "fixture-owner", method = "GET", data, headers = {}) {
   const r = await mf.dispatchFetch("http://runtime/standard" + path, { method,
     headers: { authorization: "Bearer " + token, ...headers },

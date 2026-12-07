@@ -86,10 +86,26 @@ class CloudRuntime extends Runtime {
     return this.namespace.run(this.packageOf(input.agentId), () =>
       this.#deferStart.run(deferBootstrap, () => super.createThread(input, deferBootstrap)));
   }
+  hasRecordedStop(thread: Thread) {
+    const store = this.store as unknown as SqliteThreadStore;
+    return store.get<number | null>(thread.threadId, "user_stop_since", null) === thread.data.status.since;
+  }
+  recoverHandler(thread: Thread) {
+    if (this.isBusy(thread.threadId)) return;
+    const store = this.store as unknown as SqliteThreadStore;
+    if (store.deletionRoot(thread.threadId)) return;
+    const stopped = this.hasRecordedStop(thread);
+    const recovered = store.finishHandler(thread.threadId, thread.messages, stopped ? "aborted" : "interrupted");
+    if (!recovered) return;
+    if (!stopped) console.error(JSON.stringify({ origin: "standard-runtime", type: "handler_interrupted",
+      threadId: thread.threadId, messageId: recovered.messageId }));
+    if (recovered.message) this.notify({ type: "message_updated", threadId: thread.threadId, message: recovered.message });
+  }
   override start(thread: Thread, side: "a" | "b" = "a") {
     if (this.#deferStart.getStore()) return Promise.resolve();
     const store = this.store as unknown as SqliteThreadStore;
     if (store.deletionRoot(thread.threadId)) return Promise.resolve();
+    this.recoverHandler(this.threadFor(thread.data));
     if (!store.get(thread.threadId, "defer_bootstrap", false))
       return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.start(this.threadFor(thread.data), side));
     return this.namespace.run(this.packageOf(thread.data.agent_id), async () => {
@@ -216,13 +232,15 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const starts: Promise<void>[] = [];
       for (const row of this.#store.list()) {
         if (row.terminated || this.#store.deletionRoot(row.id)) continue;
+        const thread = runtime.threadFor(row);
+        runtime.recoverHandler(thread);
         if (row.status.state === "running" && !runtime.isBusy(row.id)) {
-          const stopped = this.#store.get<number | null>(row.id, "user_stop_since", null) === row.status.since;
+          const stopped = runtime.hasRecordedStop(thread);
           row.status = stopped ? { state: "idle", since: Date.now() * 1000, reason: "aborted_by_user" }
             : { state: "failed", since: Date.now() * 1000, reason: "execution_lost" };
           this.#store.save(row);
+          thread.data.status = row.status;
         }
-        const thread = runtime.threadFor(row);
         await runtime.drainDueEffects(thread);
         const first = this.#store.loadQueue(row.id)[0];
         if (first) starts.push(runtime.start(thread, first.side));

@@ -89,6 +89,30 @@ export class SqliteThreadStore {
     this.beforeFixtureMessageWrite?.(messages);
     this.put(id, "messages", messages);
   }
+  beginHandler(id: string, messages: Message[], message: Message) {
+    const metadata = { ...message.metadata, handler_delivered: true };
+    this.storage.transactionSync(() => {
+      this.saveMessages(id, messages.map(item => item === message ? { ...message, metadata } : item));
+      this.put(id, "handler_in_flight", message.id);
+    });
+    message.metadata = metadata;
+  }
+  finishHandler(id: string, messages: Message[], outcome: "failed" | "interrupted" | "aborted" | null) {
+    const messageId = this.get<string | null>(id, "handler_in_flight", null);
+    if (!messageId) return null;
+    const message = outcome ? messages.find(item => item.id === messageId) : undefined;
+    if (!message) {
+      this.put(id, "handler_in_flight", null);
+      return { messageId, message: null };
+    }
+    const metadata = { ...message.metadata, handler_outcome: outcome };
+    this.storage.transactionSync(() => {
+      this.saveMessages(id, messages.map(item => item === message ? { ...message, metadata } : item));
+      this.put(id, "handler_in_flight", null);
+    });
+    message.metadata = metadata;
+    return { messageId, message };
+  }
   loadQueue(id: string) { return this.get<QueueEntry[]>(id, "queue", []); }
   saveQueue(id: string, queue: QueueEntry[]) { this.put(id, "queue", queue); }
   loadEffects(id: string) { return this.get<ScheduledEffect[]>(id, "effects", []); }
