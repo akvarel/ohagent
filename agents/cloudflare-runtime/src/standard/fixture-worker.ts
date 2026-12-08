@@ -1,3 +1,4 @@
+import { packValidationFixture } from "./pack-validation-fixture";
 import { standardHost } from "./host";
 import { fixturePack } from "./fixture-pack";
 
@@ -46,4 +47,12 @@ const host = standardHost(new Map([
     canAccess: (caller, location) => caller.id === "owner" && location.tenant === "tenant-1",
   });
 export const StandardTree = host.StandardTree;
-export default host.worker;
+export default {
+  fetch(req: Request, env: Parameters<typeof host.worker.fetch>[1]) {
+    const prefix = "/__fixture/validate-pack/";
+    const path = new URL(req.url).pathname;
+    if (req.method === "GET" && path.startsWith(prefix))
+      return packValidationFixture(path.slice(prefix.length));
+    return host.worker.fetch(req, env);
+  },
+};

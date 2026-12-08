@@ -68,6 +68,28 @@ class Lookup<T> extends Map<string, T> {
   override has(key: string) { return this.get(key) !== undefined; }
 }
 
+const lifecycleTools = new Set(["subagents", "subagent_create", "subagent_message"]);
+
+function validatePackedDependencies(project: Installed, view: Scope) {
+  for (const [name, tool] of view.tools) {
+    if (tool.uses === undefined) continue;
+    if (!Array.isArray(tool.uses) || tool.uses.some(ref => typeof ref !== "string" || ref.length === 0))
+      throw Error(`Invalid uses list for packed tool '${project.packageId}/${name}'`);
+    for (const ref of tool.uses) {
+      // Use the same namespace as a named call. Lifecycle tools are injected
+      // by the runtime, not definitions that can be included in a package.
+      if (lifecycleTools.has(ref) || view.tools.has(ref) || view.prompts.has(ref) || view.agents.has(ref)) continue;
+      throw Error(`Packed tool '${project.packageId}/${name}' uses unavailable dependency '${ref}'`);
+    }
+  }
+  for (const name of project.entryAgents) {
+    for (const requirement of view.agents.get(name)?.parentHooks ?? []) {
+      if (!view.hooks.has(requirement.hook))
+        throw Error(`Packed entry agent '${project.packageId}/${name}' is missing parent hook '${requirement.hook}'`);
+    }
+  }
+}
+
 export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
   wrapHooks?: (packageId: string, hook: AnyHook) => AnyHook) {
   const installed = new Map<string, Installed>();
@@ -110,8 +132,10 @@ export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
     views.set(id, view);
     return view;
   }
-  for (const id of installed.keys()) {
-    const issues = validateRegistry(scope(id));
+  for (const [id, project] of installed) {
+    const view = scope(id);
+    validatePackedDependencies(project, view);
+    const issues = validateRegistry(view);
     if (hasErrors(issues)) throw Error("Invalid packed agent registry: " + JSON.stringify(issues));
   }
   return { installed, scope,

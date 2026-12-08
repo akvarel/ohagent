@@ -59,6 +59,28 @@ async function waitFor(id, predicate) {
 }
 const hasText = (needle) => body => body.messages.some(m => typeof m.content === "string" && m.content.includes(needle));
 
+test("packed install validates declared tool dependencies and disclosed parent hooks in workerd", async () => {
+  async function check(scenario) {
+    const response = await mf.dispatchFetch("http://runtime/__fixture/validate-pack/" + scenario);
+    return { status: response.status, body: await response.json() };
+  }
+  assert.deepEqual(await check("valid"), { status: 200, body: { accepted: true } });
+  for (const [scenario, message] of [
+    ["missing-tool", /not_installed/],
+    ["foreign-tool", /secondary\/record/],
+    ["foreign-prompt", /secondary\/probe_prompt/],
+    ["foreign-private-agent", /secondary\/private_probe/],
+    ["invalid-uses", /uses/],
+    ["invalid-use-name", /uses/],
+    ["missing-parent-hook", /foreign_system/],
+  ]) {
+    const excluded = await check(scenario);
+    assert.equal(excluded.status, 422, scenario);
+    assert.equal(excluded.body.accepted, false);
+    assert.match(excluded.body.error, message, scenario);
+  }
+});
+
 test("loads a packed agent and executes model and ordered tools in workerd", async () => {
   const id = await make();
   const actual = await turn(id, "record", hasText("fixture-ok"));
