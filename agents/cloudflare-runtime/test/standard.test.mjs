@@ -684,6 +684,66 @@ test("a tool queued by a foreign endpoint retains its originating package after 
   ]);
 });
 
+test("workerd records an interrupted queued tool once and executes its untouched successors", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const started = await turn(id, "queue-tool-crash-fixture", hasText("queue-tool:before-interruption"));
+  const calls = started.messages.filter(m => m.metadata?.queued_tool);
+  assert.equal(calls.length, 1);
+  const originalCallId = JSON.parse(calls[0].tool_calls)[0].id;
+  assert(!started.messages.some(m => m.role === "tool"), "the first invocation must still be in flight");
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200); // wake without injecting work
+  const recovered = await waitFor(id, body => body.messages.filter(m => m.role === "tool").length === 3);
+  const results = recovered.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => [m.tool_status, m.content]), [
+    ["error", "Queued tool interrupted; outcome may be unknown"], ["success", "queued:next"], ["success", "queued:last"],
+  ]);
+  assert.equal(results[0].tool_call_id, originalCallId);
+  assert.equal(results[0].metadata?.queued_tool_outcome, "interrupted");
+  assert.equal(recovered.messages.filter(m => m.content === "queue-tool:before-interruption").length, 1);
+  const drafts = recovered.messages.filter(m => m.metadata?.queued_tool);
+  assert.deepEqual(drafts.map(m => JSON.parse(m.tool_calls)[0].id), results.map(m => m.tool_call_id));
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const resumed = await turn(id, "after queued tool recovery", hasText("handler:after queued tool recovery"));
+  assert.equal(resumed.messages.filter(m => m.role === "tool").length, 3);
+});
+
+test("workerd keeps a queued tool result committed before the claim was cleared", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const started = await turn(id, "queue-tool-post-result-fixture", hasText("queue-tool:after-result-commit"));
+  const first = started.messages.filter(m => m.role === "tool");
+  assert.deepEqual(first.map(m => m.content), ["queued:committed"]);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const resumed = await waitFor(id, hasText("queued:next"));
+  const results = resumed.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => m.content), ["queued:committed", "queued:next"]);
+  assert.equal(results[0].id, first[0].id);
+  assert.equal(results[0].tool_call_id, first[0].tool_call_id);
+  assert.equal(resumed.messages.filter(m => m.content === "queue-tool:after-result-commit").length, 1);
+});
+
+test("stopping an active queued tool does not discard or duplicate unclaimed calls", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  await turn(id, "queue-tool-crash-fixture", hasText("queue-tool:before-interruption"));
+  assert.equal((await endpoint(id, "/stop", { ...owner, method: "POST" })).status, 200);
+  const done = await waitFor(id, body => body.messages.filter(m => m.role === "tool").length === 3);
+  const results = done.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => [m.tool_status, m.content]), [
+    ["error", "Queued tool stopped"], ["success", "queued:next"], ["success", "queued:last"],
+  ]);
+  assert.equal(results[0].metadata?.queued_tool_outcome, "aborted");
+  const drafts = done.messages.filter(m => m.metadata?.queued_tool);
+  assert.deepEqual(drafts.map(m => JSON.parse(m.tool_calls)[0].id), results.map(m => m.tool_call_id));
+});
+
 test("workerd recovers a queued handler input after persistence but before its first claim", async () => {
   await mf.dispose();
   mf = await start(dir, true);

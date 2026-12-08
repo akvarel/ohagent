@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import type { Message, ScheduledEffect } from "@standardagents/spec";
-import type { CreateThreadInput, QueueEntry, ThreadRecord } from "./.engine/store.js";
+import type { CreateThreadInput, QueueEntry, QueuedTool, ThreadRecord } from "./.engine/store.js";
 import { SqliteThreadFiles } from "./files";
 
 export class SqliteThreadStore {
@@ -125,6 +125,40 @@ export class SqliteThreadStore {
     });
     message.metadata = metadata;
     return { messageId, message };
+  }
+  claimQueuedTool(id: string, entry: QueuedTool, messages: Message[], draftId: string) {
+    return this.storage.transactionSync(() => {
+      if (this.deletionRoot(id)) return false;
+      const queue = this.loadQueue(id);
+      if (!queue.some(item => item.kind === "tool" && item.id === entry.id)) return false;
+      if (this.get(id, "queued_tool_in_flight", null)) throw Error("Unsettled queued tool claim");
+      this.saveMessages(id, messages);
+      this.put(id, "queued_tool_in_flight", { id: entry.id, name: entry.name, side: entry.side, draftId });
+      this.saveQueue(id, queue.filter(item => item.kind !== "tool" || item.id !== entry.id));
+      return true;
+    });
+  }
+  finishQueuedTool(id: string, messages: Message[], outcome: "interrupted" | "aborted") {
+    if (this.deletionRoot(id)) return null;
+    const claim = this.get<{ id: string; name: string; side: "a" | "b"; draftId: string } | null>(
+      id, "queued_tool_in_flight", null);
+    if (!claim) return null;
+    const draft = messages.find(message => message.id === claim.draftId);
+    const existing = messages.some(message => message.role === "tool" && message.tool_call_id === claim.id);
+    // Do not change a durable result, or resurrect an explicitly deleted call.
+    const message: Message | null = draft && !existing ? {
+      id: crypto.randomUUID(), role: "tool", name: claim.name, tool_call_id: claim.id, tool_status: "error",
+      content: outcome === "aborted" ? "Queued tool stopped" : "Queued tool interrupted; outcome may be unknown",
+      created_at: Date.now() * 1000, parent_id: null, depth: draft.depth, silent: false, status: "completed",
+      tool_calls: null, metadata: { side: claim.side, queued_tool_outcome: outcome }, attachments: null,
+      reasoning_content: null, reasoning_details: null, prompt: draft.prompt,
+    } : null;
+    this.storage.transactionSync(() => {
+      if (message) this.saveMessages(id, [...messages, message]);
+      this.put(id, "queued_tool_in_flight", null);
+    });
+    if (message) messages.push(message);
+    return message;
   }
   loadQueue(id: string) { return this.get<QueueEntry[]>(id, "queue", []); }
   saveQueue(id: string, queue: QueueEntry[]) { this.put(id, "queue", queue); }

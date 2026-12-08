@@ -1,3 +1,4 @@
+import { queuedClaimPatch } from "./queued-claim-patch.mjs";
 import { stopPatch, stopDeclarations } from "./stop-patch.mjs";
 import { streamPatch, streamDeclarations } from "./stream-patch.mjs";
 import { namespacePatch } from "./namespace-patch.mjs";
@@ -223,6 +224,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
             if (result?.message)
                 this.runtime.notify({ type: 'message_updated', threadId: this.thread.threadId, message: result.message });`);
     }
+    source = queuedClaimPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");

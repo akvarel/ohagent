@@ -10,7 +10,7 @@ const agent = defineAgent({ name: "probe", description: "Synthetic proof of tran
       { agent: "child_probe", as: "worker", maxInstances: 2, initUserMessageProperty: "task" },
       { agent: "@fixtures/secondary/probe", as: "foreign_worker", maxInstances: 1, initUserMessageProperty: "task" },
     ] }, sideB: { human: true } });
-const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler", hooks: ["fixture_message_commit"],
+const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler", hooks: ["fixture_message_commit", "fixture_queued_result"],
   sideA: { handler: "mirror", subagents: [
     { agent: "child_probe", as: "immediate_child", immediate: true, optional: "IMMEDIATE_FIXTURE" },
   ] }, sideB: { human: true } });
@@ -95,7 +95,17 @@ const recall = defineTool({ description: "Read a persisted value and file", args
 const probeTool = defineTool({ description: "Local tool whose name matches a foreign agent", args: z.object({}),
   async execute() { return { status: "success", result: "local-probe" }; } });
 const queueTarget = defineTool({ description: "Synthetic queued target", args: z.object({ label: z.string() }),
-  async execute(_state, args) { return { status: "success", result: "queued:" + args.label }; } });
+  async execute(state, args) {
+    if (args.label === "park") {
+      const signal = state.execution!.abortSignal;
+      await state.injectMessage({ role: "assistant", content: "queue-tool:before-interruption" });
+      await new Promise<void>(resolve => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    }
+    return { status: "success", result: "queued:" + args.label };
+  } });
 const emptyQueueCaller = defineTool({ description: "Synthetic tool without dependencies", args: z.object({}), uses: [],
   async execute(state) {
     try {
@@ -155,6 +165,18 @@ const fixtureMessageCommit = defineHook({
     }
   },
 });
+const fixtureQueuedResult = defineHook({
+  id: "fixture_queued_result", hook: "tool_call_done",
+  async execute(state, _call, result) {
+    if (result.result !== "queued:committed") return;
+    const signal = state.execution!.abortSignal;
+    await state.injectMessage({ role: "assistant", content: "queue-tool:after-result-commit" });
+    await new Promise<void>(resolve => {
+      if (signal.aborted) resolve();
+      else signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+  },
+});
 const tick = defineEffect("Persist a fixture marker", z.object({}), async state => {
   if (state.execution) throw new Error("Expected an idle thread");
   const decision = await state.decide({ model: "scripted", context: "fixture", provider: decisionProvider,
@@ -168,6 +190,15 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
     if (input.content === "queue-message-write-failure-fixture") {
       const commits = await state.getValue("queue-fixture-commits");
       await state.injectMessage({ role: "assistant", content: "queue-fixture-commits:" + (commits ?? 0) });
+    }
+    if (input.content === "queue-tool-crash-fixture") {
+      state.queueTool("queue_target", { label: "park" });
+      state.queueTool("queue_target", { label: "next" });
+      state.queueTool("queue_target", { label: "last" });
+    }
+    if (input.content === "queue-tool-post-result-fixture") {
+      state.queueTool("queue_target", { label: "committed" });
+      state.queueTool("queue_target", { label: "next" });
     }
     if (input.content === "queue-tool-fixture") {
       const result = await state.invokeTool("queue_caller", {});
@@ -220,7 +251,8 @@ export const fixturePack: PackedModule = {
   models: { scripted: async () => model },
   tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
     queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller },
-  hooks: { fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit },
+  hooks: { fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
+    fixture_queued_result: async () => fixtureQueuedResult },
   handlers: { mirror: async () => mirror },
   effects: { tick: async () => tick },
   threadEndpoints: {
