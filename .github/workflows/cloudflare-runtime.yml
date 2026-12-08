@@ -1,0 +1,42 @@
+name: Cloudflare Agent Runtime
+
+on:
+  push:
+    paths:
+      - 'agents/cloudflare-runtime/**'
+      - '.github/workflows/cloudflare-runtime.yml'
+  pull_request:
+    paths:
+      - 'agents/cloudflare-runtime/**'
+      - '.github/workflows/cloudflare-runtime.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workerd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: agents/cloudflare-runtime
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+      REQUIRE_JAVA_INTEROP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: agents/cloudflare-runtime/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: npm ci --no-fund
+      - run: npm run check

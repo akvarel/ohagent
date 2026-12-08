@@ -36,6 +36,12 @@ ohAgent is always on, remembers everything, and gets smarter.
 
 ---
 
+## Cloudflare agent execution
+
+The standalone [Cloudflare Runtime](agents/cloudflare-runtime/README.md) runs
+installed TypeScript agents inside Workers without Jcode. It provides durable
+jobs, private service binding APIs and local workerd acceptance tests.
+
 ## Quick Start
 
 ### Docker (recommended)
