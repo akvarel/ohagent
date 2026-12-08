@@ -29,12 +29,44 @@ const exportCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
   "rejected-thenable": ["export default { get then() { throw new TypeError('then getter fixture'); } };"],
 };
 
+const moduleCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
+  "nested-modules": [`
+    import { bump, label } from "./math.ts";
+    const dynamic = await import("./math.ts");
+    export default { count: [bump(), dynamic.bump()], entry: import.meta.url, module: label };
+  `, {
+    filename: "src/main.ts",
+    modules: {
+      "./src/math.ts": `import { initial } from "../constants.ts";
+        let count: number = initial;
+        export const bump = () => ++count;
+        export const label = import.meta.url;`,
+      "./constants.ts": "export const initial: number = 0;",
+    },
+  }],
+  "bare-exports": [`
+    import label, { ns, "data-size" as size, "class" as category } from "@fixture/labels";
+    import * as labels from "@fixture/labels";
+    export default { label: label(), ns, size, category, extensible: Object.isExtensible(labels) };
+  `, { language: "javascript", imports: { "@fixture/labels": { default: () => "ready", ns: "sample",
+    "data-size": 42, "class": "demo" } } }],
+  "missing-static-module": ['import "missing-package"; export default 1;'],
+  "missing-dynamic-module": ['export default async () => (await import("./missing.ts")).value;'],
+  "missing-named-export": ['import { missing } from "fixture"; export default missing;',
+    { imports: { fixture: { available: 1 } } }],
+  "url-module": ['export default async () => (await import("https://fixture.invalid/module.js")).value;'],
+};
+
 export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   const scenario = params.scenario ?? "";
   if (Object.hasOwn(exportCases, scenario)) {
     const [source, options] = exportCases[scenario]!;
     const outcome = await state.runCode(source, options);
     return Response.json({ ...outcome, hasResult: Object.hasOwn(outcome, "result") });
+  }
+  if (Object.hasOwn(moduleCases, scenario)) {
+    const [source, options] = moduleCases[scenario]!;
+    return Response.json(await state.runCode(source, options));
   }
   if (scenario === "bridge-error") {
     const outcome = await state.runCode(`

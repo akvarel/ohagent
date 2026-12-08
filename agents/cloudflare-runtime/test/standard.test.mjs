@@ -149,6 +149,37 @@ test("QuickJS clones arguments, host bridge values and export results in workerd
   assert.equal(late.body.result, 42);
 });
 
+test("QuickJS resolves modules relative to the synthetic filename in workerd", async () => {
+  const id = await make("handler_probe");
+  for (let i = 0; i < 2; i++) {
+    const { status, body } = await endpoint(id, "/test/code/nested-modules", { token: "fixture-owner" });
+    assert.equal(status, 200);
+    assert.equal(body.status, "success", JSON.stringify(body));
+    assert.deepEqual(body.result, { count: [1, 2], entry: "sandbox:src/main.ts", module: "sandbox:./src/math.ts" });
+  }
+});
+
+test("QuickJS links standard bare module namespaces and reports unresolved imports in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  const bridged = await run("bare-exports");
+  assert.equal(bridged.status, 200);
+  assert.equal(bridged.body.status, "success", JSON.stringify(bridged.body));
+  assert.deepEqual(bridged.body.result, { label: "ready", ns: "sample", size: 42, category: "demo", extensible: false });
+  for (const [scenario, specifier] of [
+    ["missing-static-module", "missing-package"],
+    ["missing-dynamic-module", "./missing.ts"],
+    ["missing-named-export", "fixture"],
+    ["url-module", "https://fixture.invalid/module.js"],
+  ]) {
+    const { status, body } = await run(scenario);
+    assert.equal(status, 200, scenario);
+    assert.equal(body.status, "link_error", JSON.stringify({ scenario, body }));
+    assert.equal(body.error.specifier, specifier, scenario);
+    assert.equal(body.result, undefined, scenario);
+  }
+});
+
 test("resumes a handler-backed thread after workerd restart", async () => {
   const id = await make("handler_probe");
   await turn(id, "one", hasText("handler:one"));

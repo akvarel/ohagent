@@ -126,6 +126,24 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       source = replace(source, "import { getQuickJS } from 'quickjs-emscripten';", "");
       source = replace(source, "const engine = getQuickJS();", "const engine = { then(ok, fail) { return getQuickJS().then(ok, fail); } };");
       source = replace(source, "setImmediate(resolve)", "setTimeout(resolve, 0)");
+      // Preserve the graph-relative classification after resolving against
+      // an entry filename such as "src/main.ts" (without a leading "./").
+      source = replace(source, 'return canonicalSpecifier(dir ? `${dir}/${requested}` : requested);',
+        'return canonicalSpecifier(dir ? `./${dir}/${requested}` : requested);');
+      source = replace(source, "            if (!Object.hasOwn(imports, name))", `            if (name.startsWith('/') || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(name) ||
+                !Object.hasOwn(imports, name))`);
+      // Guest export names are not local declarations. Generate safe
+      // bindings and use ECMAScript's string-literal export names.
+      source = replace(source, `    for (const key of keys) {
+        // A key that is not an identifier cannot be a named export; callers import those through \`default\`.
+        if (key !== 'default' && /^[A-Za-z_$][\\w$]*$/.test(key))
+            lines.push(\`export const \${key} = ns[\${JSON.stringify(key)}];\`);
+    }`, `    for (const [index, key] of keys.entries()) {
+        if (key === 'default')
+            continue;
+        const exportName = JSON.stringify(key);
+        lines.push(\`const binding\${index} = ns[\${exportName}]; export { binding\${index} as \${exportName} };\`);
+    }`);
       // Resolve object exports via Promise assimilation, not a preliminary
       // property read. ECMAScript reads a then getter once and turns a throw
       // from that getter into rejection.

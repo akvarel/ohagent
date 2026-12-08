@@ -82,6 +82,15 @@ async host bridge without sharing mutable references or leaking host frames.
 An outstanding bridge may finish after the guest without touching its disposed
 context. This is coverage for the tested values, not the full sandbox suite.
 
+The [module graph](https://standardagentspec.org/0.2.0/specification/threads/code-execution/#33-modules)
+tests link sibling and parent modules from a nested entry filename and confirm
+that static and dynamic references share a module instance only within that
+run. The entry and its dependencies report synthetic `import.meta.url`
+values. Synthetic bare modules expose default and named exports, including
+string export names. Missing static or dynamic modules, missing named
+exports and URL imports settle as `link_error` in workerd. No network or host
+module lookup is used.
+
 The packed endpoint tests exercise access levels, verified and anonymous
 callers, denied mutation, static/dynamic/catch-all precedence, standard error
 responses, controller mounting, foreign package scope, request body forwarding,
@@ -258,7 +267,7 @@ installed package, and reopens the local thread after restart.
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped/object-form bootstrap and immediate-child edge cases beyond the tested boolean handler relationship, parent/child attachment transfer in both directions. Named queued function dependency checks and origin recovery are verified. Test queued prompt, handoff and lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
-| Sandbox | Configured export resolution and core clone/async bridge cases pass in workerd. Remaining: full isolation, linking, other clone types and failures, memory limits, timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
+| Sandbox | Configured export resolution, core clone/async bridge cases and relative/bare module linkage pass in workerd. Remaining: full isolation, parser/link diagnostics, other clone types and failures, memory limits, timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 
 The UserState and related user endpoints are currently described as a draft
