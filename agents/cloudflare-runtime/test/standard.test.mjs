@@ -212,6 +212,33 @@ test("QuickJS reports syntax errors against the original entry or dependency in 
   assert.equal((await run("syntax-unused-module")).body.result, 42);
 });
 
+test("QuickJS enforces guest heap budgets at entry and exported functions in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async scenario => {
+    const { status, body } = await endpoint(id, "/test/code/memory-" + scenario, { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ scenario, body }));
+    assert.equal(body.running, false, scenario);
+    return body;
+  };
+  const healthy = await run("under");
+  assert.equal(healthy.status, "success", JSON.stringify(healthy));
+  assert.equal(healthy.result, 512 * 1024);
+  for (const [scenario, limit] of [["entry", 262144], ["sync-export", 262144], ["async-export", 262144],
+    ["zero", 0], ["tiny", 1], ["small", 32768]]) {
+    const body = await run(scenario);
+    assert.equal(body.status, "memory", JSON.stringify({ scenario, body }));
+    assert.match(body.error.message, new RegExp(`limit ${limit} bytes$`), scenario);
+    assert(!Object.hasOwn(body, "result"), scenario);
+    assert(!Object.hasOwn(body, "memoryUsedBytes"), scenario);
+  }
+  for (const scenario of ["negative", "fractional", "nonfinite"]) {
+    const invalid = await run(scenario);
+    assert.equal(invalid.status, "error", JSON.stringify({ scenario, invalid }));
+    assert.equal(invalid.error.name, "RangeError", scenario);
+  }
+  assert.equal((await run("under")).result, 512 * 1024);
+});
+
 test("QuickJS cancels a yielded guest and ignores late host completion in workerd", async () => {
   const id = await make("handler_probe");
   const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });

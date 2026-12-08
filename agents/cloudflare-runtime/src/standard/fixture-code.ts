@@ -78,6 +78,20 @@ const syntaxCases: Record<string, readonly [string, CodeExecutionOptions]> = {
     { filename: "src/main.js", language: "javascript", modules: { "./src/unused.js": "export const value = ;" } }],
 };
 
+const allocation = "new Uint8Array(512 * 1024).byteLength";
+const memoryCases: Record<string, readonly [string, number]> = {
+  "memory-under": [`export default ${allocation};`, 2 * 1024 * 1024],
+  "memory-entry": [`export default ${allocation};`, 256 * 1024],
+  "memory-sync-export": [`export default () => ${allocation};`, 256 * 1024],
+  "memory-async-export": [`export default async () => { await Promise.resolve(); return ${allocation}; };`, 256 * 1024],
+  "memory-zero": ["export default 42", 0],
+  "memory-tiny": ["export default 42", 1],
+  "memory-small": ["export default 42", 32 * 1024],
+  "memory-negative": ["export default 42", -1],
+  "memory-fractional": ["export default 42", 1.5],
+  "memory-nonfinite": ["export default 42", Number.NaN],
+};
+
 export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   const scenario = params.scenario ?? "";
   if (Object.hasOwn(exportCases, scenario)) {
@@ -92,6 +106,12 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   if (Object.hasOwn(syntaxCases, scenario)) {
     const [source, options] = syntaxCases[scenario]!;
     return Response.json(await state.runCode(source, options));
+  }
+  if (Object.hasOwn(memoryCases, scenario)) {
+    const [source, memoryLimitBytes] = memoryCases[scenario]!;
+    const run = state.runCode(source, { language: "javascript", memoryLimitBytes });
+    const outcome = await run;
+    return Response.json({ ...outcome, running: run.running });
   }
   if (scenario === "bridge-error") {
     const outcome = await state.runCode(`

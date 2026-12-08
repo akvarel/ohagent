@@ -254,11 +254,23 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       // for an explicitly bridged operation is not guest CPU consumption.
       source = replace(source, "const MEMORY_CEILING_BYTES = 32768 * 64 * 1024;",
         "const MEMORY_CEILING_BYTES = 64 * 1024 * 1024;");
+      source = replace(source, "/** The WASM module declares 32768 pages of 64 KiB; a larger request is clamped to it. */",
+        "/** Workers profile guest ceiling; a larger request is clamped to it. */");
       source = replace(source, "    const QuickJS = await engine;", `    const QuickJS = await engine;
     if (handle.termination.requested) {
         return finish('terminated', { error: { name: 'Error', message: handle.termination.reason ?? TERMINATED_BY_CALLER } });
     }`);
-      source = replace(source, "runtime.setMemoryLimit(memoryLimitBytes);", `runtime.setMemoryLimit(memoryLimitBytes);
+      source = replace(source,
+        "    const runtime = QuickJS.newRuntime();\n    // §14.4: a request above the module ceiling is clamped, and the message names the effective limit.\n    const memoryLimitBytes = Math.min(options.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES, MEMORY_CEILING_BYTES);\n    runtime.setMemoryLimit(memoryLimitBytes);",
+        `    const requestedMemory = options.memoryLimitBytes ?? DEFAULT_MEMORY_LIMIT_BYTES;
+    // The pinned QuickJS binding treats -1 as unlimited. Never pass it through.
+    if (!Number.isSafeInteger(requestedMemory) || requestedMemory < 0)
+        return finish('error', { error: { name: 'RangeError', message: 'memoryLimitBytes must be a non-negative safe integer' } });
+    const memoryLimitBytes = Math.min(requestedMemory, MEMORY_CEILING_BYTES);
+    const exhausted = () => finish('memory', {
+        error: { name: 'InternalError', message: \`\${OUT_OF_MEMORY}: memory limit \${memoryLimitBytes} bytes\` },
+    });
+    const runtime = QuickJS.newRuntime({ memoryLimitBytes: MEMORY_CEILING_BYTES });
     let checkpoints = 0;
     runtime.setInterruptHandler(() => {
         if (handle.termination.requested) return true;
@@ -266,6 +278,33 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         handle.terminate("Worker sandbox resource limit");
         return true;
     });`);
+      source = replace(source, `    const context = runtime.newContext();
+    let codec;
+    try {
+        codec = guestCodec(context);
+        harden(context);`, `    let context, codec;
+    try {
+        // Build only the fixed VM/codec before lowering the cap. A budget
+        // smaller than bootstrap must settle without running guest code or
+        // passing a partially created native context to cleanup.
+        context = runtime.newContext();
+        codec = guestCodec(context);
+        harden(context);
+        if (memoryLimitBytes < MEMORY_CEILING_BYTES) {
+            // Reuse the existing context for the pinned allocator's current
+            // usage estimate. This is not a peak-heap measurement.
+            runtime.context = context;
+            const usage = runtime.computeMemoryUsage().consume(stats =>
+                context.getProp(stats, 'memory_used_size').consume(size => context.getNumber(size)));
+            if (!Number.isSafeInteger(usage) || usage <= 0)
+                throw new Error('QuickJS bootstrap memory accounting unavailable');
+            if (usage > memoryLimitBytes)
+                return exhausted();
+            runtime.setMemoryLimit(memoryLimitBytes);
+        }`);
+      source = replace(source, `        dropBridgedPromises(context);`, `        if (context)
+            dropBridgedPromises(context);`);
+      source = replace(source, `        context.dispose();\n        runtime.dispose();`, `        context?.dispose();\n        runtime.dispose();`);
       source = replace(source, "const finishFailure = (dumped) => {", `const finishFailure = (dumped) => {
         if (termination.requested)
             return finish('terminated', { error: { name: 'Error', message: termination.reason ?? TERMINATED_BY_CALLER } });`);
