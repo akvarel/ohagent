@@ -51,6 +51,12 @@ export const secondaryFixture: PackedModule = {
       state.queueTool("ohagent-standard-fixture/record", {});
       return Response.json({ queued: true });
     }),
+    "foreign/global.get": async () => defineThreadEndpoint(async (_req, state) => {
+      let visible = true;
+      try { await state.loadAgent("~global/local_probe"); } catch { visible = false; }
+      return Response.json({ visible, hiddenTool: (await state.invokeTool("~global/record", {})).status,
+        ownTool: (await state.invokeTool("record", {})).result });
+    }),
     "foreign.get": async () => defineThreadEndpoint(async (_req, state) => {
       const resolved = await state.loadModel("scripted");
       return Response.json({ model: (resolved as { model?: unknown }).model, thread: state.threadId });

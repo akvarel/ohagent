@@ -5,8 +5,15 @@ import type { AnyHook, Registry } from "./.engine/loader.js";
 
 const CATEGORIES = ["agents", "prompts", "tools", "models", "hooks", "handlers", "effects"] as const;
 type Loader = () => Promise<unknown>;
-export type PackedModule = Partial<Record<typeof CATEGORIES[number], Record<string, Loader>>> & {
+type Definitions = Partial<Record<typeof CATEGORIES[number], Record<string, Loader>>> & {
   threadEndpoints?: Record<string, Loader>;
+};
+export const GLOBAL_SCOPE = "~global"; // Reserved internal scope; not a valid packed ID.
+export type LocalModule = Definitions & { revision: string };
+export function publicAgentId(internal: string) {
+  return internal.startsWith(GLOBAL_SCOPE + "/") ? internal.slice(GLOBAL_SCOPE.length + 1) : internal;
+}
+export type PackedModule = Definitions & {
   __meta: { packageId: string; version: string; entryAgents: string[]; packedAt: number; parentHooks?: Record<string, ParentHookRequirement[]> };
 };
 const definitionName = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
@@ -35,11 +42,11 @@ export function verifyPackedManifest(pack: PackedModule, manifest: {
   return { ...pack, [discoveredSource]: manifest.source } as VerifiedPack;
 }
 
-async function loadPacked(pack: VerifiedPack) {
+async function loadPacked(pack: VerifiedPack, isGlobal = false) {
   const { packageId, version, entryAgents, packedAt } = pack.__meta;
   if (SPEC_VERSION !== "0.2.0") throw Error("Unexpected Standard Agent SDK spec version");
-  if (!packageName.test(packageId) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version) ||
-      !Number.isSafeInteger(packedAt) || !Array.isArray(entryAgents) || entryAgents.length === 0)
+  if (!(isGlobal ? packageId === GLOBAL_SCOPE : packageName.test(packageId)) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version) ||
+      !Number.isSafeInteger(packedAt) || !Array.isArray(entryAgents) || !isGlobal && entryAgents.length === 0)
     throw Error("Invalid packed agent metadata");
   const registry: Registry = {
     agents: new Map(), prompts: new Map(), tools: new Map(), models: new Map(),
@@ -55,7 +62,7 @@ async function loadPacked(pack: VerifiedPack) {
         if ((kind === "hooks" ? d.id : d.name) !== name) throw Error("Packed definition name mismatch");
       }
       const signature: PackageSignature = { packageId, version, source: pack[discoveredSource] ?? "local", packedAt };
-      const decorated = Array.isArray(definition)
+      const decorated = isGlobal ? definition : Array.isArray(definition)
         ? Object.assign([...definition], definition, { __package: signature })
         : Object.assign(Object.create(Object.getPrototypeOf(definition)), definition, { __package: signature });
       (registry[kind] as Map<string, unknown>).set(name, decorated);
@@ -67,7 +74,7 @@ async function loadPacked(pack: VerifiedPack) {
   function declaration(x: readonly ParentHookRequirement[]) {
     return JSON.stringify(x.map(item => [item.hook, item.stage ?? "after_parent", item.reason]));
   }
-  for (const name of entryAgents) {
+  for (const name of isGlobal ? [] : entryAgents) {
     const actual = registry.agents.get(name)?.parentHooks ?? [];
     const disclosed = pack.__meta.parentHooks?.[name] ?? [];
     if (declaration(actual) !== declaration(disclosed))
@@ -114,7 +121,7 @@ function validatePackedDependencies(project: Installed, view: Scope) {
 }
 
 export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
-  wrapHooks?: (packageId: string, hook: AnyHook) => AnyHook) {
+  wrapHooks?: (packageId: string, hook: AnyHook) => AnyHook, local?: LocalModule) {
   const installed = new Map<string, Installed>();
   for (const [id, pack] of packs) {
     const project = await loadPacked(pack);
@@ -123,6 +130,14 @@ export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
       project.registry.hooks.set(name, wrapHooks(id, hook));
     }
     installed.set(id, project);
+  }
+  if (local) {
+    const project = await loadPacked({ ...local, __meta: {
+      packageId: GLOBAL_SCOPE, version: local.revision, packedAt: 0, entryAgents: Object.keys(local.agents ?? {}),
+    } }, true);
+    if (wrapHooks) for (const [name, hook] of project.registry.hooks)
+      project.registry.hooks.set(name, wrapHooks(GLOBAL_SCOPE, hook));
+    installed.set(GLOBAL_SCOPE, project);
   }
   const views = new Map<string, Scope>();
   function scope(id: string): Scope {
@@ -147,6 +162,7 @@ export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
         new Lookup(current, name => {
           const [explicit, short] = parseQualifiedName(name);
           if (!explicit || explicit === id) return current.get(short);
+          if (explicit === GLOBAL_SCOPE) return undefined;
           const target = installed.get(explicit);
           if (kind !== "agents" || !target?.entryAgents.has(short)) return undefined;
           return target.registry.agents.get(short);

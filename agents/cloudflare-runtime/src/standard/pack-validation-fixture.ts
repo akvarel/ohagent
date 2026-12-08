@@ -1,3 +1,5 @@
+import { standardHost } from "./host";
+import { localFixture } from "./local-fixture";
 import { fixturePack } from "./fixture-pack";
 import { secondaryFixture } from "./secondary-fixture";
 import { registerCatalog, verifyPackedManifest } from "./registry";
@@ -10,7 +12,15 @@ export async function packValidationFixture(scenario: string) {
   const remoteId = secondaryFixture.__meta.packageId;
   let local = fixturePack;
   let remote = secondaryFixture;
-  if (scenario === "manifest-mismatch") {
+  if (scenario === "local-endpoint-collision") {
+    try {
+      standardHost(new Map([[localId, local]]), undefined, undefined, { ...localFixture,
+        threadEndpoints: { index: async () => null } });
+      return Response.json({ accepted: true });
+    } catch (error) {
+      return Response.json({ accepted: false, error: String(error) }, { status: 422 });
+    }
+  } else if (scenario === "manifest-mismatch") {
     try {
       verifyPackedManifest(local, { name: localId, version: local.__meta.version,
         source: "local", entryAgents: ["other_agent"] });

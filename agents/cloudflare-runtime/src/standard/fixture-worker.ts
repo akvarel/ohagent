@@ -1,3 +1,4 @@
+import { localFixture } from "./local-fixture";
 import { discoveredPacks } from "./.generated-packs";
 import { packValidationFixture } from "./pack-validation-fixture";
 import { standardHost } from "./host";
@@ -46,7 +47,7 @@ const host = standardHost(new Map([
       return user;
     },
     canAccess: (caller, location) => caller.id === "owner" && location.tenant === "tenant-1",
-  });
+  }, localFixture);
 export const StandardTree = host.StandardTree;
 export default {
   fetch(req: Request, env: Parameters<typeof host.worker.fetch>[1]) {

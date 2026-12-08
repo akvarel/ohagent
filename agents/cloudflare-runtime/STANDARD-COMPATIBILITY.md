@@ -205,14 +205,26 @@ trees, install packages, or implement arbitrary conditional resolution.
 Workerd executes an agent discovered in the development directory; scoped
 npm discovery and rejection cases are checked independently by Node tests.
 
+A trusted Worker may also supply a static unpacked definition map and
+revision as the fourth argument to `standardHost`. Unpacked agent IDs are bare
+in the client API; the internal scope is reserved and never accepted as a
+client agent identifier. Global definitions see their own scope and qualified
+public packed entry agents, while packed code cannot load global or foreign
+private definitions. Named calls from at-rest endpoints resolve in the
+endpoint's scope even when a different package's prompt is running. Local and
+packed endpoints share the same thread URL namespace and collision checks.
+Workerd covers execution, client access after restart, route conflicts and
+scope isolation. Automatic discovery of unpacked source files is not part
+of this static profile.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
-| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Remaining: unpacked/global definitions and broader package layouts. |
+| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Static unpacked/global definitions are verified. Remaining: automatic unpacked source discovery and broader package layouts. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped/object-form bootstrap and immediate-child edge cases beyond the tested boolean handler relationship, parent/child attachment transfer in both directions. Named queued function dependency checks and origin recovery are verified. Test queued prompt, handoff and lifecycle tools, and other tool paths. |
-| [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Remaining: unpacked/local endpoint discovery and collision handling in the combined namespace; real identity and thread-directory binding are deployment integration. |
+| [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Static local and packed routes share namespace and reject collisions in workerd. Remaining: automatic unpacked endpoint discovery; real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Run the complete isolation, linking, export-resolution, cloning, memory-limit and termination suite in workerd, including timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |

@@ -25,6 +25,8 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
   } else {
     let source = await readFile(join(dist, name), "utf8");
     if (part === "thread") {
+      source = 'import { publicAgentId } from "../registry.ts";\n' + source;
+      source = replace(source, "return this.data.agent_id;", "return publicAgentId(this.data.agent_id);");
       source = replace(source, 'import { ThreadFiles } from "./files.js";\n', "");
       source = replace(source, "new ThreadFiles(runtime.store.filesRoot(data.id))",
         "runtime.store.files(data.id)");
@@ -178,6 +180,12 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         if (denied) throw new Error(denied);
         const entry = { kind: 'tool', id: newId(), side: thread.activeSide ?? 'a', name, args,
             namespace: this.currentToolNamespace() };`);
+      // Named requests run in their caller's scope, not the live prompt's
+      // provider-facing aliases (an endpoint may run during another package's turn).
+      source = replace(source,
+        `const spec = execution?.toolSpecs.find((entry) => entry.name === name && entry.kind !== 'lifecycle') ??
+            this.globalToolSpec(name);`,
+        "const spec = this.globalToolSpec(name);");
       source = replace(source, "    async executeQueuedTool(entry) {", `    async executeQueuedTool(entry) {
         return this.runtime.withQueuedToolNamespace(entry.namespace, () =>
             this.runtime.toolCaller.run(undefined, () => this.executeScopedQueuedTool(entry)));

@@ -74,6 +74,7 @@ test("packed install validates declared tool dependencies and disclosed parent h
     ["invalid-use-name", /uses/],
     ["missing-parent-hook", /foreign_system/],
     ["manifest-mismatch", /package\.json/],
+    ["local-endpoint-collision", /Conflicting packed thread routes/],
   ]) {
     const excluded = await check(scenario);
     assert.equal(excluded.status, 422, scenario);
@@ -564,6 +565,7 @@ test("standard stop checks access, aborts an active provider, and does not termi
       ...submit, data: { role: "user", content: "stream-stop-fixture" },
     })).status, 202);
     const started = await frameUntil(c, f => f.type === "message_chunk" && f.chunk === "visible ");
+    assert.deepEqual((await endpoint(id, "/local-scope", owner)).body, { own: "local-record", foreign: "error" });
     const stopped = await endpoint(id, "/stop", submit);
     assert.deepEqual(stopped, { status: 200, body: { status: "stopped" } });
     const final = await frameUntil(c, f => f.type === "thread_status" && f.status.reason === "aborted_by_user");
@@ -834,12 +836,50 @@ test("discovers a local packed project at build time and executes it in workerd"
   assert.equal(result.messages.filter(m => m.role === "assistant").length, 1);
 });
 
+test("global definitions and packed routes run with isolated lookup in the same Worker", async () => {
+  const agent_id = "local_probe";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  assert.equal(made.body.agent_id, agent_id);
+  const thread = made.body.threadId;
+  assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "~global/local_probe" })).status, 404);
+  const client = await managed("/threads/" + thread);
+  assert.equal(client.body.thread.agent_id, agent_id);
+  assert.equal(client.body.agent.id, agent_id);
+  const submitted = await managed("/threads/" + thread + "/messages", "fixture-owner", "POST",
+    { role: "user", content: "local-run" });
+  assert.equal(submitted.status, 202, JSON.stringify(submitted));
+  let answer;
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const page = await managed("/threads/" + thread + "/messages");
+    answer = page.body.messages?.find(m => m.role === "assistant");
+    if (answer) break;
+    await sleep(20);
+  }
+  assert(answer);
+  assert.deepEqual(JSON.parse(answer.content),
+    { input: "local-run", self: "local_probe", public: "probe", privateAgent: false, local: "local-record", foreign: "error" });
+  assert.equal((await managed("/threads?agent_id=local_probe")).body.threads[0].agent_id, agent_id);
+  const packedThread = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  assert.deepEqual((await endpoint(packedThread, "/local-scope", owner)).body, { own: "local-record", foreign: "error" });
+  assert.deepEqual((await endpoint(packedThread, "/foreign/global", owner)).body,
+    { visible: false, hiddenTool: "error", ownTool: "recorded-in-secondary" });
+  assert.equal((await endpoint(packedThread, "/not-present", owner)).status, 404);
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await managed("/threads/" + thread + "/messages");
+  assert(reopened.body.messages.some(m => m.id === answer.id));
+  assert.deepEqual((await managed("/threads/" + thread + "/local-scope")).body, { own: "local-record", foreign: "error" });
+});
+
 test("client agent catalog lists entry agents, reports backing and applies the primary filter", async () => {
   const catalog = await managed("/agents");
   assert.equal(catalog.status, 200);
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
-    "@fixtures/secondary/probe", "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe",
+    "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe",
     "standardagent-discovery-fixture/discovered_echo",
   ]);
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");

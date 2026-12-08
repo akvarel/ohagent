@@ -9,8 +9,8 @@ import { Runtime } from "./.engine/runtime.js";
 import type { RuntimeOptions } from "./.engine/runtime.js";
 import type { Thread } from "./.engine/thread.js";
 import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
-import { registerCatalog } from "./registry";
-import type { PackedModule } from "./registry";
+import { GLOBAL_SCOPE, publicAgentId, registerCatalog } from "./registry";
+import type { LocalModule, PackedModule } from "./registry";
 import { SqliteThreadStore } from "./store";
 import { StreamTickets, publishMessage, publishRuntimeEvent, ticketPath, upgradeStream, wantsUpgrade } from "./client-stream";
 import { clientCreateThread, clientUpdateThread, describeAgent, readAgent, threadListEntry, threadPagination, threadSummary } from "./client-threads";
@@ -154,17 +154,21 @@ class CloudRuntime extends Runtime {
 
 export function standardHost(packages: ReadonlyMap<string, PackedModule>,
   envLookup: (env: StandardEnv, name: string) => string | undefined = () => undefined,
-  ingress?: StandardEndpointIngress) {
+  ingress?: StandardEndpointIngress, local?: LocalModule) {
   const prefix = ingress?.prefix ?? "/standard/threads";
   if (!/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(prefix)) throw Error("Invalid thread endpoint prefix");
-  const matchEndpoint = registerEndpoints(packages);
+  if (packages.has(GLOBAL_SCOPE)) throw Error("Reserved local definition scope");
+  const scopeIds = [...packages.keys(), ...(local ? [GLOBAL_SCOPE] : [])];
+  const routes = new Map<string, { threadEndpoints?: LocalModule["threadEndpoints"] }>(packages);
+  if (local) routes.set(GLOBAL_SCOPE, local);
+  const matchEndpoint = registerEndpoints(routes);
   const apiPrefix = prefix.slice(0, -"/threads".length);
   if (ingress?.testClientApi && !prefix.endsWith("/threads"))
     throw Error("The client fixture must use a threads prefix");
   const ticketsKey = "ohagent.standard.stream-ticket-authority.v1";
   const upgradePath = "/__ohagent_standard_stream";
   let workerCatalog: ReturnType<typeof registerCatalog> | undefined;
-  const catalogForMetadata = () => workerCatalog ??= registerCatalog(packages).catch(error => {
+  const catalogForMetadata = () => workerCatalog ??= registerCatalog(packages, undefined, local).catch(error => {
     workerCatalog = undefined;
     throw error;
   });
@@ -200,13 +204,15 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
 
     async #getProject(packageId: string) {
       const pack = packages.get(packageId);
-      if (!pack || pack.__meta.packageId !== packageId) throw new HttpError(404, "package_not_installed");
+      const version = packageId === GLOBAL_SCOPE ? local?.revision :
+        pack?.__meta.packageId === packageId ? pack.__meta.version : undefined;
+      if (!version) throw new HttpError(404, "package_not_installed");
       const expected = this.#store.get<string | null>("", "package", null);
-      if (expected && expected !== packageId + "@" + pack.__meta.version) throw new HttpError(409, "package_version_conflict");
+      if (expected && expected !== packageId + "@" + version) throw new HttpError(409, "package_version_conflict");
       this.#catalog ??= registerCatalog(packages, (origin, hook) => ({
         ...hook, execute: (...args: Parameters<typeof hook.execute>) =>
           this.#namespace.run(origin, () => hook.execute(...args)),
-      })).catch(error => { this.#catalog = undefined; throw error; });
+      }), local).catch(error => { this.#catalog = undefined; throw error; });
       const catalog = await this.#catalog;
       const versions = catalog.versions();
       const checkpoint = this.#store.get<unknown | null>("", "package_versions", null);
@@ -292,7 +298,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const thread = await this.#runtime.createThread({ agentId: qualified, userId: owner, env }, true);
       this.#store.put(thread.threadId, "tags", tags);
       // Immediate relationships exist now, but this request must not run a turn.
-      return { threadId: thread.threadId, agent_id: qualified };
+      return { threadId: thread.threadId, agent_id: publicAgentId(qualified) };
     }
 
     managedOwner(threadId: string) {
@@ -352,7 +358,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         return Response.json({
           thread: { ...threadSummary(record, this.#store.get(threadId, "tags", [])),
             parent: record.parent_id, terminated: record.terminated },
-          agent: agent ? readAgent(record.agent_id, agent) : null,
+          agent: agent ? readAgent(publicAgentId(record.agent_id), agent) : null,
           status: record.status,
         });
       } catch (error) {
@@ -364,7 +370,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     async listManagedThreads(owner: string | null, onlyAgent: string | null) {
       const catalog = await catalogForMetadata();
       return this.#store.list().filter(record =>
-        (owner === null || record.user_id === owner) && (onlyAgent === null || record.agent_id === onlyAgent)).map(record => {
+        (owner === null || record.user_id === owner) && (onlyAgent === null || publicAgentId(record.agent_id) === onlyAgent)).map(record => {
         const [pkg, name] = parseQualifiedName(record.agent_id);
         const agent = pkg ? catalog.installed.get(pkg)?.registry.agents.get(name) : undefined;
         const messages = this.#store.loadMessages(record.id);
@@ -534,14 +540,15 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             const catalog = await catalogForMetadata();
             const primary = url.searchParams.get("primary") === "true";
             const agents = [...catalog.installed.values()].flatMap(project => [...project.entryAgents].map(name =>
-              describeAgent(project.packageId + "/" + name, project.registry.agents.get(name)!)));
+              describeAgent(publicAgentId(project.packageId + "/" + name), project.registry.agents.get(name)!)));
             return Response.json({ agents: agents.filter(agent => !primary || agent.primary) });
           }
           if (url.pathname === prefix && req.method === "POST") {
             const value = parse(clientCreateThread, await readJson(req, 48000, true));
-            const [packageId, agent] = parseQualifiedName(value.agent_id);
+            const [qualified, agent] = parseQualifiedName(value.agent_id);
+            const packageId = qualified ?? GLOBAL_SCOPE;
             const catalog = await catalogForMetadata();
-            if (!packageId || !catalog.installed.get(packageId)?.entryAgents.has(agent) || value.agent_id !== packageId + "/" + agent)
+            if (!catalog.installed.get(packageId)?.entryAgents.has(agent) || value.agent_id !== publicAgentId(packageId + "/" + agent))
               return endpointError(404, "agent_not_found", "Agent not found");
             const stored = await trees.getByName(managedName(tenant, packageId))
               .createManagedThread(packageId, agent, caller.id, value.tags ?? [], value.env ?? {});
@@ -550,7 +557,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           if (url.pathname === prefix && req.method === "GET") {
             const { limit, offset, agent } = threadPagination(url.searchParams);
             const owner = await ingress.managedAdmin?.(caller, env) ? null : caller.id;
-            const groups = await Promise.all([...packages.keys()].map(pkg =>
+            const groups = await Promise.all(scopeIds.map(pkg =>
               trees.getByName(managedName(tenant, pkg)).listManagedThreads(owner, agent)));
             const all = groups.flat().sort((a, b) => b.last_activity_at - a.last_activity_at || a.id.localeCompare(b.id));
             const threads = all.slice(offset, offset + limit);
@@ -586,7 +593,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           let threadAccess = false;
           if (ingress.testClientApi && ingress.managedTenant && caller) {
             const tenant = parse(id, await ingress.managedTenant(caller, env));
-            const matches = await Promise.all([...packages.keys()].map(async pkg => {
+            const matches = await Promise.all(scopeIds.map(async pkg => {
               const shard = trees.getByName(managedName(tenant, pkg));
               const row = await shard.managedOwner(thread);
               return row ? { shard, owner: row.owner } : null;
