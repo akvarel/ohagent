@@ -1,5 +1,5 @@
 import { standardHost } from "./host";
-import { localFixture } from "./local-fixture";
+import { discoveredLocal } from "./.generated-local";
 import { fixturePack } from "./fixture-pack";
 import { secondaryFixture } from "./secondary-fixture";
 import { registerCatalog, verifyPackedManifest } from "./registry";
@@ -14,8 +14,8 @@ export async function packValidationFixture(scenario: string) {
   let remote = secondaryFixture;
   if (scenario === "local-endpoint-collision") {
     try {
-      standardHost(new Map([[localId, local]]), undefined, undefined, { ...localFixture,
-        threadEndpoints: { index: async () => null } });
+      const colliding = { ...local, threadEndpoints: { "local-scope.get": async () => null } };
+      standardHost(new Map([[localId, colliding]]), undefined, undefined, discoveredLocal);
       return Response.json({ accepted: true });
     } catch (error) {
       return Response.json({ accepted: false, error: String(error) }, { status: 422 });

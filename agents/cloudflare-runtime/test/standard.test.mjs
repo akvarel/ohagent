@@ -836,7 +836,7 @@ test("discovers a local packed project at build time and executes it in workerd"
   assert.equal(result.messages.filter(m => m.role === "assistant").length, 1);
 });
 
-test("global definitions and packed routes run with isolated lookup in the same Worker", async () => {
+test("discovered global definitions and packed routes run with isolated lookup in the same Worker", async () => {
   const agent_id = "local_probe";
   const made = await managed("/threads", "fixture-owner", "POST", { agent_id });
   assert.equal(made.status, 200, JSON.stringify(made));
@@ -864,6 +864,11 @@ test("global definitions and packed routes run with isolated lookup in the same 
   const packedThread = await make("handler_probe");
   const owner = { token: "fixture-owner" };
   assert.deepEqual((await endpoint(packedThread, "/local-scope", owner)).body, { own: "local-record", foreign: "error" });
+  assert.equal((await endpoint(packedThread, "/local/item")).status, 404);
+  assert.equal((await endpoint(packedThread, "/local/item", { method: "POST", data: {} })).status, 401);
+  assert.deepEqual((await endpoint(packedThread, "/local/meter%20one", {
+    ...owner, method: "POST", data: { known: true },
+  })).body, { id: "meter one", input: { known: true }, value: "local-record" });
   assert.deepEqual((await endpoint(packedThread, "/foreign/global", owner)).body,
     { visible: false, hiddenTool: "error", ownTool: "recorded-in-secondary" });
   assert.equal((await endpoint(packedThread, "/not-present", owner)).status, 404);

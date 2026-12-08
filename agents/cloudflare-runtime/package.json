@@ -11,7 +11,7 @@
     "bundle": "wrangler deploy --dry-run --outdir .bundle && wrangler deploy --dry-run --config test/wrangler.jsonc --outdir .bundle/leased",
     "test": "npm run bundle && npm run bundle:standard && node --test test/*.test.mjs",
     "check": "npm run typecheck && npm test",
-    "prepare": "node scripts/prepare-standard-engine.mjs && node scripts/discover-standard-packs.mjs test/packed-project src/standard/.generated-packs.ts",
+    "prepare": "node scripts/prepare-standard-engine.mjs && node scripts/discover-standard-packs.mjs test/packed-project src/standard/.generated-packs.ts && node scripts/discover-standard-local.mjs test/packed-project src/standard/.generated-local.ts 1.0.0",
     "bundle:standard": "npm run prepare && wrangler deploy --dry-run --config wrangler.standard.jsonc --outdir .bundle/standard"
   },
   "dependencies": {

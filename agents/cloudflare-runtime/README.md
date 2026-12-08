@@ -112,7 +112,8 @@ the example offers two choices:
 ## Standard Agent Specification port (experimental)
 
 The [0.2.0 Workers port and compatibility checklist](STANDARD-COMPATIBILITY.md)
-documents the separate packed-agent host and workerd tests. It is not enabled
+documents the separate host for packed and local agent sources and its
+workerd tests. It is not enabled
 by the standalone runner configuration or by the leased queue runner.
 
 ## Queue runner with an application-owned job ledger

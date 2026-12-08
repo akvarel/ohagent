@@ -8,3 +8,5 @@ node_modules/
 .private-flat-wrangler.jsonc
 /.runtime-standard-packs.ts
 /src/standard/.generated-packs.ts
+/.runtime-standard-local.ts
+/src/standard/.generated-local.ts
