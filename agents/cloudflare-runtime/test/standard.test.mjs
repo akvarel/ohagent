@@ -180,6 +180,38 @@ test("QuickJS links standard bare module namespaces and reports unresolved impor
   }
 });
 
+test("QuickJS reports syntax errors against the original entry or dependency in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  for (const [scenario, filename, line, column, specifier] of [
+    ["syntax-js-entry", "src/main.js", 2, 22, undefined],
+    ["syntax-ts-entry", "src/main.ts", 2, 30, undefined],
+    ["syntax-js-relative", "./src/bad.js", 1, 22, "./src/bad.js"],
+    ["syntax-js-dynamic", "./src/bad.js", 1, 22, "./src/bad.js"],
+    ["syntax-ts-relative", "./src/bad.ts", 1, 30, "./src/bad.ts"],
+    ["syntax-after-ts-erasure", "src/duplicate.ts", undefined, undefined, undefined],
+  ]) {
+    const { status, body } = await run(scenario);
+    assert.equal(status, 200, scenario);
+    assert.equal(body.status, "link_error", JSON.stringify({ scenario, body }));
+    assert.equal(body.error.name, "SyntaxError", scenario);
+    assert.equal(body.error.filename, filename, scenario);
+    assert.equal(body.error.line, line, scenario);
+    assert.equal(body.error.column, column, scenario);
+    assert.equal(body.error.specifier, specifier, scenario);
+    assert(!Object.hasOwn(body, "result"), scenario);
+    assert.equal(body.error.stack, undefined, scenario);
+  }
+  for (const where of ["entry", "export"]) {
+    const { status, body } = await run("syntax-thrown-" + where);
+    assert.equal(status, 200, where);
+    assert.equal(body.status, "error", JSON.stringify(body));
+    assert.equal(body.error.name, "SyntaxError");
+    assert.equal(body.error.message, "executing " + where);
+  }
+  assert.equal((await run("syntax-unused-module")).body.result, 42);
+});
+
 test("QuickJS cancels a yielded guest and ignores late host completion in workerd", async () => {
   const id = await make("handler_probe");
   const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });

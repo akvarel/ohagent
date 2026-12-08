@@ -92,6 +92,14 @@ string export names. Missing static or dynamic modules, missing named
 exports and URL imports settle as `link_error` in workerd. No network or host
 module lookup is used.
 
+Workerd also distinguishes malformed source (`link_error`) from an ordinary
+`SyntaxError` thrown during evaluation (`error`). The fixtures cover entry
+files, statically and dynamically imported relative JavaScript modules, and
+TypeScript source rejected during erasure. JavaScript diagnostics and Sucrase
+errors point to the original source coordinates; when QuickJS rejects
+already-lowered TypeScript, the diagnostic names the source but omits positions
+rather than guessing a source map. An unreferenced module is not parsed.
+
 The workerd [cancellation tests](https://standardagentspec.org/0.2.0/infrastructure/runtime/#149-conformance-checklist)
 exercise a guest parked at an await boundary, with reports collected in order
 and visible both before and after cancellation. The `report` bridge is
@@ -279,7 +287,7 @@ installed package, and reopens the local thread after restart.
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped/object-form bootstrap and immediate-child edge cases beyond the tested boolean handler relationship, parent/child attachment transfer in both directions. Named queued function dependency checks and origin recovery are verified. Test queued prompt, handoff and lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
-| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. Remaining: full isolation, parser/link diagnostics, other clone types and failures, and memory limits. Verify behavior within Cloudflare's account CPU and memory limits. |
+| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. Entry and relative module parse diagnostics are covered for the documented cases. Remaining: full isolation, broader diagnostics, other clone types and failures, and memory limits. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 
 The UserState and related user endpoints are currently described as a draft

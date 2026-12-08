@@ -1,3 +1,4 @@
+import { sandboxDiagnosticPatch } from "./sandbox-diagnostic-patch.mjs";
 import { queuedClaimPatch } from "./queued-claim-patch.mjs";
 import { stopPatch, stopDeclarations } from "./stop-patch.mjs";
 import { streamPatch, streamDeclarations } from "./stream-patch.mjs";
@@ -281,6 +282,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         reports.push(value);
         report(value);
     } } : options.globals ?? {};`);
+      source = sandboxDiagnosticPatch(source, replace);
     }
     if (part === "util") {
       for (const prefix of ["import { mkdirSync", "import { dirname"]) {

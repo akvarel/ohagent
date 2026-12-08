@@ -57,6 +57,27 @@ const moduleCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
   "url-module": ['export default async () => (await import("https://fixture.invalid/module.js")).value;'],
 };
 
+const syntaxCases: Record<string, readonly [string, CodeExecutionOptions]> = {
+  "syntax-js-entry": ["const prefix = 1;\nexport const value = ;",
+    { filename: "src/main.js", language: "javascript" }],
+  "syntax-ts-entry": ["const prefix: number = 1;\nexport const value: number = ;",
+    { filename: "src/main.ts" }],
+  "syntax-js-relative": ['import "./bad.js"; export default 1;',
+    { filename: "src/main.js", language: "javascript", modules: { "./src/bad.js": "export const value = ;" } }],
+  "syntax-js-dynamic": ['export default async () => await import("./bad.js");',
+    { filename: "src/main.js", language: "javascript", modules: { "./src/bad.js": "export const value = ;" } }],
+  "syntax-ts-relative": ['import "./bad.ts"; export default 1;',
+    { filename: "src/main.ts", modules: { "./src/bad.ts": "export const value: number = ;" } }],
+  "syntax-after-ts-erasure": ["const total: number = 1;\nconst total: number = 2;\nexport default total;",
+    { filename: "src/duplicate.ts" }],
+  "syntax-thrown-entry": ["throw new SyntaxError('executing entry'); export default 1;",
+    { filename: "src/main.js", language: "javascript" }],
+  "syntax-thrown-export": ["export default async () => { throw new SyntaxError('executing export'); };",
+    { filename: "src/main.js", language: "javascript" }],
+  "syntax-unused-module": ["export default 42;",
+    { filename: "src/main.js", language: "javascript", modules: { "./src/unused.js": "export const value = ;" } }],
+};
+
 export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   const scenario = params.scenario ?? "";
   if (Object.hasOwn(exportCases, scenario)) {
@@ -66,6 +87,10 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   }
   if (Object.hasOwn(moduleCases, scenario)) {
     const [source, options] = moduleCases[scenario]!;
+    return Response.json(await state.runCode(source, options));
+  }
+  if (Object.hasOwn(syntaxCases, scenario)) {
+    const [source, options] = syntaxCases[scenario]!;
     return Response.json(await state.runCode(source, options));
   }
   if (scenario === "bridge-error") {
