@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["jcode"]
 members = [
     "crates/ohagent-core",
     "crates/ohagent-eloop",
