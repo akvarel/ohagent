@@ -320,6 +320,78 @@ test("spawns an internal child while rejecting it as an external entry point", a
   assert((await post("/threads/status", { ...id, thread: child.reference })).body.terminated);
 });
 
+test("cross-thread attachments are independent local copies on create, message, completion and failure in workerd", async () => {
+  const parent = await make("transfer_parent");
+  const auth = { token: "fixture-owner" };
+  async function file(id, path, origin, stage, bytes) {
+    const result = await endpoint(id, "/test/transfer?path=" + encodeURIComponent(path), auth);
+    assert.equal(result.status, 200, JSON.stringify({ id, path, result }));
+    assert.deepEqual(result.body, { name: "transfer.bin", size: 3, mimeType: "application/octet-stream",
+      metadata: { origin, stage }, bytes });
+  }
+  function localAttachment(message) {
+    assert(message, "expected delivery message");
+    assert.equal(message.attachments?.length, 1, JSON.stringify(message));
+    const [attachment] = message.attachments;
+    assert.equal(attachment.name, "transfer.bin");
+    assert.equal(attachment.size, 3);
+    assert.equal(attachment.mimeType, "application/octet-stream");
+    assert.match(attachment.path, /^\/attachments\/[^/]+\/transfer\.bin$/);
+    return attachment.path;
+  }
+  const first = await turn(parent, "transfer-start", hasText("fixture complete"));
+  await file(parent, "/transfer.bin", "parent", 1, [0, 255, 1]);
+  const [entry] = first.children;
+  assert(entry, JSON.stringify(first));
+  const child = { ...parent, thread: entry.reference };
+  const firstChild = await waitFor(child, hasText("transfer-success"));
+  const firstInput = firstChild.messages.find(m => m.role === "user" && m.content === "transfer-success");
+  const initial = localAttachment(firstInput);
+  const completed = first.messages.find(m => m.silent && m.content.includes("has returned the following result"));
+  const reply1 = localAttachment(completed);
+  assert.equal(completed.metadata.subagent_id, child.thread);
+  await file(child, initial, "parent", 1, [0, 255, 1]);
+  await file(parent, reply1, "child", 9, [253, 0, 9]);
+
+  const second = await turn(parent, "transfer-next", hasText("fixture failed"));
+  assert.deepEqual(second.children.map(c => c.reference), [child.thread]);
+  const secondChild = await waitFor(child, hasText("transfer-failure"));
+  const secondInput = secondChild.messages.find(m => m.role === "user" && m.content === "transfer-failure");
+  const later = localAttachment(secondInput);
+  const failed = second.messages.find(m => m.silent && m.content.includes("has reported a failure"));
+  const reply2 = localAttachment(failed);
+  assert.equal(failed.metadata.subagent_id, child.thread);
+  assert.equal(new Set([initial, later, reply1, reply2]).size, 4);
+  await file(parent, "/transfer.bin", "parent", 2, [0, 255, 2]);
+  await file(child, "/transfer.bin", "child", 8, [253, 0, 8]);
+  for (const id of [parent, child]) {
+    assert.equal((await endpoint(id, "/test/transfer", { ...auth, method: "DELETE" })).status, 200);
+  }
+
+  await mf.dispose();
+  mf = await start(dir);
+  for (const id of [parent, child]) {
+    assert.equal((await endpoint(id, "/test/transfer?path=%2Ftransfer.bin", auth)).status, 404);
+  }
+  await file(child, initial, "parent", 1, [0, 255, 1]);
+  await file(child, later, "parent", 2, [0, 255, 2]);
+  await file(parent, reply1, "child", 9, [253, 0, 9]);
+  await file(parent, reply2, "child", 8, [253, 0, 8]);
+  for (const [id, foreignPath] of [[parent, initial], [child, reply1]]) {
+    assert.equal((await endpoint(id, "/test/transfer?path=" + encodeURIComponent(foreignPath), auth)).status, 404);
+  }
+  const reopened = await post("/threads/status", parent);
+  assert.equal(reopened.status, 200);
+  for (const [saved, path] of [[completed, reply1], [failed, reply2]]) {
+    assert.equal(localAttachment(reopened.body.messages.find(m => m.id === saved.id)), path);
+  }
+  const reopenedChild = await post("/threads/status", child);
+  assert.equal(reopenedChild.status, 200);
+  for (const [saved, path] of [[firstInput, initial], [secondInput, later]]) {
+    assert.equal(localAttachment(reopenedChild.body.messages.find(m => m.id === saved.id)), path);
+  }
+});
+
 test("accepted handler messages retain their IDs and are delivered once, in persisted order", async () => {
   const id = await make("handler_probe");
   const one = await post("/threads/message", { ...id, content: "ordered one" });
@@ -1080,13 +1152,14 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
     "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe",
+    "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
   ]);
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_b_backing, "human");
   assert.equal(catalog.body.agents.find(a => a.id === "@fixtures/secondary/probe").primary, false);
   assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
-    ["ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe"]);
+    ["ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe", "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);
 });

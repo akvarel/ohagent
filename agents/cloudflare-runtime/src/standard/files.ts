@@ -5,8 +5,9 @@ import type { SqliteThreadStore } from "./store";
 const MiB = 1024 * 1024;
 const CHUNK = 256 * 1024;
 const MAX_FILE = 16 * MiB;
+const MAX_PATH = 1024;
 function normalize(path: string) {
-  if (path.length > 1024 || /[\0\\]/.test(path) || path.split("/").includes(".."))
+  if (path.length > MAX_PATH || /[\0\\]/.test(path) || path.split("/").includes(".."))
     throw Error("Invalid thread file path");
   return posix.normalize("/" + path).replace(/\/+$/, "") || "/";
 }
@@ -94,7 +95,12 @@ export class SqliteThreadFiles {
     const file = source.statFile(sourcePath);
     const body = source.readFile(sourcePath);
     if (!file || !body) throw Error("Thread file not found");
-    return this.writeFile(sourcePath, body, file.mimeType, { metadata: file.metadata, width: file.width, height: file.height });
+    // Neither a destination file at the same path nor a previous delivery
+    // should change when a thread forwards another version of an attachment.
+    const root = `/attachments/${crypto.randomUUID()}/`;
+    const path = root + (root.length + file.name.length <= MAX_PATH ? file.name : "attachment");
+    const copy = this.writeFile(path, body, file.mimeType, { metadata: file.metadata, width: file.width, height: file.height });
+    return { ...copy, name: file.name };
   }
   readdirFile(p: string) {
     p = normalize(p);
