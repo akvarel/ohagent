@@ -1,6 +1,6 @@
 import { fixturePack } from "./fixture-pack";
 import { secondaryFixture } from "./secondary-fixture";
-import { registerCatalog } from "./registry";
+import { registerCatalog, verifyPackedManifest } from "./registry";
 import type { PackedModule } from "./registry";
 
 // Synthetic install checks exercised inside Workers, never selected by a
@@ -10,7 +10,15 @@ export async function packValidationFixture(scenario: string) {
   const remoteId = secondaryFixture.__meta.packageId;
   let local = fixturePack;
   let remote = secondaryFixture;
-  if (scenario === "missing-parent-hook") {
+  if (scenario === "manifest-mismatch") {
+    try {
+      verifyPackedManifest(local, { name: localId, version: local.__meta.version,
+        source: "local", entryAgents: ["other_agent"] });
+      return Response.json({ accepted: true });
+    } catch (error) {
+      return Response.json({ accepted: false, error: String(error) }, { status: 422 });
+    }
+  } else if (scenario === "missing-parent-hook") {
     remote = { ...secondaryFixture, hooks: {} };
   } else {
     const uses = new Map<string, unknown>([

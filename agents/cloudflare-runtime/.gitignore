@@ -6,3 +6,5 @@ node_modules/
 .engine/
 .private-flat/
 .private-flat-wrangler.jsonc
+/.runtime-standard-packs.ts
+/src/standard/.generated-packs.ts

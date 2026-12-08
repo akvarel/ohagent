@@ -73,6 +73,7 @@ test("packed install validates declared tool dependencies and disclosed parent h
     ["invalid-uses", /uses/],
     ["invalid-use-name", /uses/],
     ["missing-parent-hook", /foreign_system/],
+    ["manifest-mismatch", /package\.json/],
   ]) {
     const excluded = await check(scenario);
     assert.equal(excluded.status, 422, scenario);
@@ -823,12 +824,23 @@ async function managed(path, token = "fixture-owner", method = "GET", data, head
   return { status: r.status, body: await r.json() };
 }
 
+test("discovers a local packed project at build time and executes it in workerd", async () => {
+  const input = { tenant: "tenant-1", tree: "discovered-pack", package: "standardagent-discovery-fixture",
+    agent: "discovered_echo" };
+  const made = await post("/threads/create", input);
+  assert.equal(made.status, 201, JSON.stringify(made));
+  const result = await turn({ tenant: input.tenant, tree: input.tree, thread: made.body.thread },
+    "fixture input", hasText("discovered:fixture input"));
+  assert.equal(result.messages.filter(m => m.role === "assistant").length, 1);
+});
+
 test("client agent catalog lists entry agents, reports backing and applies the primary filter", async () => {
   const catalog = await managed("/agents");
   assert.equal(catalog.status, 200);
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
     "@fixtures/secondary/probe", "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe",
+    "standardagent-discovery-fixture/discovered_echo",
   ]);
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_b_backing, "human");

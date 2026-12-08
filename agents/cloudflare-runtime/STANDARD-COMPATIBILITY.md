@@ -184,13 +184,32 @@ public entry agents, and built-in lifecycle tools can be named. Misspelled
 or private foreign dependencies and malformed declarations fail installation.
 An entry agent's disclosed parent hook must be present even if no host agent
 composes it yet. The workerd fixture exercises both accepted and rejected
-catalogs; it does not scan npm metadata or infer dependencies from tool bodies.
+catalogs; it does not infer dependencies from tool bodies.
+
+The optional build-time [packed discovery](https://standardagentspec.org/0.2.0/distribution/packaging/#discovery)
+command reads one trusted project's `node_modules` (including scoped packages)
+and `agents/packed` directories:
+
+```sh
+node scripts/discover-standard-packs.mjs /path/to/trusted/project .runtime-standard-packs.ts
+```
+
+Import the resulting `discoveredPacks` map into the Worker entry's
+`standardHost`. Generation reads metadata without executing packages.
+It emits static imports, rejects duplicate IDs and entry paths outside a
+package, and checks runtime export metadata against package.json when the
+Worker loads the bundle. As with manually supplied packs, imported modules
+must be trusted by the operator. This profile supports file-based ESM root
+exports in explicitly scanned directories; it does not walk dependency
+trees, install packages, or implement arbitrary conditional resolution.
+Workerd executes an agent discovered in the development directory; scoped
+npm discovery and rejection cases are checked independently by Node tests.
 
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
-| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Remaining: unpacked/global definitions, npm and local discovery, and build-time package.json validation. |
+| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Remaining: unpacked/global definitions and broader package layouts. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped/object-form bootstrap and immediate-child edge cases beyond the tested boolean handler relationship, parent/child attachment transfer in both directions. Named queued function dependency checks and origin recovery are verified. Test queued prompt, handoff and lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Remaining: unpacked/local endpoint discovery and collision handling in the combined namespace; real identity and thread-directory binding are deployment integration. |

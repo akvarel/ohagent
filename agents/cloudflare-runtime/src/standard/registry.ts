@@ -12,7 +12,30 @@ export type PackedModule = Partial<Record<typeof CATEGORIES[number], Record<stri
 const definitionName = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
 const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
-async function loadPacked(pack: PackedModule) {
+const discoveredSource = Symbol("discovered source");
+type VerifiedPack = PackedModule & { [discoveredSource]?: "npm" | "local" };
+
+export function verifyPackedManifest(pack: PackedModule, manifest: {
+  name: string; version: string; source: "npm" | "local"; entryAgents: unknown;
+  effects?: unknown; threadEndpoints?: unknown; parentHooks?: unknown;
+}): PackedModule {
+  const matchNames = (declared: unknown, actual: string[]) =>
+    Array.isArray(declared) && declared.every(name => typeof name === "string") &&
+    JSON.stringify([...declared].sort()) === JSON.stringify([...actual].sort());
+  const hooks = (input: unknown) => Object.entries(input ?? {}).sort(([a], [b]) => a.localeCompare(b))
+    .map(([agent, requirements]) => [agent, Array.isArray(requirements) ? requirements.map(item =>
+      [item?.hook, item?.stage ?? "after_parent", item?.reason]) : null]);
+  if (pack.__meta?.packageId !== manifest.name || pack.__meta.version !== manifest.version ||
+      !matchNames(manifest.entryAgents, pack.__meta.entryAgents) ||
+      (manifest.effects !== undefined && !matchNames(manifest.effects, Object.keys(pack.effects ?? {}))) ||
+      (manifest.threadEndpoints !== undefined && !matchNames(manifest.threadEndpoints, Object.keys(pack.threadEndpoints ?? {}))) ||
+      JSON.stringify(hooks(manifest.parentHooks)) !== JSON.stringify(hooks(pack.__meta.parentHooks))) {
+    throw Error("Packed export does not match package.json for " + manifest.name);
+  }
+  return { ...pack, [discoveredSource]: manifest.source } as VerifiedPack;
+}
+
+async function loadPacked(pack: VerifiedPack) {
   const { packageId, version, entryAgents, packedAt } = pack.__meta;
   if (SPEC_VERSION !== "0.2.0") throw Error("Unexpected Standard Agent SDK spec version");
   if (!packageName.test(packageId) || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version) ||
@@ -31,7 +54,7 @@ async function loadPacked(pack: PackedModule) {
         const d = definition as { name?: unknown; id?: unknown };
         if ((kind === "hooks" ? d.id : d.name) !== name) throw Error("Packed definition name mismatch");
       }
-      const signature: PackageSignature = { packageId, version, source: "local", packedAt };
+      const signature: PackageSignature = { packageId, version, source: pack[discoveredSource] ?? "local", packedAt };
       const decorated = Array.isArray(definition)
         ? Object.assign([...definition], definition, { __package: signature })
         : Object.assign(Object.create(Object.getPrototypeOf(definition)), definition, { __package: signature });

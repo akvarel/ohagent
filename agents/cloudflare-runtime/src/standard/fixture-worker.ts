@@ -1,3 +1,4 @@
+import { discoveredPacks } from "./.generated-packs";
 import { packValidationFixture } from "./pack-validation-fixture";
 import { standardHost } from "./host";
 import { fixturePack } from "./fixture-pack";
@@ -7,7 +8,7 @@ import { secondaryFixture } from "./secondary-fixture";
 let failedFirstWrite = false;
 
 const host = standardHost(new Map([
-  [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
+  ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
 ]),
   (_env, key) => key === "OPENAI_API_KEY" ? "synthetic-no-network" : undefined,
   // Synthetic routing and identities ONLY. Never expose this fixture or
