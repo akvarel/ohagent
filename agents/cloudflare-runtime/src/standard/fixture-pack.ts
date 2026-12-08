@@ -224,6 +224,25 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
       }
       throw Error("Injected handler failure");
     }
+    if (input.content === "handler-guest-stop-fixture") {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let finished = false;
+      try {
+        const outcome = await state.runCode(`
+          import { wait } from "fixture";
+          await wait();
+          export default "must not run";
+        `, { imports: { fixture: { async wait() {
+          await state.injectMessage({ role: "assistant", content: "guest:waiting" });
+          if (!finished) await new Promise(resolve => { timer = setTimeout(resolve, 8000); });
+        } } } });
+        await state.injectMessage({ role: "assistant", content: "guest:" + outcome.status + ":" + outcome.error?.message });
+      } finally {
+        finished = true;
+        clearTimeout(timer);
+      }
+      return;
+    }
     if (input.content === "handler-stop-fixture" || input.content === "handler-crash-fixture") {
       if (input.content === "handler-crash-fixture") {
         await state.injectMessage({ role: "assistant", content: "handler:before-interruption" });

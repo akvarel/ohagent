@@ -125,7 +125,6 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         'import { stripTypeScriptTypes, getQuickJS } from "../quickjs.ts";');
       source = replace(source, "import { getQuickJS } from 'quickjs-emscripten';", "");
       source = replace(source, "const engine = getQuickJS();", "const engine = { then(ok, fail) { return getQuickJS().then(ok, fail); } };");
-      source = replace(source, "setImmediate(resolve)", "setTimeout(resolve, 0)");
       // Preserve the graph-relative classification after resolving against
       // an entry filename such as "src/main.ts" (without a leading "./").
       source = replace(source, 'return canonicalSpecifier(dir ? `${dir}/${requested}` : requested);',
@@ -184,24 +183,104 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
             reject(error);
         }
     }, reject);`);
-      // Worker wall-clock time may remain constant during tight JS execution.
-      // Bound the guest using QuickJS interrupt checkpoints as well as a deadline.
+      // When no guest jobs are queued, only host bridge completion or an
+      // explicit cancellation can resume the VM. Do not poll or time it out.
+      source = replace(source, "const bridgedPromises = new WeakMap();",
+        "const bridgedPromises = new WeakMap();\nconst guestWaiters = new WeakMap();");
+      source = replace(source, "    void deferred.settled.then(() => {\n", `    void deferred.settled.then(() => {
+        guestWaiters.get(context)?.();
+`);
+      const settled = source.indexOf("const settle = async (context, runtime, handle, termination) => {");
+      const next = source.indexOf("const isThenable =", settled);
+      if (settled < 0 || next < 0) throw Error("Unexpected sandbox settlement boundary");
+      source = source.slice(0, settled) + `const settle = async (context, runtime, handle, termination) => {
+    const stopped = () => ({ terminated: termination.reason ?? TERMINATED_BY_CALLER });
+    if (termination.requested)
+        return stopped();
+    const settled = context.resolvePromise(handle);
+    let done = false;
+    const wake = () => guestWaiters.get(context)?.();
+    const markDone = () => { done = true; wake(); };
+    void settled.then(markDone, markDone);
+    termination.notify = wake;
+    try {
+        while (!done && !termination.requested) {
+            const jobs = runtime.executePendingJobs(JOBS_PER_BATCH);
+            if (jobs.error) {
+                const error = context.dump(jobs.error);
+                jobs.error.dispose();
+                return { error };
+            }
+            // Let already queued bridge completions and the result observer
+            // run before deciding whether to drive more guest jobs or park.
+            await Promise.resolve();
+            if (done || termination.requested)
+                break;
+            if (runtime.hasPendingJob()) {
+                // A real host turn gives timers and cancellation a chance to
+                // run even if each guest batch schedules another batch.
+                await new Promise(resolve => setTimeout(resolve, 0));
+            }
+            else {
+                await new Promise(resolve => guestWaiters.set(context, resolve));
+                guestWaiters.delete(context);
+            }
+        }
+        if (!done)
+            return stopped();
+        const result = await settled;
+        if (termination.requested) {
+            (result.error ?? result.value).dispose();
+            return stopped();
+        }
+        if (result.error) {
+            const error = context.dump(result.error);
+            result.error.dispose();
+            return { error };
+        }
+        return { value: result.value };
+    }
+    finally {
+        delete termination.notify;
+        guestWaiters.delete(context);
+    }
+};
+` + source.slice(next);
+      source = replace(source, "        this.termination.reason = reason;",
+        "        this.termination.reason = reason;\n        this.termination.notify?.();");
+
+      // Limit guest CPU via QuickJS interrupt checkpoints. Time spent waiting
+      // for an explicitly bridged operation is not guest CPU consumption.
       source = replace(source, "const MEMORY_CEILING_BYTES = 32768 * 64 * 1024;",
         "const MEMORY_CEILING_BYTES = 64 * 1024 * 1024;");
+      source = replace(source, "    const QuickJS = await engine;", `    const QuickJS = await engine;
+    if (handle.termination.requested) {
+        return finish('terminated', { error: { name: 'Error', message: handle.termination.reason ?? TERMINATED_BY_CALLER } });
+    }`);
       source = replace(source, "runtime.setMemoryLimit(memoryLimitBytes);", `runtime.setMemoryLimit(memoryLimitBytes);
     let checkpoints = 0;
     runtime.setInterruptHandler(() => {
         if (handle.termination.requested) return true;
-        if (++checkpoints < 1000 && Date.now() - started < 2500) return false;
+        if (++checkpoints < 1000) return false;
         handle.terminate("Worker sandbox resource limit");
         return true;
-    });
-    const watchdog = setTimeout(() => handle.terminate("Worker sandbox deadline"), 2500);`);
-      source = replace(source, "dropBridgedPromises(context);", "clearTimeout(watchdog);\n        dropBridgedPromises(context);");
+    });`);
       source = replace(source, "const finishFailure = (dumped) => {", `const finishFailure = (dumped) => {
         if (termination.requested)
             return finish('terminated', { error: { name: 'Error', message: termination.reason ?? TERMINATED_BY_CALLER } });`);
+      source = replace(source, "            return memoryFailure(dumped) ?? finish('error', { error: sandboxError(dumped, filename, lineOffset) });",
+        `            return termination.requested ? terminatedResult(termination.reason ?? TERMINATED_BY_CALLER)
+                : memoryFailure(dumped) ?? finish('error', { error: sandboxError(dumped, filename, lineOffset) });`);
 
+      // The reporting capability is opt-in and follows the same scoped
+      // clone/proxy path as other module-scope globals.
+      source = replace(source, "            termination: handle.termination,", "            termination: handle.termination,\n            reports: handle.reports,");
+      source = replace(source, "memoryLimitBytes, termination, finish } = args;", "memoryLimitBytes, termination, reports, finish } = args;");
+      source = replace(source, "    const globals = options.globals ?? {};", `    const report = options.report;
+    const globals = typeof report === 'function' ? { ...options.globals, report(value) {
+        reports.push(value);
+        report(value);
+    } } : options.globals ?? {};`);
     }
     if (part === "util") {
       for (const prefix of ["import { mkdirSync", "import { dirname"]) {

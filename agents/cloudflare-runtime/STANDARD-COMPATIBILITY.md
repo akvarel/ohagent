@@ -38,10 +38,11 @@ evidence, not a proof of the Workers port or a certification suite.
   copied file bytes, child threads, effects triggered by alarms, and
   `ThreadState.decide()` outside a turn.
 - `runCode` uses statically bundled QuickJS/Wasm and a fresh guest context.
-  Type erasure uses Sucrase. Guest heap is capped at 64 MiB with host CPU
-  checkpoints and an asynchronous deadline. Normal execution and a tight
-  synchronous loop are covered by Workerd tests. Untrusted packages are not
-  the same as untrusted code passed through this sandbox: do not install them.
+  Type erasure uses Sucrase. Guest heap is capped at 64 MiB, and a CPU safety
+  cap counts QuickJS interrupt checkpoints. There is no implicit wall-clock
+  timeout: an agent can impose one with `CodeExecution.terminate()`. Untrusted
+  packages are not the same as untrusted code passed to the sandbox: do not
+  install them.
 - Use a 32-byte random Worker secret as hex `STANDARD_STORAGE_KEY` to encrypt
   any thread environment values at rest. The synthetic secret is only in the
   tests. Thread and file rows are chunked. KV caps: 1024 keys, 512 bytes/key,
@@ -90,6 +91,17 @@ values. Synthetic bare modules expose default and named exports, including
 string export names. Missing static or dynamic modules, missing named
 exports and URL imports settle as `link_error` in workerd. No network or host
 module lookup is used.
+
+The workerd [cancellation tests](https://standardagentspec.org/0.2.0/infrastructure/runtime/#149-conformance-checklist)
+exercise a guest parked at an await boundary, with reports collected in order
+and visible both before and after cancellation. The `report` bridge is
+module-scoped and opt-in through `options.report`. Termination preserves the
+first reason, sets `running` to false, settles within 50 ms as measured inside
+the test Worker, and ignores a late bridge completion without running any
+further guest code. The same fixture verifies cancellation before guest entry.
+A caller-bridged timer still succeeds after 2.5 seconds, and the sandbox has no
+ambient timers. The separate synchronous safety-cap test still terminates a
+CPU-bound guest. These timing observations are not a production SLA.
 
 The packed endpoint tests exercise access levels, verified and anonymous
 callers, denied mutation, static/dynamic/catch-all precedence, standard error
@@ -167,8 +179,8 @@ not make before-create hooks replay-safe.
 The fixture also exercises authenticated HTTP Stop. Stop signals only an active
 execution, settles it as idle with `aborted_by_user`, leaves the thread open,
 and does not emit a new frame or store a message on an idle repeat. Tests cover
-a canceled provider stream, a cooperative handler, and delivery of a later
-queued message. Package-side synchronous code or external side effects that do
+a canceled provider stream, a cooperative handler, a handler awaiting a QuickJS
+guest, and delivery of a later queued message. Package-side synchronous code or external side effects that do
 not obey the abort signal cannot be rolled back by Stop. Recovery of a recorded
 stop across a crash still needs explicit fault-injection coverage. The fixture
 is not a deployment profile.
@@ -267,7 +279,7 @@ installed package, and reopens the local thread after restart.
 | Context and subagents | Cover all hook positions and snapshot/ordering semantics in workerd, tool errors, opposite-side history, all stop conditions, scoped/object-form bootstrap and immediate-child edge cases beyond the tested boolean handler relationship, parent/child attachment transfer in both directions. Named queued function dependency checks and origin recovery are verified. Test queued prompt, handoff and lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
-| Sandbox | Configured export resolution, core clone/async bridge cases and relative/bare module linkage pass in workerd. Remaining: full isolation, parser/link diagnostics, other clone types and failures, memory limits, timers and the 50-ms cancellation criterion. Verify hostile guest code within Cloudflare's account CPU and memory limits. |
+| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. Remaining: full isolation, parser/link diagnostics, other clone types and failures, and memory limits. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 
 The UserState and related user endpoints are currently described as a draft

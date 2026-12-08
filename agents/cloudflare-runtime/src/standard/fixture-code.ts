@@ -94,6 +94,56 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     await hostPromise;
     return Response.json(outcome);
   }
+  if (scenario === "cancel") {
+    let entered!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    let resumed = false;
+    const sink: unknown[] = [];
+    const execution = state.runCode(`
+      import { wait, resumed } from "fixture";
+      report({ phase: "start", ambientReport: typeof globalThis.report });
+      report({ phase: "waiting" });
+      await wait();
+      resumed();
+      report({ phase: "resumed" });
+      export default 42;
+    `, { report: value => { sink.push(value); }, imports: { fixture: {
+      wait() { entered(); return waiting; },
+      resumed() { resumed = true; },
+    } } });
+    const parked = await Promise.race([ready.then(() => true), execution.then(() => false)]);
+    // Give the guest pump a host turn in which to park before signaling it.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const before = { running: execution.running, reports: [...execution.reports] };
+    const started = Date.now();
+    execution.terminate("fixture canceled at await");
+    execution.terminate("must not replace reason");
+    const outcome = await execution;
+    const elapsedMs = Date.now() - started;
+    execution.terminate("must not change settled result");
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return Response.json({ parked, before, outcome, elapsedMs, resumed, sink,
+      after: { running: execution.running, reports: [...execution.reports] } });
+  }
+  if (scenario === "bridged-timer") {
+    const outcome = await state.runCode(`
+      const timers = [typeof setTimeout, typeof globalThis.setTimeout];
+      const elapsed: number = await delay(2700);
+      export default { elapsed, timers };
+    `, { globals: { delay: (ms: number) => new Promise<number>(resolve => {
+      const start = Date.now();
+      setTimeout(() => resolve(Date.now() - start), ms);
+    }) } });
+    return Response.json(outcome);
+  }
+  if (scenario === "cancel-immediately") {
+    const execution = state.runCode("export default 42");
+    execution.terminate();
+    return Response.json(await execution);
+  }
   if (scenario !== "clone") return Response.json({ error: "Unknown fixture scenario" }, { status: 404 });
 
   const args = { list: ["original"], set: new Set(["host"]) };

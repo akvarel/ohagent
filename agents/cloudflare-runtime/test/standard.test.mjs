@@ -180,6 +180,40 @@ test("QuickJS links standard bare module namespaces and reports unresolved impor
   }
 });
 
+test("QuickJS cancels a yielded guest and ignores late host completion in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  const { status, body } = await run("cancel");
+  assert.equal(status, 200);
+  assert.equal(body.parked, true, JSON.stringify(body));
+  assert.deepEqual(body.before, { running: true, reports: [
+    { phase: "start", ambientReport: "undefined" }, { phase: "waiting" },
+  ] });
+  assert.equal(body.outcome.status, "terminated");
+  assert.equal(body.outcome.error.message, "fixture canceled at await");
+  assert(body.elapsedMs >= 0 && body.elapsedMs <= 50, JSON.stringify(body));
+  assert.equal(body.resumed, false);
+  assert.deepEqual(body.after, { running: false, reports: body.before.reports });
+  assert.deepEqual(body.outcome.reports, body.before.reports);
+  assert.deepEqual(body.sink, body.before.reports);
+  const immediate = await run("cancel-immediately");
+  assert.equal(immediate.status, 200);
+  assert.equal(immediate.body.status, "terminated");
+  assert.equal(immediate.body.error.message, "terminated by caller");
+  const healthy = await run("value");
+  assert.equal(healthy.status, 200);
+  assert.equal(healthy.body.result, 42);
+});
+
+test("QuickJS allows a bridged timer without a hidden wall-clock deadline in workerd", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/bridged-timer", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.status, "success", JSON.stringify(body));
+  assert.deepEqual(body.result.timers, ["undefined", "undefined"]);
+  assert(body.result.elapsed >= 2500, JSON.stringify(body));
+});
+
 test("resumes a handler-backed thread after workerd restart", async () => {
   const id = await make("handler_probe");
   await turn(id, "one", hasText("handler:one"));
@@ -691,6 +725,28 @@ test("standard stop signals a cooperative handler and preserves the next accepte
     await frameUntil(c, f => f.type === "message_data" && f.message_id === queued.body.messageId && f.data.status === "completed");
     await frameUntil(c, f => f.type === "message_data" && f.data.content === "handler:second");
     assert(!c.frames.some(f => f.type === "message_data" && f.data.content === "handler:handler-stop-fixture"));
+  } finally { c.ws.close(1000); }
+});
+
+test("standard HTTP Stop reaches a waiting QuickJS guest without closing its thread", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = { ...owner, method: "POST" };
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "handler-guest-stop-fixture" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "guest:waiting");
+    assert.deepEqual(await endpoint(id, "/stop", submit), { status: 200, body: { status: "stopped" } });
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "guest:terminated:Thread terminated");
+    const final = await frameUntil(c, f => f.type === "thread_status" && f.status.reason === "aborted_by_user");
+    assert.equal(final.status.state, "idle");
+    assert.equal((await post("/threads/status", id)).body.terminated, null);
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "after guest stop" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "handler:after guest stop");
   } finally { c.ws.close(1000); }
 });
 
