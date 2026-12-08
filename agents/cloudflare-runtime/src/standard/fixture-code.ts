@@ -1,0 +1,101 @@
+import { defineThreadEndpoint } from "@standardagents/spec";
+import type { CodeExecutionOptions } from "@standardagents/spec";
+
+// Fixed synthetic programs only. Requests cannot supply code or options.
+const exportCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
+  value: ["export default 42"],
+  callable: ["export default function total(a: number, b: number) { return a + b; }", { execute: { args: [20, 22] } }],
+  named: ["export const product = (a: number, b: number) => a * b;", { execute: { fn: "product", args: [6, 7] } }],
+  promise: ["export default Promise.resolve(42)"],
+  async: ["export default async () => 42"],
+  thenable: [`
+    const base: number = await Promise.resolve(40);
+    let reads = 0;
+    export default () => ({
+      get then() {
+        ++reads;
+        return (resolve: (value: unknown) => void) => resolve({
+          then(inner: (value: number) => void) { inner(base + reads + 1); },
+        });
+      }
+    });
+  `],
+  "named-undefined": ["export const optional: undefined = undefined;", { execute: { fn: "optional" } }],
+  null: ["export default null;"],
+  missing: ["export const other = 42;", { execute: { fn: "missing" } }],
+  "not-callable": ["export default 42;", { execute: { args: [1] } }],
+  "sync-error": ["export default () => { throw new RangeError('sync export fixture'); };"],
+  "async-error": ["export default async () => { throw new RangeError('async export fixture'); };"],
+  "rejected-thenable": ["export default { get then() { throw new TypeError('then getter fixture'); } };"],
+};
+
+export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
+  const scenario = params.scenario ?? "";
+  if (Object.hasOwn(exportCases, scenario)) {
+    const [source, options] = exportCases[scenario]!;
+    const outcome = await state.runCode(source, options);
+    return Response.json({ ...outcome, hasResult: Object.hasOwn(outcome, "result") });
+  }
+  if (scenario === "bridge-error") {
+    const outcome = await state.runCode(`
+      import { missing } from "fixture";
+      export default async () => {
+        try { await missing(); } catch (error) {
+          return { message: error.message, hostStack: String(error.stack).includes("synthetic-host-frame") };
+        }
+      };
+    `, { imports: { fixture: { async missing() {
+      const error = Error("bridge lookup failed");
+      error.stack = "synthetic-host-frame";
+      throw error;
+    } } } });
+    return Response.json(outcome);
+  }
+  if (scenario === "late-bridge") {
+    let release!: (value: { value: number }) => void;
+    const hostPromise = new Promise<{ value: number }>(resolve => { release = resolve; });
+    const outcome = await state.runCode(`
+      import { slow } from "fixture";
+      export default () => { void slow(); return 42; };
+    `, { imports: { fixture: { slow: () => hostPromise } } });
+    release({ value: 42 });
+    await hostPromise;
+    return Response.json(outcome);
+  }
+  if (scenario !== "clone") return Response.json({ error: "Unknown fixture scenario" }, { status: 404 });
+
+  const args = { list: ["original"], set: new Set(["host"]) };
+  const hostAnswer = { list: [10], map: new Map([["size", 42]]), date: new Date("2026-01-02T00:00:00Z"),
+    bytes: new Uint8Array([5, 6]), large: 9007199254740993n };
+  let argumentWasCloned = false;
+  let unbound = false;
+  async function bridge(this: unknown, value: string[]) {
+    unbound = this === undefined;
+    argumentWasCloned = value[0] === "guest";
+    value.push("host append");
+    return hostAnswer;
+  }
+  const outcome = await state.runCode(`
+    import { bridge } from "fixture";
+    export default async (input: { list: string[]; set: Set<string> }) => {
+      input.list[0] = "guest";
+      input.set.add("guest");
+      const received = await bridge(input.list);
+      received.list[0] = 20;
+      received.bytes[0] = 9;
+      return { input, received };
+    };
+  `, { imports: { fixture: { bridge } }, execute: { args: [args] } });
+  if (outcome.status !== "success") return Response.json(outcome);
+  const { input, received } = outcome.result as { input: typeof args; received: typeof hostAnswer };
+  return Response.json({
+    status: outcome.status, argumentWasCloned, unbound, argsUntouched: args.list[0] === "original" &&
+      args.set.size === 1, returnUntouched: hostAnswer.list[0] === 10 && hostAnswer.bytes[0] === 5,
+    items: input.list, set: input.set instanceof Set ? [...input.set] : null,
+    map: received.map instanceof Map ? received.map.get("size") : null,
+    date: received.date instanceof Date ? received.date.toISOString() : null,
+    bytes: received.bytes instanceof Uint8Array ? [...received.bytes] : null,
+    bigint: typeof received.large === "bigint" ? String(received.large) : null,
+    returnItems: received.list,
+  });
+});

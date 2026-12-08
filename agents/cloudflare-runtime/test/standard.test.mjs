@@ -100,6 +100,55 @@ test("actually evaluates TypeScript through ThreadState.runCode in the Wasm sand
   assert.equal(result.value ?? result.result, 42, JSON.stringify(result));
 });
 
+test("QuickJS resolves named, callable and thenable exports in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  for (const scenario of ["value", "callable", "named", "promise", "async", "thenable", "named-undefined", "null"]) {
+    const { status, body } = await run(scenario);
+    assert.equal(status, 200, scenario);
+    assert.equal(body.status, "success", JSON.stringify({ scenario, body }));
+    assert.equal(body.hasResult, true, scenario);
+    assert.equal(body.result, scenario === "named-undefined" ? undefined : scenario === "null" ? null : 42, scenario);
+    assert.equal(body.error, undefined, scenario);
+    assert.deepEqual(body.reports, []);
+    assert.deepEqual(body.logs, []);
+  }
+});
+
+test("QuickJS separates missing exports from execution errors in workerd", async () => {
+  const id = await make("handler_probe");
+  for (const [scenario, expected, message] of [
+    ["missing", "link_error", /does not export 'missing'/],
+    ["not-callable", "error", /not a function/],
+    ["sync-error", "error", /sync export fixture/],
+    ["async-error", "error", /async export fixture/],
+    ["rejected-thenable", "error", /then getter fixture/],
+  ]) {
+    const { status, body } = await endpoint(id, "/test/code/" + scenario, { token: "fixture-owner" });
+    assert.equal(status, 200, scenario);
+    assert.equal(body.status, expected, JSON.stringify({ scenario, body }));
+    assert.equal(body.hasResult, false, scenario);
+    assert.match(body.error.message, message, scenario);
+  }
+});
+
+test("QuickJS clones arguments, host bridge values and export results in workerd", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/clone", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.deepEqual(body, { status: "success", argumentWasCloned: true, unbound: true,
+    argsUntouched: true, returnUntouched: true, items: ["guest"], set: ["host", "guest"], map: 42,
+    date: "2026-01-02T00:00:00.000Z", bytes: [9, 6], bigint: "9007199254740993", returnItems: [20] });
+  const rejected = await endpoint(id, "/test/code/bridge-error", { token: "fixture-owner" });
+  assert.equal(rejected.status, 200);
+  assert.equal(rejected.body.status, "success");
+  assert.deepEqual(rejected.body.result, { message: "bridge lookup failed", hostStack: false });
+  const late = await endpoint(id, "/test/code/late-bridge", { token: "fixture-owner" });
+  assert.equal(late.status, 200);
+  assert.equal(late.body.status, "success");
+  assert.equal(late.body.result, 42);
+});
+
 test("resumes a handler-backed thread after workerd restart", async () => {
   const id = await make("handler_probe");
   await turn(id, "one", hasText("handler:one"));

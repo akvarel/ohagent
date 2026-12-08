@@ -126,6 +126,46 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       source = replace(source, "import { getQuickJS } from 'quickjs-emscripten';", "");
       source = replace(source, "const engine = getQuickJS();", "const engine = { then(ok, fail) { return getQuickJS().then(ok, fail); } };");
       source = replace(source, "setImmediate(resolve)", "setTimeout(resolve, 0)");
+      // Resolve object exports via Promise assimilation, not a preliminary
+      // property read. ECMAScript reads a then getter once and turns a throw
+      // from that getter into rejection.
+      source = replace(source, `    if (isThenable(context, value)) {
+        const awaited = await settle(context, runtime, value, termination);
+        value.dispose();`, `    const candidateType = context.typeof(value);
+    if ((candidateType === 'object' && !context.eq(value, context.null)) || candidateType === 'function') {
+        let awaited;
+        try {
+            awaited = await settle(context, runtime, value, termination);
+        }
+        finally {
+            value.dispose();
+        }`);
+      // Resolve/reject borrow their argument. Dispose the temporary guest
+      // value ourselves and do not touch the VM after its deferred is dropped.
+      source = replace(source, "const ABANDONED = new Promise(() => { });\n", "");
+      source = replace(source, "/** A bridge that settles after its context died has nothing to hand back, and no handle to mint. */\n", "");
+      source = replace(source, `    const deferred = context.newPromise(result.then((value) => (context.alive ? marshalIn(context, codec, value) : ABANDONED), (error) => {
+        // Settling after teardown must not reach into the dead context, so the bridge is left pending.
+        if (!context.alive)
+            return ABANDONED;
+        throw error;
+    }));`, `    const deferred = context.newPromise();`);
+      source = replace(source, "    pending.add(deferred);", `    pending.add(deferred);
+    const open = () => context.alive && pending.has(deferred) && deferred.alive;
+    const reject = (error) => {
+        if (open())
+            context.newError(error instanceof Error ? error.message : String(error)).consume(deferred.reject);
+    };
+    void result.then((value) => {
+        if (!open())
+            return;
+        try {
+            marshalIn(context, codec, value).consume(deferred.resolve);
+        }
+        catch (error) {
+            reject(error);
+        }
+    }, reject);`);
       // Worker wall-clock time may remain constant during tight JS execution.
       // Bound the guest using QuickJS interrupt checkpoints as well as a deadline.
       source = replace(source, "const MEMORY_CEILING_BYTES = 32768 * 64 * 1024;",

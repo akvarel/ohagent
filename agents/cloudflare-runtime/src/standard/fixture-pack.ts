@@ -1,4 +1,5 @@
 import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook, defineThreadEndpoint, defineController } from "@standardagents/spec";
+import { codeFixture } from "./fixture-code";
 import { fixtureProviderStream } from "./fixture-provider-stream";
 import type { ProviderRequest, ProviderResponse, ProviderStreamChunk, DecisionProviderFactory } from "@standardagents/spec";
 import { z } from "zod";
@@ -256,6 +257,7 @@ export const fixturePack: PackedModule = {
   handlers: { mirror: async () => mirror },
   effects: { tick: async () => tick },
   threadEndpoints: {
+    "test/code/[scenario].get": async () => codeFixture,
     index: async () => defineThreadEndpoint((_req, state, _params, auth) =>
       Response.json({ id: state.threadId, auth, execution: state.execution }), { access: "public" }),
     "files/current.GET": async () => defineThreadEndpoint(async (_req, state, _params, auth) =>
