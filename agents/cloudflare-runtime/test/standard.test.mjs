@@ -10,7 +10,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
 let mf, dir, num = 0;
-async function start(root, pauseHandlerClaim = false, pauseHandoff = false) {
+async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff) {
   const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
   assert(wasm, "Wasm must be statically bundled");
   return new Miniflare({
@@ -23,10 +23,11 @@ async function start(root, pauseHandlerClaim = false, pauseHandoff = false) {
       durableObjects: { STANDARD_TREES: { className: "StandardTree", useSQLite: true } },
       bindings: { STANDARD_STORAGE_KEY: "ab".repeat(32),
         FIXTURE_PAUSE_HANDLER_CLAIM: pauseHandlerClaim ? "yes" : "no",
-        FIXTURE_PAUSE_HANDOFF: pauseHandoff ? "yes" : "no" },
+        FIXTURE_PAUSE_HANDOFF: pauseHandoff ? "yes" : "no",
+        FIXTURE_SHORT_WATCHDOG: shortWatchdog ? "yes" : "no" },
     }),
     resourcePersistencePath: root,
-    unsafeInspectDurableObjects: pauseHandoff,
+    unsafeInspectDurableObjects: shortWatchdog,
   });
 }
 before(async () => { dir = await mkdtemp(join(tmpdir(), "ohagent-standard-")); mf = await start(dir); });
@@ -441,6 +442,73 @@ test("a Durable Object alarm fires a scheduled effect in an idle thread", async 
   const id = await make();
   await turn(id, "schedule", hasText("fixture-ok"));
   await waitFor(id, hasText("effect-fired"));
+});
+
+test("an alarm-started pump renews its fallback and recovers unclaimed work after restart", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make("handler_probe");
+  const name = JSON.stringify([id.tenant, id.tree]);
+  const tree = (await mf.getDurableObjectNamespace("STANDARD_TREES", "standard")).getByName(name);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const queued = await endpoint(id, "/test/arm-alarm-queue", { token: "fixture-owner", method: "POST" });
+  assert.equal(queued.status, 200);
+  assert.match(queued.body.effectId, /^[0-9a-f-]{36}$/);
+
+  // The endpoint schedules a future effect, then its own idle pump only arms
+  // the earlier effect alarm. No client work wakes the object from here.
+  const scheduled = (await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='effects'", id.thread))
+    .flatMap(row => JSON.parse(row.payload));
+  assert.deepEqual(scheduled.map(e => e.id), [queued.body.effectId]);
+  let effectAlarm;
+  const beforeDue = Math.ceil(scheduled[0].scheduledAt / 1000) - 5;
+  do {
+    effectAlarm = await tree.fixtureAlarmTime();
+    if (effectAlarm === Math.ceil(scheduled[0].scheduledAt / 1000)) break;
+    await sleep(12);
+  } while (Date.now() < beforeDue);
+  assert.equal(effectAlarm, Math.ceil(scheduled[0].scheduledAt / 1000), "idle pump armed the effect deadline");
+
+  const marker = "handler:before-interruption";
+  const active = await waitFor(id, s => s.status.state === "running" && hasText(marker)(s));
+  const first = active.messages.find(m => m.content === "handler-crash-fixture");
+  assert(first?.metadata?.handler_delivered, "the first input has a durable handler claim");
+  assert.equal(active.messages.filter(m => m.content === "fixture:alarm-effect-fired").length, 1);
+  const fallback = await tree.fixtureAlarmTime();
+  assert(fallback > effectAlarm, "the effect alarm started a pump with a watchdog");
+  let nextAlarm;
+  do {
+    await sleep(55);
+    nextAlarm = await tree.fixtureAlarmTime();
+  } while (!(nextAlarm > fallback) && Date.now() < fallback + 1700);
+  assert(nextAlarm > fallback, "the alarm-started pump did not block the successor alarm");
+  const paused = (await post("/threads/status", id)).body;
+  assert.equal(paused.status.since, active.status.since, "the watchdog did not start a parallel flow");
+  const entries = (await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", id.thread))
+    .flatMap(row => JSON.parse(row.payload));
+  assert.deepEqual(entries.map(q => q.content), ["after alarm interruption"]);
+
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const done = await waitFor(id, s => s.status.state === "idle" && hasText("handler:after alarm interruption")(s),
+    { timeout: 6500, interval: 80 });
+  const resumed = done.messages.find(m => m.id === first.id);
+  assert.equal(resumed.metadata.handler_outcome, "interrupted");
+  assert.equal(done.messages.filter(m => m.content === "fixture:alarm-effect-fired").length, 1);
+  assert.equal(done.messages.filter(m => m.content === marker).length, 1);
+  assert.deepEqual(done.messages.filter(m => m.content === "after alarm interruption").map(m => m.id), [entries[0].id]);
+  assert.equal(done.messages.filter(m => m.content === "handler:after alarm interruption").length, 1);
+  assert(!hasText("handler:handler-crash-fixture")(done));
+
+  const reopened = (await mf.getDurableObjectNamespace("STANDARD_TREES", "standard")).getByName(name);
+  const end = Date.now() + 1800;
+  let settledAlarm;
+  do {
+    settledAlarm = await reopened.fixtureAlarmTime();
+    if (settledAlarm === null) break;
+    await sleep(20);
+  } while (Date.now() < end);
+  assert.equal(settledAlarm, null, "an idle tree does not renew the watchdog");
 });
 
 test("QuickJS interrupts a synchronous guest loop without losing the Worker", async () => {

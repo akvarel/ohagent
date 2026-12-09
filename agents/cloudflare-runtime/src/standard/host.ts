@@ -244,14 +244,21 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
 
     #kick() {
       if (this.#active) return;
-      const run = this.#pump().finally(() => { this.#active = undefined; });
+      // Persist recovery before starting work. A handler that fired an alarm
+      // can await this write and let Cloudflare retry it if arming fails.
+      const armed = this.#armRecovery();
+      const run = armed.then(() => this.#pump()).finally(() => { this.#active = undefined; });
       this.#active = run;
       this.ctx.waitUntil(run);
+      return armed;
     }
 
-    #recoveryAlarmTime() {
+    async #armRecovery() {
       const fixtureDelay = ingress?.testClientApi ? ingress.fixtureRecoveryAlarmMs?.(this.env) : undefined;
-      return Date.now() + (fixtureDelay ?? 30_000);
+      await this.ctx.storage.setAlarm(Date.now() + (fixtureDelay ?? 30_000));
+      // setAlarm can enqueue a storage write; don't acknowledge a consumed
+      // alarm, or dispatch the protected work, before the write is durable.
+      await this.ctx.storage.sync();
     }
 
     // Private binding inspection for the workerd recovery fixture, not a client route.
@@ -262,9 +269,6 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     }
 
     async #pump() {
-      // Make sure eviction or a process crash cannot silently leave the tree
-      // without a wake. Ambiguous steps are not reported as successful.
-      await this.ctx.storage.setAlarm(this.#recoveryAlarmTime());
       const full = this.#store.get<string | null>("", "package", null);
       if (!full) { await this.ctx.storage.deleteAlarm(); return; }
       const packageId = full.slice(0, full.lastIndexOf("@"));
@@ -305,17 +309,18 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       if (this.#active) {
         const busy = await this.ctx.blockConcurrencyWhile(async () => {
           if (!this.#active) return false;
-          // This alarm has fired, but a client-started pump can still be active.
+          // A pump can still be active when the watchdog alarm fires.
           // Keep a durable recovery wake without duplicating that pump or
           // replacing a more specific alarm installed by its final drain.
           if ((await this.ctx.storage.getAlarm()) === null)
-            await this.ctx.storage.setAlarm(this.#recoveryAlarmTime());
+            await this.#armRecovery();
           return true;
         });
         if (busy) return;
       }
-      this.#kick();
-      await this.#active;
+      // Only one alarm handler runs at a time. Return after arming so a long
+      // effect or turn cannot block its own successor recovery alarm.
+      await this.#kick();
     }
 
     async createManagedThread(packageId: string, agent: string, owner: string, tags: string[], env: Record<string, string>) {

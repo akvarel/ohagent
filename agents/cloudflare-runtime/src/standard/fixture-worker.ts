@@ -34,7 +34,7 @@ const host = standardHost(new Map([
           content === "Handoff: accepted") return new Promise<void>(() => {});
     },
     fixtureRecoveryAlarmMs(env) {
-      if ((env as { FIXTURE_PAUSE_HANDOFF?: string }).FIXTURE_PAUSE_HANDOFF === "yes") return 3000;
+      if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes") return 3000;
     },
     failFixtureDeletionAfterFence: req => req.headers.get("x-fixture-delete-failure") === "after-fence",
     managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",

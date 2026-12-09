@@ -200,6 +200,11 @@ const tick = defineEffect("Persist a fixture marker", z.object({}), async state 
   await state.setValue("effect", "executed");
   await state.injectMessage({ role: "assistant", content: "effect-fired: idle decide returned 1" });
 });
+const alarmQueue = defineEffect("Queue two fixture inputs from a scheduled wake", z.object({}), async state => {
+  await state.injectMessage({ role: "assistant", content: "fixture:alarm-effect-fired" });
+  await state.queueMessage({ role: "user", content: "handler-crash-fixture" });
+  await state.queueMessage({ role: "user", content: "after alarm interruption" });
+});
 const mirror = defineHandler({ description: "Echo on handler-backed turns",
   async execute(state, input) {
     if (input.content === "queue-message-write-failure-fixture") {
@@ -308,7 +313,7 @@ export const fixturePack: PackedModule = {
     nested_history_system: async () => nestedHistorySystem, nested_history_filter: async () => nestedHistoryFilter,
     nested_history_prefilter: async () => nestedHistoryPrefilter },
   handlers: { mirror: async () => mirror, transfer_sender: async () => transferSender },
-  effects: { tick: async () => tick },
+  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue },
   threadEndpoints: {
     "test/immediate-object.get": async () => immediateInspection,
     "test/immediate-object.patch": async () => immediateUpdate,
@@ -335,6 +340,10 @@ export const fixturePack: PackedModule = {
     }),
     "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/arm-alarm-queue.post": async () => defineThreadEndpoint(async (_req, state) => {
+      const effectId = await state.scheduleEffect("alarm_queue", {}, 1200);
+      return Response.json({ effectId });
+    }),
     "test/waiting.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ waiting: Boolean(await state.getValue("handler-is-waiting")) })),
     "test/continue-handler.post": async () => defineThreadEndpoint(async (_req, state) => {
