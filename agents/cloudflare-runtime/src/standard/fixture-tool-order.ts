@@ -17,13 +17,15 @@ export const toolOrderAgent = defineAgent({ name: "tool_order_probe", descriptio
 export const toolOrderPrompt = definePrompt({ name: "tool_order_prompt", model: "tool_order_model",
   toolDescription: "Inspect ordered tool calls", prompt: "Fixture tool order", includeChat: true,
   tools: ["tool_order_throw", "tool_order_follow"],
-  hooks: ["order_started", "order_before", "order_failure", "order_success", "order_done"] });
+  hooks: ["order_started", "order_before", "order_failure", "order_success", "order_done", "order_filter"] });
 
 export const orderThrow = defineTool({ description: "Throw a local fixture exception", args: z.object({}),
   async execute(state) {
     await trace(state, "execute:" + failureId);
     const secret = "synthetic-" + crypto.randomUUID();
     await state.setEnv(key, secret, { type: "secret" });
+    if (await state.getValue("tool-order-interleave"))
+      await state.injectMessage({ role: "user", silent: true, content: "fixture silent first" });
     throw Error("fixture exception: " + secret);
   } });
 export const orderFollow = defineTool({ description: "Verify the prior result before returning", args: z.object({}),
@@ -33,6 +35,8 @@ export const orderFollow = defineTool({ description: "Verify the prior result be
     const previous = messages.find(message => message.tool_call_id === failureId);
     const calls = messages.find(message => message.tool_calls?.includes(successId));
     if (previous?.tool_status !== "error" || !calls) throw Error("Previous call was not committed");
+    if (await state.getValue("tool-order-interleave"))
+      await state.injectMessage({ role: "user", silent: true, content: "fixture silent second" });
     return { status: "success", result: "fixture result: " + await state.env(key) };
   } });
 
@@ -60,6 +64,13 @@ export const orderDone = defineHook({ id: "order_done", hook: "tool_call_done",
     await trace(state, "done:" + call.id + ":" + (saved?.tool_status === result.status ? result.status : "uncommitted"));
   } });
 
+export const orderFilter = defineHook({ id: "order_filter", hook: "filter_messages",
+  async execute(state, messages) {
+    return await state.getValue("tool-order-hide-success")
+      ? messages.filter(message => message.tool_call_id !== successId)
+      : messages;
+  } });
+
 export const toolOrderModel = defineModel({ name: "tool_order_model", model: "tool-order-fixture",
   provider: (_config, context) => {
     async function generate(req: ProviderRequest): Promise<ProviderResponse> {
@@ -70,8 +81,23 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
       if (results.length) {
         await trace(state, "provider:results");
         await state.setValue("tool-order-provider", results);
+        if (await state.getValue("tool-order-interleave")) {
+          await state.setValue("tool-order-projection", req.messages);
+          return { finishReason: "stop", usage, content: "fixture finished interleaved tools" };
+        }
+        if (await state.getValue("tool-order-hide-success")) {
+          await state.setValue("tool-order-projection", req.messages);
+          return { finishReason: "stop", usage, content: "fixture finished with one visible result" };
+        }
         return { finishReason: "stop", usage, content: "fixture finished after both tools" };
       }
+      if (req.messages.at(-1)?.content === "fixture silent second") {
+        await state.setValue("tool-order-projection", req.messages);
+        return { finishReason: "stop", usage, content: "fixture lost tool pairs" };
+      }
+      const latest = req.messages.at(-1)?.content;
+      await state.setValue("tool-order-interleave", latest === "fixture interleave");
+      await state.setValue("tool-order-hide-success", latest === "fixture filter result");
       await trace(state, "provider:calls");
       return { finishReason: "tool_calls", usage, content: null, toolCalls: [
         { id: failureId, name: "tool_order_throw", arguments: {} },
@@ -82,5 +108,8 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
       async stream(req) { return fixtureProviderStream(await generate(req)); } };
   } });
 
-export const toolOrderInspect = defineThreadEndpoint(async (_req, state) =>
-  Response.json({ trace: await state.getValue("tool-order-trace"), provider: await state.getValue("tool-order-provider") }));
+export const toolOrderInspect = defineThreadEndpoint(async (_req, state) => {
+  const projection = await state.getValue("tool-order-projection");
+  return Response.json({ trace: await state.getValue("tool-order-trace"), provider: await state.getValue("tool-order-provider"),
+    ...(Array.isArray(projection) ? { projection } : {}) });
+});

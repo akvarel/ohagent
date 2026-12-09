@@ -1,4 +1,4 @@
-import { orderBefore, orderDone, orderFailure, orderFollow, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
+import { orderBefore, orderDone, orderFailure, orderFilter, orderFollow, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
   toolOrderInspect, toolOrderModel, toolOrderPrompt } from "./fixture-tool-order";
 import { immediateChild, immediateChildPrompt, immediateInspection, immediateModel, immediateParent,
   immediateParentPrompt, immediateUpdate } from "./fixture-immediate";
@@ -293,7 +293,8 @@ export const fixturePack: PackedModule = {
   hooks: { fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
     fixture_queued_result: async () => fixtureQueuedResult, snapshot_system: async () => snapshotSystem,
     order_started: async () => orderStarted, order_before: async () => orderBefore, order_failure: async () => orderFailure,
-    order_success: async () => orderSuccess, order_done: async () => orderDone, snapshot_filter: async () => snapshotFilter, snapshot_prefilter: async () => snapshotPrefilter },
+    order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter,
+    snapshot_filter: async () => snapshotFilter, snapshot_prefilter: async () => snapshotPrefilter },
   handlers: { mirror: async () => mirror, transfer_sender: async () => transferSender },
   effects: { tick: async () => tick },
   threadEndpoints: {

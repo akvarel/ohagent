@@ -883,6 +883,55 @@ test("ordered tool failures stay in the turn with committed and redacted results
   });
 });
 
+test("opposite silent inputs during tools keep the current exchange contiguous only in provider context", async () => {
+  const id = await make("tool_order_probe");
+  const owner = { token: "fixture-owner" };
+  const earlier = await turn(id, "fixture earlier", body =>
+    body.status.state === "idle" && hasText("fixture finished after both tools")(body));
+  await mf.dispose();
+  mf = await start(dir);
+
+  const actual = await turn(id, "fixture interleave", body => body.status.state === "idle" &&
+    (hasText("fixture finished interleaved tools")(body) || hasText("fixture lost tool pairs")(body)));
+  const current = actual.messages.slice(earlier.messages.length);
+  assert.deepEqual(current.map(row => [row.role, row.tool_call_id ?? row.content]), [
+    ["user", "fixture interleave"], ["assistant", null],
+    ["user", "fixture silent first"], ["tool", "fixture-failure"],
+    ["user", "fixture silent second"], ["tool", "fixture-success"], ["assistant", "fixture finished interleaved tools"],
+  ]);
+  assert(current.filter(row => row.content?.startsWith("fixture silent ")).every(row => row.silent));
+  const inspection = await endpoint(id, "/test/tool-order", owner);
+  assert.equal(inspection.status, 200);
+  assert.deepEqual(inspection.body.projection.map(row => [row.role, row.toolCallId ?? row.content]), [
+    ["system", "Fixture tool order"], ["user", "fixture earlier"], ["assistant", "fixture finished after both tools"],
+    ["user", "fixture interleave"], ["assistant", ""],
+    ["tool", "fixture-failure"], ["tool", "fixture-success"],
+    ["user", "fixture silent first"], ["user", "fixture silent second"],
+  ]);
+  assert.deepEqual(inspection.body.projection[4].toolCalls.map(call => call.id), ["fixture-failure", "fixture-success"]);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await post("/threads/status", id);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.body.messages, actual.messages, "provider projection does not rewrite SQLite history");
+});
+
+test("provider projection respects a filtered tool result without leaving its call unmatched", async () => {
+  const id = await make("tool_order_probe");
+  const actual = await turn(id, "fixture filter result", body => body.status.state === "idle" &&
+    hasText("fixture finished with one visible result")(body));
+  assert.deepEqual(actual.messages.filter(row => row.role === "tool").map(row => row.tool_call_id),
+    ["fixture-failure", "fixture-success"], "the filter must not change stored results");
+  const recorded = actual.messages.find(row => row.tool_calls);
+  assert.deepEqual(JSON.parse(recorded.tool_calls).map(call => call.id), ["fixture-failure", "fixture-success"]);
+  const { status, body } = await endpoint(id, "/test/tool-order", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.deepEqual(body.projection.map(row => row.role), ["system", "user", "assistant", "tool"]);
+  assert.deepEqual(body.projection[2].toolCalls.map(call => call.id), ["fixture-failure"]);
+  assert.equal(body.projection[3].toolCallId, "fixture-failure");
+});
+
 test("model deltas stream before persistence and reconnect preserves final reasoning through HTTP", async () => {
   const id = await make();
   const owner = { token: "fixture-owner" };
