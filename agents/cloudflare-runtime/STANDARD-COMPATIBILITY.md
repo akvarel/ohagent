@@ -210,6 +210,18 @@ verifies that a configured but stripped argument does not reappear, and
 confirms no nested provider request for an invalid value. This does not
 imply that caller-side tool logs or persisted history contain only parsed data.
 
+[Nested prompt context](https://standardagentspec.org/0.2.0/specification/prompts/#12-optional-properties)
+uses its own system, history-filter and provider-message hooks for each request.
+`includeChat: true` projects a fresh stable persisted snapshot from the
+invoking side; the default focused sub-prompt starts from its initial user
+message without persisted history. `includePastTools` governs persisted
+tool exchanges, not the nested prompt's in-memory exchanges. The two-sided
+workerd fixture checks hook transformations without history edits, a silent
+input that becomes eligible only on the next assembly, and a completed
+same-side call/result across restart. It excludes the unfinished calling tool
+and the other side's tool data and reasoning. Full nested execution provenance,
+trace persistence and tool lifecycle hooks remain open.
+
 A workerd fault-injection test rejects the first durable write of an accepted
 queue message. The live cache cannot mark it present until SQLite saves it.
 The alarm retries the same message ID, the handler sees the create hook's

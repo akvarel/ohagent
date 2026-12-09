@@ -12,7 +12,10 @@ export const focusedAgent = defineAgent({ name: "focused_history_probe", descrip
 
 function perspective(side: "a" | "b", focused = false) {
   return definePrompt({ name: "perspective_" + (focused ? "focused" : side), toolDescription: "Inspect provider history",
-    prompt: "fixture side " + side, model: "perspectives_model", tools: ["perspective_" + side + "_tool"],
+    prompt: "fixture side " + side, model: "perspectives_model", tools: ["perspective_" + side + "_tool", ...(side === "a" && !focused ? [
+      { name: "subprompt_with_tools", initUserMessageProperty: "question" } as const,
+      { name: "subprompt_without_tools", initUserMessageProperty: "question" } as const,
+    ] : [])],
     includeChat: !focused, includePastTools: side === "b" });
 }
 export const perspectiveA = perspective("a");
@@ -38,15 +41,19 @@ export const perspectivesModel = defineModel({ name: "perspectives_model", model
       const history = (await state.getValue("perspectives-requests") as ProviderRequest["messages"][] | null) ?? [];
       await state.setValue("perspectives-requests", [...history, req.messages]);
       const side = req.messages[0]?.content === "fixture side a" ? "a" : "b";
-      const round = req.messages.some(message => message.content === "fixture next") ? 2 : 1;
+      const has = (text: string) => req.messages.some(message => message.content === text);
+      const round = has("fixture nested without tools") ? 4 : has("fixture nested with tools") ? 3 : has("fixture next") ? 2 : 1;
       const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-      if (req.messages.at(-1)?.role === "tool") {
+      if (req.messages.at(-1)?.role === "tool" || (round >= 3 &&
+          req.messages.some(m => m.role === "tool" && m.toolCallId === `${side}-fixture-call-${round}`))) {
         return { finishReason: "stop", usage, content: `${side} fixture answer ${round}` };
       }
       return { finishReason: "tool_calls", usage, content: `${side} fixture progress ${round}`,
         reasoning: `${side} fixture reasoning ${round}`,
         reasoningDetails: [{ type: "encrypted", data: `${side} fixture reasoning detail ${round}` }],
-        toolCalls: [{ id: `${side}-fixture-call-${round}`, name: `perspective_${side}_tool`, arguments: { round } }] };
+        toolCalls: [{ id: `${side}-fixture-call-${round}`, name: side === "a" && round >= 3
+          ? (round === 3 ? "subprompt_with_tools" : "subprompt_without_tools") : `perspective_${side}_tool`,
+          arguments: side === "a" && round >= 3 ? { question: "NESTED TASK" } : { round } }] };
     }
     return { name: "Fixture", specificationVersion: "1", generate,
       async stream(req) { return fixtureProviderStream(await generate(req)); } };

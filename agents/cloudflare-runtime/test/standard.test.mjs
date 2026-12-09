@@ -172,6 +172,45 @@ test("workerd projects each prompt side with only its own tool history across re
   ]);
 });
 
+test("workerd assembles a filtered, side-scoped history for nested prompts", async () => {
+  const id = await make("perspectives_probe");
+  const settled = round => body => body.status.state === "idle" && hasText("b fixture answer " + round)(body);
+  await turn(id, "fixture start", settled(1));
+  await mf.dispose();
+  mf = await start(dir);
+
+  async function nested(input, round, requestCount) {
+    await turn(id, input, settled(round));
+    const { status, body } = await endpoint(id, "/test/subprompt", { token: "fixture-owner" });
+    assert.equal(status, 200);
+    assert.equal(body.length, requestCount);
+    return body.at(-1);
+  }
+  const withTools = await nested("fixture nested with tools", 3, 1);
+  assert.deepEqual(withTools[0], { role: "system", content: "nested history fixture / rendered" });
+  assert.deepEqual(withTools.at(-1), { role: "user", content: "nested task" });
+  assert(withTools.some(m => m.role === "assistant" && m.content === "nested prefiltered answer"));
+  assert(withTools.some(m => m.role === "user" && m.content === "b fixture progress 1"));
+  const callIndex = withTools.findIndex(m => m.toolCalls?.some(call => call.id === "a-fixture-call-1"));
+  assert(callIndex > 0);
+  assert.deepEqual(withTools[callIndex + 1], {
+    role: "tool", toolCallId: "a-fixture-call-1", toolName: "perspective_a_tool", content: "a fixture result 1",
+  });
+  assert.deepEqual(withTools.filter(m => m.role === "tool").map(m => m.toolCallId), ["a-fixture-call-1"]);
+  assert.deepEqual(withTools.flatMap(m => m.toolCalls ?? []).map(call => call.id), ["a-fixture-call-1"]);
+  assert(withTools.every(m => !m.reasoning && !m.reasoningDetails &&
+    !["fixture start", "nested late input", "b fixture result 1"].includes(m.content)));
+
+  const withoutTools = await nested("fixture nested without tools", 4, 2);
+  assert(withoutTools.some(m => m.role === "user" && m.content === "nested late input"));
+  assert(withoutTools.some(m => m.role === "assistant" && m.content === "nested prefiltered answer"));
+  assert(withoutTools.every(m => m.role !== "tool" && !m.toolCalls));
+  const reopened = (await post("/threads/status", id)).body;
+  assert(reopened.messages.some(m => m.content === "fixture start"));
+  assert(reopened.messages.some(m => m.content === "a fixture answer 1"));
+  assert(!reopened.messages.some(m => m.content === "nested prefiltered answer"));
+});
+
 test("focused history keeps the current tool exchange, not older turns", async () => {
   const id = await make("focused_history_probe");
   for (const [round, input] of [[1, "fixture start"], [2, "fixture next"]]) {

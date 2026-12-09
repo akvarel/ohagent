@@ -1,4 +1,4 @@
-import { defineAgent, defineModel, definePrompt, defineThreadEndpoint } from "@standardagents/spec";
+import { defineAgent, defineHook, defineModel, definePrompt, defineThreadEndpoint } from "@standardagents/spec";
 import type { ProviderRequest, ProviderResponse } from "@standardagents/spec";
 import { z } from "zod";
 import { fixtureProviderStream } from "./fixture-provider-stream";
@@ -24,6 +24,30 @@ export const subpromptText = definePrompt({ name: "subprompt_text", toolDescript
   prompt: "text fixture", model: "subprompt_text_model", includeChat: false, requiredSchema: args });
 export const subpromptStripped = definePrompt({ name: "subprompt_stripped", toolDescription: "Observe the validated selected property",
   prompt: "schema fixture", model: "subprompt_text_model", includeChat: false, requiredSchema: args });
+
+const historyPrompt = (name: string, includePastTools: boolean) => definePrompt({ name,
+  toolDescription: "Observe the scoped nested history", prompt: "nested history fixture", model: "subprompt_text_model",
+  includeChat: true, includePastTools, reasoning: { include: false },
+  hooks: ["nested_history_system", "nested_history_filter", "nested_history_prefilter"], requiredSchema: args });
+export const subpromptWithTools = historyPrompt("subprompt_with_tools", true);
+export const subpromptWithoutTools = historyPrompt("subprompt_without_tools", false);
+
+export const nestedHistorySystem = defineHook({ id: "nested_history_system", hook: "after_system_message",
+  async execute(_state, system) { return system + " / rendered"; } });
+export const nestedHistoryFilter = defineHook({ id: "nested_history_filter", hook: "filter_messages",
+  async execute(state, messages) {
+    if (!await state.getValue("nested-history-injected")) {
+      await state.setValue("nested-history-injected", true);
+      await state.injectMessage({ role: "user", content: "nested late input", silent: true });
+    }
+    return messages.filter(message => message.content !== "fixture start")
+      .map(message => message.content === "a fixture answer 1" ? { ...message, content: "nested filtered answer" } : message);
+  } });
+export const nestedHistoryPrefilter = defineHook({ id: "nested_history_prefilter", hook: "prefilter_llm_history",
+  async execute(_state, messages) {
+    return messages.map(message => message.content === "nested filtered answer"
+      ? { ...message, content: "nested prefiltered answer" } : message);
+  } });
 
 const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 function provider(generate: (request: ProviderRequest) => Promise<ProviderResponse>) {
