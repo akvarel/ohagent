@@ -1,6 +1,7 @@
 import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook, defineThreadEndpoint, defineController } from "@standardagents/spec";
 import { codeFixture } from "./fixture-code";
 import { fixtureProviderStream } from "./fixture-provider-stream";
+import { snapshotAgent, snapshotFilter, snapshotModel, snapshotPrefilter, snapshotPrompt, snapshotSystem } from "./fixture-snapshot";
 import { removeTransferSource, transferChild, transferComplete, transferFail, transferFile, transferModel, transferParent,
   transferPrompt, transferSender } from "./fixture-attachments";
 import type { ProviderRequest, ProviderResponse, ProviderStreamChunk, DecisionProviderFactory } from "@standardagents/spec";
@@ -266,16 +267,18 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "transfer_parent"], packedAt: 0 },
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent"], packedAt: 0 },
   agents: { probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
-    grandchild_probe: async () => grandchildAgent, transfer_parent: async () => transferParent, transfer_child: async () => transferChild },
-  prompts: { probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt },
-  models: { scripted: async () => model, transfer_model: async () => transferModel },
+    grandchild_probe: async () => grandchildAgent, transfer_parent: async () => transferParent, transfer_child: async () => transferChild,
+    snapshot_probe: async () => snapshotAgent },
+  prompts: { probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt },
+  models: { scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel },
   tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
     queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,
     transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },
   hooks: { fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
-    fixture_queued_result: async () => fixtureQueuedResult },
+    fixture_queued_result: async () => fixtureQueuedResult, snapshot_system: async () => snapshotSystem,
+    snapshot_filter: async () => snapshotFilter, snapshot_prefilter: async () => snapshotPrefilter },
   handlers: { mirror: async () => mirror, transfer_sender: async () => transferSender },
   effects: { tick: async () => tick },
   threadEndpoints: {

@@ -336,6 +336,11 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     }
     source = stopPatch(part, streamPatch(part, namespacePatch(part, source, replace), replace), replace);
     if (part === "runtime") {
+      // The pinned projection copies rows but shares nested metadata, tool
+      // calls and attachment references with the live history. Filters may
+      // modify their request view without implicitly changing stored messages.
+      source = replace(source, "let snapshot = this.eligibleHistory(prompt, side);",
+        "let snapshot = structuredClone(this.eligibleHistory(prompt, side));");
       // Named requests do not use model-facing aliases. Store the caller's
       // package separately from the target so qualified names do not grant
       // access to otherwise private tools.

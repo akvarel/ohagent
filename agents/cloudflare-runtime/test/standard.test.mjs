@@ -90,6 +90,37 @@ test("loads a packed agent and executes model and ordered tools in workerd", asy
   assert.equal((await post("/threads/status", { ...id, tenant: "tenant-2" })).status, 404);
 });
 
+test("workerd snapshots persisted history once after system hooks and keeps later messages for the next request", async () => {
+  const id = await make("snapshot_probe");
+  const replies = body => body.messages.filter(message => message.role === "assistant" &&
+    message.content?.startsWith('{"fixture":"snapshot"'));
+  const first = await turn(id, "first input", body => replies(body).length === 1 && body.status.state === "idle");
+  const trace = ["system", "filter", "prefilter", "provider"];
+  const { steps, provider } = JSON.parse(replies(first)[0].content);
+  assert.deepEqual(steps, trace);
+  assert.deepEqual(provider, [
+    { role: "system", content: "fixture system / rendered" },
+    { role: "user", content: "first input" },
+    { role: "user", content: "snapshot:prefiltered" },
+  ]);
+  const before = first.messages.find(message => message.content === "snapshot:before");
+  const after = first.messages.find(message => message.content === "snapshot:after");
+  assert.equal(before?.silent, true);
+  assert.equal(after?.silent, true);
+  assert.equal(before.metadata.nested.marker, "original", "a filter edits its view, not stored metadata");
+
+  await mf.dispose();
+  mf = await start(dir);
+  const second = await turn(id, "second input", body => replies(body).length === 2 && body.status.state === "idle");
+  const resumed = JSON.parse(replies(second)[1].content);
+  assert.deepEqual(resumed.steps, [...trace, ...trace]);
+  assert.deepEqual(resumed.provider.map(message => message.content), [
+    "fixture system / rendered", "first input", "snapshot:prefiltered", "snapshot:after", "second input",
+  ]);
+  assert.equal(second.messages.find(message => message.id === before.id)?.metadata.nested.marker, "original");
+  assert.equal(second.messages.find(message => message.id === after.id)?.content, "snapshot:after");
+});
+
 test("actually evaluates TypeScript through ThreadState.runCode in the Wasm sandbox", async () => {
   const id = await make();
   const actual = await turn(id, "arithmetic", hasText("fixture-ok"));
@@ -1152,6 +1183,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
     "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe",
+    "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
   ]);
@@ -1159,7 +1191,8 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_b_backing, "human");
   assert.equal(catalog.body.agents.find(a => a.id === "@fixtures/secondary/probe").primary, false);
   assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
-    ["ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe", "ohagent-standard-fixture/transfer_parent"]);
+    ["ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
+      "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);
 });
