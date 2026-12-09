@@ -10,17 +10,27 @@ const requires: ParentHookRequirement[] = [
 ];
 const probe = defineAgent({ name: "probe", description: "Foreign entry probe", primary: false, toolDescription: "Invoke the foreign probe", exposeAsTool: true, parentHooks: requires,
   sideA: { prompt: "probe_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
+const probeB = defineAgent({ name: "probe_b", primary: false, toolDescription: "Invoke the reverse foreign probe",
+  exposeAsTool: true, sideA: { human: true }, sideB: { prompt: "probe_prompt", maxSteps: 3, stopOnResponse: true } });
 const privateProbe = defineAgent({ name: "private_probe", description: "Internal implementation detail",
   sideA: { prompt: "probe_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Foreign prompt with same local name",
-  prompt: "SECOND package system", model: "scripted", includeChat: true, tools: ["record"] });
-const model = defineModel({ name: "scripted", model: "secondary-model", provider: () => {
+  prompt: "SECOND package system", model: "scripted", includeChat: true, tools: ["record"],
+  requiredSchema: z.object({ task: z.string().optional(), question: z.string().trim().min(1).optional(),
+    paths: z.union([z.string(), z.array(z.string())]).optional() }) });
+const model = defineModel({ name: "scripted", model: "secondary-model", capabilities: { supportsImages: true }, provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     if (!req.messages.some(m => m.role === "system" && JSON.stringify(m.content).includes("SECOND package")))
       throw Error("Foreign prompt resolved in wrong package");
     if (req.messages.some(m => m.role === "system" && JSON.stringify(m.content).includes("foreign-hook-verified")))
       throw Error("Parent requirement leaked after ownership transfer");
+    const last = req.messages.at(-1);
+    if (last?.role === "user" && (JSON.stringify(last.content).includes("Handoff:") || Array.isArray(last.content))) {
+      return { finishReason: "stop", usage, content: JSON.stringify({ fixture: "handoff-target",
+        thread: context?.state?.threadId, agent: context?.state?.agentId, input: last,
+        history: req.messages.slice(1, -1).map(entry => entry.role) }) };
+    }
     return req.messages.at(-1)?.role === "tool"
       ? { finishReason: "stop", usage, content: "secondary-ok" }
       : { finishReason: "tool_calls", usage, content: null,
@@ -55,9 +65,9 @@ const hook = defineHook({
 });
 const privateEffect = defineEffect("Fixture effect private to the secondary package", z.object({}), async () => {});
 export const secondaryFixture: PackedModule = {
-  __meta: { packageId: "@fixtures/secondary", version: "1.0.0", entryAgents: ["probe"], packedAt: 0,
+  __meta: { packageId: "@fixtures/secondary", version: "1.0.0", entryAgents: ["probe", "probe_b"], packedAt: 0,
     parentHooks: { probe: requires } },
-  agents: { probe: async () => probe, private_probe: async () => privateProbe },
+  agents: { probe: async () => probe, probe_b: async () => probeB, private_probe: async () => privateProbe },
   prompts: { probe_prompt: async () => prompt },
   models: { scripted: async () => model },
   hooks: { foreign_before_system: async () => beforeHook, foreign_system: async () => hook },

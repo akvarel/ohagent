@@ -26,15 +26,15 @@ export function projectAttachments(
   return parts.length === 1 && first?.type === "text" ? first.text : parts;
 }
 
-export function subPromptAttachments(value: unknown, files: Files): Attachment[] {
+export function subPromptAttachments(value: unknown, files: Files, label = "Sub-prompt attachment"): FileRecord[] {
   return (value === undefined ? [] : Array.isArray(value) ? value : [value]).map(path => {
     // All paths are names in the invoking thread's virtual file store.
     // URLs, path traversal and cross-thread attachment objects aren't locators.
     if (typeof path !== "string" || !path.trim() || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(path) ||
         /[\0\\]/.test(path) || path.split("/").includes(".."))
-      throw Error("Sub-prompt attachment has an invalid path");
+      throw Error(label + " has an invalid path");
     const file = files.statFile(path);
-    if (!file || file.isDirectory) throw Error("Sub-prompt attachment is not a thread file");
+    if (!file || file.isDirectory) throw Error(label + " is not a thread file");
     return file;
   });
 }

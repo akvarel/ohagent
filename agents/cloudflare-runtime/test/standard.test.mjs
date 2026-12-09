@@ -609,7 +609,7 @@ test("direct handoff activates namespaced parent hooks before ownership changes"
   const first = await turn(parent, "inspect only", body => body.status.state === "idle" && body.messages.some(isSnapshot));
   const result = JSON.parse(first.messages.find(isSnapshot).content);
   assert.deepEqual(result, { fixture: "handoff", system: "handoff system / foreign-before / parent-base / foreign-hook-verified",
-    tools: [result.tools[0]], thread: parent.thread });
+    tools: [result.tools[0], "record"], thread: parent.thread });
   assert.match(result.tools[0], /^packed_probe_[a-f0-9]{16}$/);
   assert.equal(first.children.length, 0);
 
@@ -626,7 +626,81 @@ test("direct handoff activates namespaced parent hooks before ownership changes"
   assert.equal(other.status, 202, JSON.stringify(other));
   const blocked = await waitFor(mismatch, body => body.status.state === "idle" && body.messages.some(isSnapshot));
   const opposite = JSON.parse(blocked.messages.find(isSnapshot).content);
-  assert.deepEqual(opposite, { fixture: "handoff", system: "handoff system / parent-base", tools: [], thread: mismatch.thread });
+  assert.deepEqual(opposite, { fixture: "handoff", system: "handoff system / parent-base", tools: ["record"], thread: mismatch.thread });
+});
+
+test("handoff delivers validated text and same-thread attachments on both orientations", async () => {
+  const receive = message => message.content?.startsWith('{"fixture":"handoff-target"');
+  const observed = state => state.messages.some(receive) && state.status.state === "idle";
+  const owner = { token: "fixture-owner", method: "POST" };
+  const id = await make("handoff_only");
+  assert.equal((await endpoint(id, "/test/subprompt", owner)).status, 200);
+  const a = await turn(id, "transfer with files", observed);
+  const target = JSON.parse(a.messages.find(receive).content);
+  assert.equal(target.thread, id.thread);
+  assert.equal(target.agent, "@fixtures/secondary/probe");
+  assert.equal(a.children.length, 0);
+  assert(!a.messages.some(m => m.role === "tool" && m.name === "record"), "later calls from the old owner's batch do not run");
+  assert.deepEqual(target.input, { role: "user", content: [
+    { type: "text", text: "Handoff: accepted" },
+    { type: "image", data: "AgD/", mediaType: "image/png" },
+    { type: "text", text: "[file: receipt.pdf]" },
+    { type: "image", data: "AP8D", mediaType: "image/png" },
+  ] });
+  assert(target.history.includes("user"), "the original conversation remains in context");
+  const input = a.messages.find(m => m.content === "Handoff: accepted");
+  assert.equal(input.role, "user");
+  assert.deepEqual(input.attachments.map(x => x.path), ["/two.png", "/docs/receipt.pdf", "/one.png"]);
+  assert(a.messages.findIndex(m => m.content === "Handed off to probe.") < a.messages.indexOf(input));
+  await mf.dispose();
+  mf = await start(dir);
+  const restarted = (await post("/threads/status", id)).body;
+  assert.deepEqual(restarted.messages.filter(m => m.metadata?.handoff_input), [input]);
+
+  const fileOnly = await make("handoff_only");
+  assert.equal((await endpoint(fileOnly, "/test/subprompt", owner)).status, 200);
+  const fileResult = await turn(fileOnly, "transfer attachment only", observed);
+  assert.deepEqual(JSON.parse(fileResult.messages.find(receive).content).input,
+    { role: "user", content: [{ type: "image", data: "AP8D", mediaType: "image/png" }] });
+
+  const other = await make("handoff_reverse");
+  const accepted = await endpoint(other, "/messages", { ...owner, data: { role: "assistant", content: "transfer reverse" } });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const b = await waitFor(other, observed);
+  const opposite = b.messages.find(receive);
+  assert.equal(opposite.role, "user", "target is on side B");
+  const reverse = JSON.parse(opposite.content);
+  assert.equal(reverse.thread, other.thread);
+  assert.equal(reverse.agent, "@fixtures/secondary/probe_b");
+  assert.deepEqual(reverse.input, { role: "user", content: "Handoff: reverse" });
+  assert.equal(b.messages.find(m => m.content === "Handoff: reverse").role, "assistant");
+});
+
+test("rejected handoff inputs leave ownership and the input queue unchanged", async () => {
+  const id = await make("handoff_only");
+  const foreign = await make("handoff_only");
+  const auth = { token: "fixture-owner", method: "POST" };
+  assert.equal((await endpoint(id, "/test/subprompt", auth)).status, 200);
+  assert.equal((await endpoint(foreign, "/test/subprompt?foreign", auth)).status, 200);
+  const cases = [
+    ["transfer invalid schema", /Invalid arguments: question/],
+    ["transfer foreign file", /not a thread file/],
+    ["transfer directory", /not a thread file/],
+    ["transfer remote URL", /invalid path/],
+    ["transfer rollback", /Injected handoff transaction failure/],
+  ];
+  for (const [command, error] of cases) {
+    const done = await turn(id, command, body => body.status.state === "idle" &&
+      body.messages.some(m => m.role === "user" && m.content === command));
+    assert.match(done.messages.filter(m => m.role === "tool").at(-1)?.content ?? "", error);
+    assert.equal(done.messages.filter(m => m.metadata?.handoff_input).length, 0);
+    assert.equal(done.messages.some(m => m.content?.startsWith("Handed off to ")), false);
+  }
+  await mf.dispose();
+  mf = await start(dir);
+  const back = await turn(id, "still source", body => body.status.state === "idle" &&
+    body.messages.at(-1)?.content?.startsWith('{"fixture":"handoff"'));
+  assert.equal(JSON.parse(back.messages.at(-1).content).thread, id.thread);
 });
 
 async function endpoint(id, path, { token, method = "GET", data, headers = {} } = {}) {
@@ -1416,9 +1490,9 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal(catalog.status, 200);
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
-    "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
+    "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "local_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_only",
-    "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
+    "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",

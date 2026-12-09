@@ -26,6 +26,9 @@ const host = standardHost(new Map([
         throw Error("Injected message write failure");
       }
     },
+    beforeFixtureHandoffCommit(content) {
+      if (content === "Handoff: rollback") throw Error("Injected handoff transaction failure");
+    },
     failFixtureDeletionAfterFence: req => req.headers.get("x-fixture-delete-failure") === "after-fence",
     managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
     managedAdmin: caller => caller.id === "admin",

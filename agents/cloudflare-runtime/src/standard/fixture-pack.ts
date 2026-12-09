@@ -1,4 +1,4 @@
-import { handoffFixtureBase, handoffFixtureModel, handoffFixturePrompt, handoffOnly, handoffWrongSurface } from "./fixture-handoff";
+import { handoffFixtureBase, handoffFixtureModel, handoffFixturePrompt, handoffOnly, handoffReverse, handoffReversePrompt, handoffWrongSurface } from "./fixture-handoff";
 import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpromptText, subpromptRouterModel,
   subpromptVisionModel, subpromptTextModel, subpromptObserved, subpromptSeed, subpromptStripped,
   subpromptWithTools, subpromptWithoutTools, nestedHistorySystem, nestedHistoryFilter, nestedHistoryPrefilter } from "./fixture-subprompt";
@@ -278,14 +278,15 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "tool_order_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface"], packedAt: 0 },
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "tool_order_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse"], packedAt: 0 },
   agents: { handoff_only: async () => handoffOnly, handoff_wrong_surface: async () => handoffWrongSurface,
+    handoff_reverse: async () => handoffReverse,
     subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
     grandchild_probe: async () => grandchildAgent, transfer_parent: async () => transferParent, transfer_child: async () => transferChild,
     snapshot_probe: async () => snapshotAgent, perspectives_probe: async () => perspectivesAgent,
     focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild },
-  prompts: { handoff_fixture_prompt: async () => handoffFixturePrompt, subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
+  prompts: { handoff_fixture_prompt: async () => handoffFixturePrompt, handoff_reverse_prompt: async () => handoffReversePrompt, subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
     subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,
     subprompt_with_tools: async () => subpromptWithTools, subprompt_without_tools: async () => subpromptWithoutTools,
     probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,

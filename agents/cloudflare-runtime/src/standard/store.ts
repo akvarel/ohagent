@@ -1,14 +1,15 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import type { Message, ScheduledEffect } from "@standardagents/spec";
-import type { CreateThreadInput, QueueEntry, QueuedTool, ThreadRecord } from "./.engine/store.js";
+import type { CreateThreadInput, QueueEntry, QueuedMessage, QueuedTool, ThreadRecord } from "./.engine/store.js";
 import { SqliteThreadFiles } from "./files";
 
 export class SqliteThreadStore {
   readonly sql;
   constructor(readonly storage: DurableObjectStorage, private readonly key: Buffer,
     private readonly beforeFixtureMessageWrite?: (messages: readonly Message[]) => void,
-    readonly pauseFixtureHandlerClaim?: (message: Message) => Promise<void> | undefined) {
+    readonly pauseFixtureHandlerClaim?: (message: Message) => Promise<void> | undefined,
+    private readonly beforeFixtureHandoffCommit?: (content: string) => void) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -160,6 +161,19 @@ export class SqliteThreadStore {
     });
     if (message) messages.push(message);
     return message;
+  }
+  commitHandoff(record: ThreadRecord, agentId: string, args: Record<string, unknown>, input?: QueuedMessage) {
+    return this.storage.transactionSync(() => {
+      if (this.deletionRoot(record.id)) return false;
+      const authority = this.load(record.id);
+      if (!authority || authority.terminated !== null || authority.agent_id !== record.agent_id) return false;
+      this.save({ ...authority, agent_id: agentId, arguments: args });
+      if (input) {
+        this.saveQueue(record.id, [...this.loadQueue(record.id), input]);
+        this.beforeFixtureHandoffCommit?.(input.content);
+      }
+      return true;
+    });
   }
   loadQueue(id: string) { return this.get<QueueEntry[]>(id, "queue", []); }
   saveQueue(id: string, queue: QueueEntry[]) { this.put(id, "queue", queue); }

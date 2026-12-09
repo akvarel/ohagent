@@ -397,8 +397,22 @@ explicit child does not add another copy. A target with a different human
 side is not offered and does not contribute hooks. The same thread resumes
 in the target package after handoff without the original requirements on the
 target's subsequent prompt requests. This does not cover every tool result
-hook during ownership change, queued/nested handoff completion or transfer
-of configured initial messages and attachments.
+hook during ownership change or queued/nested handoff completion.
+
+[Direct handoff initial input](https://standardagentspec.org/0.2.0/specification/prompts/#33-sub-prompt-tool-configuration)
+uses the receiving model side's schema. Configured text and file paths use
+only parsed values. Text, attachment-only input and ordered attachments
+are delivered from the human perspective of the same thread, without a
+new child or execution of the old owner's remaining model-call batch.
+A SQLite transaction switches ownership and writes the input queue together;
+a workerd fault injected after both writes but before commit rolls back both.
+The workerd fixture checks A/B orientation, exact projected image bytes,
+non-image placeholders, a same-thread reference after restart and rejection
+of invalid schema or missing, other-thread, directory and URL attachments.
+A handoff without mapped input still waits for the next turn. This test
+does not interrupt a process after commit but before the next dispatch; it
+does not prove crash atomicity with the outgoing tool-result record, file
+immutability before delivery, or provider-native PDF input.
 
 ## Full release: open requirements
 

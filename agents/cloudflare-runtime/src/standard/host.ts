@@ -28,6 +28,7 @@ export interface StandardEndpointIngress {
   managedAdmin?(caller: ThreadUser, env: StandardEnv): boolean | Promise<boolean>;
   pauseFixtureHandlerClaim?(message: Message, env: StandardEnv): Promise<void> | undefined;
   beforeFixtureMessageWrite?(messages: readonly Message[]): void;
+  beforeFixtureHandoffCommit?(content: string): void;
   failFixtureDeletionAfterFence?(req: Request): boolean;
   // These callbacks are a trusted application boundary. The location must
   // come from an application-owned directory, not an unverified tenant header.
@@ -187,7 +188,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       this.#store = new SqliteThreadStore(ctx.storage, decodeKey(env.STANDARD_STORAGE_KEY),
         ingress?.testClientApi ? ingress.beforeFixtureMessageWrite : undefined,
         ingress?.testClientApi && ingress.pauseFixtureHandlerClaim
-          ? message => ingress.pauseFixtureHandlerClaim?.(message, env) : undefined);
+          ? message => ingress.pauseFixtureHandlerClaim?.(message, env) : undefined,
+        ingress?.testClientApi ? ingress.beforeFixtureHandoffCommit : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }
