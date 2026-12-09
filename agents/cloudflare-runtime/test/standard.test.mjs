@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1253,7 +1254,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
     "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
-    "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/perspectives_probe",
+    "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
@@ -1263,7 +1264,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal(catalog.body.agents.find(a => a.id === "@fixtures/secondary/probe").primary, false);
   assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
     ["ohagent-standard-fixture/focused_history_probe", "ohagent-standard-fixture/handler_probe",
-      "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
+      "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
       "ohagent-standard-fixture/snapshot_probe",
       "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
@@ -1347,6 +1348,78 @@ test("managed create persists immediate descendants without starting any executi
   assert(reply, "the first handler must run after explicit input");
   assert.deepEqual(JSON.parse(reply.content), { child, grandchild, childCount: 1, grandchildCount: 1 });
   for (const id of [child, grandchild]) await untouched(id);
+});
+
+test("immediate object bootstrap keeps scoped environment runtime-only across restart", async () => {
+  const agent_id = "ohagent-standard-fixture/immediate_object_probe";
+  const value = "fixture-scoped-" + randomUUID();
+  const replacement = "fixture-new-scoped-" + randomUUID();
+  const digest = createHash("sha256").update(value).digest("hex");
+  const name = "Fixture hidden display name", description = "Fixture safe description";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id, env: {
+    IMMEDIATE_OBJECT_ENABLED: "YeS", IMMEDIATE_OBJECT_NAME: name, IMMEDIATE_OBJECT_DESCRIPTION: description,
+    IMMEDIATE_OBJECT_VALUE: value,
+  } });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  const root = made.body.threadId;
+  async function inspect(id, token) {
+    return managed("/threads/" + id + "/test/immediate-object", token);
+  }
+  const created = await inspect(root);
+  assert.equal(created.status, 200);
+  assert.deepEqual(created.body.children.map(row => row.relationship), ["internal", "peer"]);
+  const [internal, peer] = created.body.children;
+  assert.equal((await inspect(internal.id, "fixture-visitor")).status, 403);
+  for (const id of [root, internal.id, peer.id]) {
+    const messages = await managed("/threads/" + id + "/messages");
+    assert.equal(messages.status, 200);
+    assert.equal(messages.body.total, 0, "immediate creation must not start a provider turn");
+  }
+  const disabled = await managed("/threads", "fixture-owner", "POST", { agent_id, env: { IMMEDIATE_OBJECT_ENABLED: "off" } });
+  assert.equal(disabled.status, 200);
+  assert.deepEqual((await inspect(disabled.body.threadId)).body.children.map(row => row.relationship), ["peer"]);
+  assert.equal((await managed("/threads/" + root + "/test/immediate-object", "fixture-owner", "PATCH",
+    { value: replacement })).status, 200);
+  const updated = await inspect(root);
+  assert.equal(updated.body.digest, createHash("sha256").update(replacement).digest("hex"));
+  assert.deepEqual(updated.body.children, created.body.children);
+
+  await mf.dispose();
+  const database = (await readdir(dir, { recursive: true })).filter(file => /\.sqlite(?:-wal)?$/.test(file));
+  assert(database.length > 0, "workerd persisted SQLite data");
+  for (const file of database) {
+    const bytes = await readFile(join(dir, file));
+    for (const scoped of [value, replacement])
+      assert(!bytes.includes(Buffer.from(scoped)), "scoped value must not be stored in plaintext");
+  }
+  mf = await start(dir);
+  const reopened = await inspect(root);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.body, updated.body);
+  const internalView = (await inspect(internal.id)).body;
+  const peerView = (await inspect(peer.id)).body;
+  assert.equal(internalView.digest, digest, "parent updates must not overwrite the granted copy");
+  assert.equal(peerView.digest, null, "ungranted sibling must not inherit scoped value");
+  assert.equal(internalView.shared, "fixture-shared");
+  assert.equal(peerView.shared, "fixture-shared");
+
+  const results = [];
+  for (const id of [internal.id, root]) {
+    assert.equal((await managed("/threads/" + id + "/messages", "fixture-owner", "POST",
+      { role: "user", content: "observe immediate object" })).status, 202);
+    const until = Date.now() + 3000;
+    let observed;
+    do {
+      observed = (await inspect(id)).body.observed;
+      if (!observed) await sleep(12);
+    } while (!observed && Date.now() < until);
+    results.push(observed);
+  }
+  assert.deepEqual(results, [
+    { secretInRequest: false, hiddenInTools: false, listed: [] },
+    { secretInRequest: false, hiddenInTools: false, listed: ["peer"] },
+  ]);
+  assert.deepEqual(internal, { id: internal.id, relationship: "internal", name, description, arguments: {} });
 });
 
 test("owned thread listing respects pagination and admin cannot cross tenants", async () => {

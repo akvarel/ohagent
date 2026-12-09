@@ -51,7 +51,8 @@ export class SqliteThreadStore {
       id: crypto.randomUUID(), agent_id: input.agentId, user_id: input.userId ?? null,
       created_at: Date.now() * 1000, terminated: null,
       status: { state: "idle", since: 0, reason: null }, arguments: input.arguments ?? {},
-      env: input.env ?? {}, envTypes: {}, children: [], parent_id: input.parentId ?? null,
+      env: input.env ?? {}, ...(input.runtimeOnlyEnv?.length ? { runtimeOnlyEnv: input.runtimeOnlyEnv } : {}),
+      envTypes: {}, children: [], parent_id: input.parentId ?? null,
       owning_side: input.owningSide ?? null, relationship: input.relationship ?? null,
       thread_name: input.threadName ?? null, blocking: input.blocking ?? false,
     };

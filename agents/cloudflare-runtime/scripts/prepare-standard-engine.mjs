@@ -1,3 +1,4 @@
+import { immediateBootstrapPatch } from "./immediate-bootstrap-patch.mjs";
 import { sandboxDiagnosticPatch } from "./sandbox-diagnostic-patch.mjs";
 import { queuedClaimPatch } from "./queued-claim-patch.mjs";
 import { stopPatch, stopDeclarations } from "./stop-patch.mjs";
@@ -445,6 +446,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
             if (result?.message)
                 this.runtime.notify({ type: 'message_updated', threadId: this.thread.threadId, message: result.message });`);
     }
+    source = immediateBootstrapPatch(part, source, replace);
     source = queuedClaimPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
@@ -452,6 +454,8 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
   if (part === "contract") declaration = replace(declaration, "export type RuntimeEvent = ",
     "export type RuntimeEvent = { type: 'handler_failed'; threadId: string; messageId: string; handler: string } | ");
   if (part === "store") {
+    declaration = replace(declaration, "    env: Record<string, string>;", "    env: Record<string, string>;\n    runtimeOnlyEnv?: string[];");
+    declaration = replace(declaration, "    env?: Record<string, string>;", "    env?: Record<string, string>;\n    runtimeOnlyEnv?: string[];");
     declaration = replace(declaration, "role: 'user' | 'assistant';", "role: 'user' | 'assistant' | 'system';");
     declaration = replace(declaration, "    args: Record<string, unknown>;", "    args: Record<string, unknown>;\n    namespace?: string;");
   }

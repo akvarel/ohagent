@@ -1,3 +1,5 @@
+import { immediateChild, immediateChildPrompt, immediateInspection, immediateModel, immediateParent,
+  immediateParentPrompt, immediateUpdate } from "./fixture-immediate";
 import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook, defineThreadEndpoint, defineController } from "@standardagents/spec";
 import { codeFixture } from "./fixture-code";
 import { fixtureProviderStream } from "./fixture-provider-stream";
@@ -270,15 +272,17 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe"], packedAt: 0 },
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe"], packedAt: 0 },
   agents: { probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
     grandchild_probe: async () => grandchildAgent, transfer_parent: async () => transferParent, transfer_child: async () => transferChild,
     snapshot_probe: async () => snapshotAgent, perspectives_probe: async () => perspectivesAgent,
-    focused_history_probe: async () => focusedAgent },
+    focused_history_probe: async () => focusedAgent,
+    immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild },
   prompts: { probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
-    perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused },
+    perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
+    immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt },
   models: { scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel,
-    perspectives_model: async () => perspectivesModel },
+    perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel },
   tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
     queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
@@ -289,6 +293,8 @@ export const fixturePack: PackedModule = {
   handlers: { mirror: async () => mirror, transfer_sender: async () => transferSender },
   effects: { tick: async () => tick },
   threadEndpoints: {
+    "test/immediate-object.get": async () => immediateInspection,
+    "test/immediate-object.patch": async () => immediateUpdate,
     "test/perspectives.get": async () => perspectivesHistory,
     "test/transfer.get": async () => transferFile,
     "test/transfer.delete": async () => removeTransferSource,
