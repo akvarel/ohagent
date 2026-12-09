@@ -372,6 +372,17 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
                 rows = rows.slice(lastOwn + 1);
         }`, `    eligibleHistory(prompt, omittedHistory) {
         let rows = this.thread.messages.filter(message => (message.depth ?? 0) === 0 && !omittedHistory.has(message.id));`);
+      // Tool hooks are trusted and may rewrite a result. Redact the final
+      // text before it becomes persisted history and reaches clients/models.
+      source = replace(source,
+        "content: result.status === 'success' ? (result.result ?? '') : (result.error ?? 'Tool failed'),",
+        "content: this.thread.redact(result.status === 'success' ? (result.result ?? '') : (result.error ?? 'Tool failed')),");
+      source = replace(source,
+        "this.runtime.onEvent?.({ type: 'tool_done', threadId: this.thread.threadId, name: call.name, status: result.status, error: result.error });",
+        `this.runtime.notify({ type: 'tool_done', threadId: this.thread.threadId, name: call.name,
+            status: result.status, error: result.error === undefined ? undefined : this.thread.redact(result.error) });
+        this.runtime.notify({ type: 'event', threadId: this.thread.threadId, event: 'tool_call_done',
+            data: { id: call.id, name: call.name, status: result.status } });`);
       // Named requests do not use model-facing aliases. Store the caller's
       // package separately from the target so qualified names do not grant
       // access to otherwise private tools.

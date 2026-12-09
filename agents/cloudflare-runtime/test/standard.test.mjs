@@ -837,6 +837,52 @@ test("stream emits first status, pending, settled, events and filtered message d
   } finally { c1.ws.close(1000); c2.ws.close(1000); }
 });
 
+test("ordered tool failures stay in the turn with committed and redacted results", async () => {
+  const id = await make("tool_order_probe");
+  const owner = { token: "fixture-owner" };
+  const connection = connect(await upgrade(id, "", owner));
+  const expected = [
+    { id: "fixture-failure", name: "tool_order_throw", status: "error", content: "handled fixture exception: [redacted:TOOL_FIXTURE_SECRET]" },
+    { id: "fixture-success", name: "tool_order_follow", status: "success", content: "handled fixture result: [redacted:TOOL_FIXTURE_SECRET]" },
+  ];
+  let results;
+  try {
+    const final = await turn(id, "run both tools", body =>
+      hasText("fixture finished after both tools")(body) && body.status.state === "idle");
+    results = final.messages.filter(row => row.role === "tool");
+    const calls = JSON.parse(final.messages.find(row => row.tool_calls)?.tool_calls);
+    assert.deepEqual(calls.map(call => call.id), expected.map(tool => tool.id));
+    assert.deepEqual(results.map(row => ({ id: row.tool_call_id, name: row.name, status: row.tool_status, content: row.content })), expected);
+    await frameUntil(connection, frame => frame.type === "message_data" && frame.data.content === "fixture finished after both tools");
+    const done = connection.frames.filter(frame => frame.type === "event" && frame.eventType === "tool_call_done");
+    assert.deepEqual(done.map(frame => frame.data), expected.map(({ id, name, status }) => ({ id, name, status })));
+    done.forEach((frame, i) => {
+      const committed = connection.frames.find(candidate => candidate.type === "message_data" && candidate.message_id === results[i].id);
+      assert.equal(committed?.data.content, expected[i].content);
+      assert(connection.frames.indexOf(committed) < connection.frames.indexOf(frame));
+    });
+    assert(!connection.frames.some(frame => frame.type === "thread_status" && frame.status.state === "failed"));
+  } finally { connection.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(id, "/messages", owner);
+  for (const result of results) {
+    const saved = reopened.body.messages.find(row => row.id === result.id);
+    assert.equal(saved?.tool_call_id, result.tool_call_id);
+    assert.equal(saved?.content, result.content);
+  }
+  const inspection = await endpoint(id, "/test/tool-order", owner);
+  assert.equal(inspection.status, 200);
+  assert.deepEqual(inspection.body, {
+    trace: ["provider:calls",
+      "start:fixture-failure", "execute:fixture-failure", "before:fixture-failure", "failure:fixture-failure", "done:fixture-failure:error",
+      "start:fixture-success", "execute:fixture-success", "before:fixture-success", "success:fixture-success", "done:fixture-success:success",
+      "provider:results"],
+    provider: expected.map(({ id, name, content }) => ({ role: "tool", toolCallId: id, toolName: name, content })),
+  });
+});
+
 test("model deltas stream before persistence and reconnect preserves final reasoning through HTTP", async () => {
   const id = await make();
   const owner = { token: "fixture-owner" };
@@ -1256,7 +1302,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
-    "ohagent-standard-fixture/transfer_parent",
+    "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
   ]);
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");
@@ -1266,7 +1312,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     ["ohagent-standard-fixture/focused_history_probe", "ohagent-standard-fixture/handler_probe",
       "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
       "ohagent-standard-fixture/snapshot_probe",
-      "ohagent-standard-fixture/transfer_parent"]);
+      "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);
 });
