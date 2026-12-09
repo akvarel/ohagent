@@ -121,6 +121,76 @@ test("workerd snapshots persisted history once after system hooks and keeps late
   assert.equal(second.messages.find(message => message.id === after.id)?.content, "snapshot:after");
 });
 
+test("workerd projects each prompt side with only its own tool history across restart", async () => {
+  const id = await make("perspectives_probe");
+  const user = content => ({ role: "user", content });
+  const assistant = content => ({ role: "assistant", content });
+  const system = side => ({ role: "system", content: "fixture side " + side });
+  function ownCall(side, round, includeTool = true) {
+    return { ...assistant(`${side} fixture progress ${round}`),
+      reasoning: `${side} fixture reasoning ${round}`,
+      reasoningDetails: [{ type: "encrypted", data: `${side} fixture reasoning detail ${round}` }],
+      ...(includeTool ? { toolCalls: [{ id: `${side}-fixture-call-${round}`, name: `perspective_${side}_tool`, arguments: { round } }] } : {}) };
+  }
+  const ownResult = (side, round) => ({
+    role: "tool", toolCallId: `${side}-fixture-call-${round}`, toolName: `perspective_${side}_tool`,
+    content: `${side} fixture result ${round}`,
+  });
+  const requests = async () => {
+    const { status, body } = await endpoint(id, "/test/perspectives", { token: "fixture-owner" });
+    assert.equal(status, 200);
+    return body;
+  };
+  const settled = round => body => body.status.state === "idle" && hasText("b fixture answer " + round)(body);
+
+  const first = await turn(id, "fixture start", settled(1));
+  assert.equal(first.status.reason, "max_session_turns");
+  const aFirst = [system("a"), user("fixture start")];
+  const bFirst = [system("b"), assistant("fixture start"), user("a fixture progress 1"), user("a fixture answer 1")];
+  const initial = [
+    aFirst, [...aFirst, ownCall("a", 1), ownResult("a", 1)],
+    bFirst, [...bFirst, ownCall("b", 1), ownResult("b", 1)],
+  ];
+  assert.deepEqual(await requests(), initial);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await post("/threads/status", id);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.body.messages, first.messages);
+  const resumed = await turn(id, "fixture next", settled(2));
+  assert.equal(resumed.status.reason, "max_session_turns");
+  const aNext = [...aFirst, ownCall("a", 1, false), assistant("a fixture answer 1"),
+    user("b fixture progress 1"), user("b fixture answer 1"), user("fixture next")];
+  const bNext = [...initial[3], assistant("b fixture answer 1"), assistant("fixture next"),
+    user("a fixture progress 2"), user("a fixture answer 2")];
+  assert.deepEqual(await requests(), [
+    ...initial,
+    aNext, [...aNext, ownCall("a", 2), ownResult("a", 2)],
+    bNext, [...bNext, ownCall("b", 2), ownResult("b", 2)],
+  ]);
+});
+
+test("focused history keeps the current tool exchange, not older turns", async () => {
+  const id = await make("focused_history_probe");
+  for (const [round, input] of [[1, "fixture start"], [2, "fixture next"]]) {
+    const actual = await turn(id, input, body => body.status.state === "idle" &&
+      body.messages.some(m => m.content === input));
+    const reply = actual.messages.find(m => m.content === "a fixture answer " + round);
+    assert(reply, JSON.stringify(actual.messages.map(m => [m.role, m.content])));
+    assert.deepEqual(actual.messages.filter(m => m.role === "tool").map(m => m.tool_call_id),
+      Array.from({ length: round }, (_, i) => "a-fixture-call-" + (i + 1)));
+  }
+  const { status, body } = await endpoint(id, "/test/perspectives", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.deepEqual(body.map(request => request.map(({ role, content }) => [role, content])), [
+    [["system", "fixture side a"], ["user", "fixture start"]],
+    [["system", "fixture side a"], ["user", "fixture start"], ["assistant", "a fixture progress 1"], ["tool", "a fixture result 1"]],
+    [["system", "fixture side a"], ["user", "fixture next"]],
+    [["system", "fixture side a"], ["user", "fixture next"], ["assistant", "a fixture progress 2"], ["tool", "a fixture result 2"]],
+  ]);
+});
+
 test("actually evaluates TypeScript through ThreadState.runCode in the Wasm sandbox", async () => {
   const id = await make();
   const actual = await turn(id, "arithmetic", hasText("fixture-ok"));
@@ -1182,8 +1252,9 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal(catalog.status, 200);
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
-    "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe",
-    "ohagent-standard-fixture/snapshot_probe",
+    "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
+    "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/perspectives_probe",
+    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
   ]);
@@ -1191,7 +1262,9 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_b_backing, "human");
   assert.equal(catalog.body.agents.find(a => a.id === "@fixtures/secondary/probe").primary, false);
   assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
-    ["ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
+    ["ohagent-standard-fixture/focused_history_probe", "ohagent-standard-fixture/handler_probe",
+      "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
+      "ohagent-standard-fixture/snapshot_probe",
       "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);

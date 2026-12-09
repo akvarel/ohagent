@@ -336,11 +336,41 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     }
     source = stopPatch(part, streamPatch(part, namespacePatch(part, source, replace), replace), replace);
     if (part === "runtime") {
+      // For a focused prompt, establish the previous-turn cutoff once. If
+      // recomputed after every provider call, a fresh tool-call message moves
+      // the cutoff and its matching result is then discarded as an orphan.
+      // Keep stable IDs rather than offsets: a client can delete older rows
+      // while a tool is waiting.
+      source = replace(source, "let steps = 0;\n        let outcome = { kind: 'turn', reason: 'max_side_steps' };",
+        `const omittedHistory = new Set();
+        if (!prompt.includeChat) {
+            const rows = this.thread.messages;
+            const lastOwn = rows.findLastIndex(message => (message.depth ?? 0) === 0 &&
+                message.role !== 'tool' && sideOfMessage(message) === side);
+            for (let index = 0; index <= lastOwn; index++)
+                omittedHistory.add(rows[index].id);
+        }
+        let steps = 0;
+        let outcome = { kind: 'turn', reason: 'max_side_steps' };`);
+      source = replace(source, "await this.buildRequest(prompt, side);", "await this.buildRequest(prompt, side, omittedHistory);");
+      source = replace(source, "async buildRequest(prompt, side) {", "async buildRequest(prompt, side, omittedHistory) {");
       // The pinned projection copies rows but shares nested metadata, tool
       // calls and attachment references with the live history. Filters may
       // modify their request view without implicitly changing stored messages.
       source = replace(source, "let snapshot = this.eligibleHistory(prompt, side);",
-        "let snapshot = structuredClone(this.eligibleHistory(prompt, side));");
+        "let snapshot = structuredClone(this.eligibleHistory(prompt, omittedHistory));");
+      source = replace(source, `    eligibleHistory(prompt, side) {
+        let rows = this.thread.messages.filter((message) => (message.depth ?? 0) === 0);
+        if (!prompt.includeChat) {
+            let lastOwn = -1;
+            rows.forEach((message, index) => {
+                if (sideOfMessage(message) === side && message.role !== 'tool')
+                    lastOwn = index;
+            });
+            if (lastOwn >= 0)
+                rows = rows.slice(lastOwn + 1);
+        }`, `    eligibleHistory(prompt, omittedHistory) {
+        let rows = this.thread.messages.filter(message => (message.depth ?? 0) === 0 && !omittedHistory.has(message.id));`);
       // Named requests do not use model-facing aliases. Store the caller's
       // package separately from the target so qualified names do not grant
       // access to otherwise private tools.
