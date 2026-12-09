@@ -203,6 +203,13 @@ the call before provider invocation; no URL is fetched. This does not verify
 provider-native document inputs, nested trace persistence or the full nested
 context and hook lifecycle.
 
+[Prompt input validation §5.2](https://standardagentspec.org/0.2.0/specification/prompts/#52-schema-usage)
+uses the parsed tool arguments for both initial text and attachment selection.
+A workerd provider fixture checks transformed text and a schema default,
+verifies that a configured but stripped argument does not reappear, and
+confirms no nested provider request for an invalid value. This does not
+imply that caller-side tool logs or persisted history contain only parsed data.
+
 A workerd fault-injection test rejects the first durable write of an accepted
 queue message. The live cache cannot mark it present until SQLite saves it.
 The alarm retries the same message ID, the handler sees the create hook's

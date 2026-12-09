@@ -2,6 +2,14 @@
 export function subpromptAttachmentPatch(part, source, replace) {
   if (part !== "runtime") return source;
   source = 'import { projectAttachments, subPromptAttachments } from "../prompt-attachments.ts";\n' + source;
+  source = replace(source, `        const initProperty = config.initUserMessageProperty;
+        const userContent = initProperty ? asText(args[initProperty]) : JSON.stringify(validated.value);`,
+    `        // Use the parsed value for both projections. Reading raw args here
+        // would discard schema transforms and resurrect stripped properties.
+        const input = validated.value;
+        const selected = key => key && input != null && Object.hasOwn(input, key) ? input[key] : undefined;
+        const initProperty = config.initUserMessageProperty;
+        const userContent = initProperty ? asText(selected(initProperty)) : JSON.stringify(input);`);
   source = replace(source, `        const tools = (prompt.tools ?? [])
             .map((entry) => (typeof entry === 'string' ? entry : entry.name))
             .filter((name) => !LIFECYCLE_TOOLS.has(name))
@@ -12,9 +20,7 @@ export function subpromptAttachmentPatch(part, source, replace) {
             { role: 'user', content: userContent },
         ];`, `        let initial;
         try {
-            const property = config.initAttachmentsProperty;
-            const source = property && Object.hasOwn(validated.value, property) ? validated.value[property] : undefined;
-            const attachments = subPromptAttachments(source, thread.files);
+            const attachments = subPromptAttachments(selected(config.initAttachmentsProperty), thread.files);
             initial = projectAttachments(userContent, attachments, thread.files, model.capabilities?.supportsImages ?? false);
         }
         catch (error) {

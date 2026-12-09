@@ -1,5 +1,5 @@
 import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpromptText, subpromptRouterModel,
-  subpromptVisionModel, subpromptTextModel, subpromptObserved, subpromptSeed } from "./fixture-subprompt";
+  subpromptVisionModel, subpromptTextModel, subpromptObserved, subpromptSeed, subpromptStripped } from "./fixture-subprompt";
 import { orderBefore, orderDone, orderFailure, orderFilter, orderFollow, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
   toolOrderInspect, toolOrderModel, toolOrderPrompt } from "./fixture-tool-order";
 import { immediateChild, immediateChildPrompt, immediateInspection, immediateModel, immediateParent,
@@ -283,7 +283,8 @@ export const fixturePack: PackedModule = {
     focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild },
   prompts: { subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
-    subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
+    subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,
+    probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
     tool_order_prompt: async () => toolOrderPrompt, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
     immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt },
   models: { subprompt_router_model: async () => subpromptRouterModel,

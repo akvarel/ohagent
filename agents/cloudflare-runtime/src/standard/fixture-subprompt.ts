@@ -9,10 +9,12 @@ export const subpromptAgent = defineAgent({ name: "subprompt_probe", description
 function config(name: string) {
   return { name, initUserMessageProperty: "question", initAttachmentsProperty: "files" };
 }
-const args = z.object({ question: z.string(), files: z.union([z.string(), z.array(z.string())]).optional() });
+const args = z.object({ question: z.string().trim().toLowerCase().min(1).default("schema supplied question"),
+  files: z.union([z.string(), z.array(z.string())]).optional() });
 export const subpromptParent = definePrompt({ name: "subprompt_parent", toolDescription: "Run attachment test",
   prompt: "subprompt parent", model: "subprompt_router_model",
-  tools: [config("subprompt_vision"), config("subprompt_text"), { name: "subprompt_relay", initUserMessageProperty: "question" }] });
+  tools: [config("subprompt_vision"), config("subprompt_text"), { name: "subprompt_relay", initUserMessageProperty: "question" },
+    { name: "subprompt_stripped", initUserMessageProperty: "discarded" }] });
 export const subpromptRelay = definePrompt({ name: "subprompt_relay", toolDescription: "Relay to another prompt tool",
   prompt: "subprompt relay", model: "subprompt_router_model", includeChat: false, requiredSchema: args,
   tools: [config("subprompt_vision")] });
@@ -20,6 +22,8 @@ export const subpromptVision = definePrompt({ name: "subprompt_vision", toolDesc
   prompt: "vision fixture", model: "subprompt_vision_model", includeChat: false, requiredSchema: args });
 export const subpromptText = definePrompt({ name: "subprompt_text", toolDescription: "Read without vision",
   prompt: "text fixture", model: "subprompt_text_model", includeChat: false, requiredSchema: args });
+export const subpromptStripped = definePrompt({ name: "subprompt_stripped", toolDescription: "Observe the validated selected property",
+  prompt: "schema fixture", model: "subprompt_text_model", includeChat: false, requiredSchema: args });
 
 const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 function provider(generate: (request: ProviderRequest) => Promise<ProviderResponse>) {
@@ -34,7 +38,8 @@ export const subpromptRouterModel = defineModel({ name: "subprompt_router_model"
       ? { name: "subprompt_vision", question: user, files: "/one.png" } : JSON.parse(String(user));
     return { finishReason: "tool_calls", usage, content: null,
       toolCalls: [{ id: crypto.randomUUID(), name: task.name,
-        arguments: { question: task.question, ...(task.files === undefined ? {} : { files: task.files }) } }] };
+        arguments: { question: task.question, ...(task.files === undefined ? {} : { files: task.files }),
+          ...(task.discarded === undefined ? {} : { discarded: task.discarded }) } }] };
   }) });
 function reader(name: string, supportsImages: boolean) {
   return defineModel({ name, model: name, capabilities: { supportsImages },

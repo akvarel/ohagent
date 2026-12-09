@@ -9,7 +9,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
 
-test("workerd projects only selected thread-local attachments into sub-prompt tools", async () => {
+test("workerd projects only selected thread-local attachments into sub-prompt tools", async t => {
   const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
   assert(wasm);
   const root = await mkdtemp(join(tmpdir(), "ohagent-subprompt-"));
@@ -44,8 +44,8 @@ test("workerd projects only selected thread-local attachments into sub-prompt to
     const route = id => "/standard/threads/" + id.thread + "/test/subprompt";
     assert.equal((await request(route(id))).status, 200);
     assert.equal((await request(route(foreign) + "?foreign", undefined, "POST", foreign.tree)).status, 200);
-    async function invoke(name, question, files, count) {
-      const response = await request("/threads/message", { ...id, content: JSON.stringify({ name, question, files }) });
+    async function invoke(name, question, files, count, extra = {}) {
+      const response = await request("/threads/message", { ...id, content: JSON.stringify({ name, question, files, ...extra }) });
       assert.equal(response.status, 202, JSON.stringify(response));
       const until = Date.now() + 4000;
       let body;
@@ -94,6 +94,19 @@ test("workerd projects only selected thread-local attachments into sub-prompt to
     }
     assert.equal((await observe()).length, 5, "invalid input must not invoke the nested model");
     assert.equal((await request(route(foreign), undefined, "GET", foreign.tree)).body, null);
+
+    await t.test("the nested model uses schema output, not raw tool arguments", async () => {
+      assert.equal(await invoke("subprompt_text", "  FIXTURE CONTEXT  ", undefined, 10), "fixture read");
+      assert.deepEqual((await last())[1], { role: "user", content: "fixture context" });
+      assert.equal(await invoke("subprompt_text", undefined, undefined, 11), "fixture read");
+      assert.deepEqual((await last())[1], { role: "user", content: "schema supplied question" });
+      assert.equal(await invoke("subprompt_stripped", "valid question", undefined, 12,
+        { discarded: "undeclared fixture field" }), "fixture read");
+      assert.deepEqual((await last())[1], { role: "user", content: "" });
+      assert.match(await invoke("subprompt_text", "   ", undefined, 13), /Invalid arguments: question:/);
+      assert.match(await invoke("subprompt_text", 42, undefined, 14), /Invalid arguments: question:/);
+      assert.equal((await observe()).length, 8, "invalid input must not invoke the nested model");
+    });
   } finally {
     await mf?.dispose();
     await rm(root, { recursive: true, force: true });
