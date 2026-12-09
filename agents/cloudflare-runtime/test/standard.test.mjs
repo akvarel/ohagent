@@ -1351,7 +1351,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
-    "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
+    "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
   ]);
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");
@@ -1361,7 +1361,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     ["ohagent-standard-fixture/focused_history_probe", "ohagent-standard-fixture/handler_probe",
       "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
       "ohagent-standard-fixture/snapshot_probe",
-      "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent"]);
+      "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);
 });

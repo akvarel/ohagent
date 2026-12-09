@@ -1,3 +1,5 @@
+import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpromptText, subpromptRouterModel,
+  subpromptVisionModel, subpromptTextModel, subpromptObserved, subpromptSeed } from "./fixture-subprompt";
 import { orderBefore, orderDone, orderFailure, orderFilter, orderFollow, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
   toolOrderInspect, toolOrderModel, toolOrderPrompt } from "./fixture-tool-order";
 import { immediateChild, immediateChildPrompt, immediateInspection, immediateModel, immediateParent,
@@ -274,16 +276,18 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "tool_order_probe"], packedAt: 0 },
-  agents: { probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "tool_order_probe", "subprompt_probe"], packedAt: 0 },
+  agents: { subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
     grandchild_probe: async () => grandchildAgent, transfer_parent: async () => transferParent, transfer_child: async () => transferChild,
     snapshot_probe: async () => snapshotAgent, perspectives_probe: async () => perspectivesAgent,
     focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild },
-  prompts: { probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
+  prompts: { subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
+    subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
     tool_order_prompt: async () => toolOrderPrompt, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
     immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt },
-  models: { scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel,
+  models: { subprompt_router_model: async () => subpromptRouterModel,
+    subprompt_vision_model: async () => subpromptVisionModel, subprompt_text_model: async () => subpromptTextModel, scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel,
     tool_order_model: async () => toolOrderModel, perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel },
   tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
     queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,
@@ -301,6 +305,8 @@ export const fixturePack: PackedModule = {
     "test/immediate-object.get": async () => immediateInspection,
     "test/immediate-object.patch": async () => immediateUpdate,
     "test/tool-order.get": async () => toolOrderInspect,
+    "test/subprompt.get": async () => subpromptObserved,
+    "test/subprompt.post": async () => subpromptSeed,
     "test/perspectives.get": async () => perspectivesHistory,
     "test/transfer.get": async () => transferFile,
     "test/transfer.delete": async () => removeTransferSource,
