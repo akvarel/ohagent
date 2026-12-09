@@ -9,7 +9,8 @@ export class SqliteThreadStore {
   constructor(readonly storage: DurableObjectStorage, private readonly key: Buffer,
     private readonly beforeFixtureMessageWrite?: (messages: readonly Message[]) => void,
     readonly pauseFixtureHandlerClaim?: (message: Message) => Promise<void> | undefined,
-    private readonly beforeFixtureHandoffCommit?: (content: string) => void) {
+    private readonly beforeFixtureHandoffCommit?: (content: string) => void,
+    readonly pauseFixtureHandoffAfterCommit?: (content: string) => Promise<void> | undefined) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");

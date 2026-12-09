@@ -29,6 +29,13 @@ const host = standardHost(new Map([
     beforeFixtureHandoffCommit(content) {
       if (content === "Handoff: rollback") throw Error("Injected handoff transaction failure");
     },
+    pauseFixtureHandoffAfterCommit(content, env) {
+      if ((env as { FIXTURE_PAUSE_HANDOFF?: string }).FIXTURE_PAUSE_HANDOFF === "yes" &&
+          content === "Handoff: accepted") return new Promise<void>(() => {});
+    },
+    fixtureRecoveryAlarmMs(env) {
+      if ((env as { FIXTURE_PAUSE_HANDOFF?: string }).FIXTURE_PAUSE_HANDOFF === "yes") return 3000;
+    },
     failFixtureDeletionAfterFence: req => req.headers.get("x-fixture-delete-failure") === "after-fence",
     managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
     managedAdmin: caller => caller.id === "admin",

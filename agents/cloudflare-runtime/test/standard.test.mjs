@@ -10,7 +10,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
 let mf, dir, num = 0;
-async function start(root, pauseHandlerClaim = false) {
+async function start(root, pauseHandlerClaim = false, pauseHandoff = false) {
   const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
   assert(wasm, "Wasm must be statically bundled");
   return new Miniflare({
@@ -22,9 +22,11 @@ async function start(root, pauseHandlerClaim = false) {
       compatibilityDate: "2026-11-30", compatibilityFlags: ["nodejs_compat"],
       durableObjects: { STANDARD_TREES: { className: "StandardTree", useSQLite: true } },
       bindings: { STANDARD_STORAGE_KEY: "ab".repeat(32),
-        FIXTURE_PAUSE_HANDLER_CLAIM: pauseHandlerClaim ? "yes" : "no" },
+        FIXTURE_PAUSE_HANDLER_CLAIM: pauseHandlerClaim ? "yes" : "no",
+        FIXTURE_PAUSE_HANDOFF: pauseHandoff ? "yes" : "no" },
     }),
     resourcePersistencePath: root,
+    unsafeInspectDurableObjects: pauseHandoff,
   });
 }
 before(async () => { dir = await mkdtemp(join(tmpdir(), "ohagent-standard-")); mf = await start(dir); });
@@ -46,15 +48,15 @@ async function turn(id, content, expected) {
   assert.equal((await post("/threads/message", { ...id, content })).status, 202);
   return waitFor(id, expected);
 }
-async function waitFor(id, predicate) {
-  const until = Date.now() + 4000;
+async function waitFor(id, predicate, { timeout = 4000, interval = 20 } = {}) {
+  const until = Date.now() + timeout;
   let latest;
   do {
     const result = await post("/threads/status", id);
     assert.equal(result.status, 200);
     latest = result.body;
     if (predicate(latest)) return latest;
-    await sleep(20);
+    await sleep(interval);
   } while (Date.now() < until);
   assert.fail(JSON.stringify(latest));
 }
@@ -674,6 +676,89 @@ test("handoff delivers validated text and same-thread attachments on both orient
   assert.equal(reverse.agent, "@fixtures/secondary/probe_b");
   assert.deepEqual(reverse.input, { role: "user", content: "Handoff: reverse" });
   assert.equal(b.messages.find(m => m.content === "Handoff: reverse").role, "assistant");
+});
+
+test("workerd recovers a committed handoff before the source result and target dispatch", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, true);
+  const id = await make("handoff_only");
+  const owner = { token: "fixture-owner" };
+  assert.equal((await endpoint(id, "/test/subprompt", { ...owner, method: "POST" })).status, 200);
+  const conn = connect(await upgrade(id, "", owner));
+  const content = "transfer with files";
+  let mid, callMessage;
+  const targetReply = m => m.content?.startsWith('{"fixture":"handoff-target"');
+  try {
+    assert.equal((await post("/threads/message", { ...id, content })).status, 202);
+    const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_handoff_commit");
+    mid = paused.data.messageId;
+    const persisted = (await post("/threads/status", id)).body;
+    assert.equal(persisted.status.state, "running");
+    assert(persisted.messages.every(m => !m.metadata?.handoff_input && !targetReply(m)));
+    callMessage = persisted.messages.find(m => m.tool_calls);
+    const calls = JSON.parse(callMessage.tool_calls);
+    const sourceCall = calls[0];
+    assert.match(sourceCall.function.name, /^packed_probe_[a-f0-9]{16}$/);
+    assert.deepEqual(calls.map(call => call.function.name), [sourceCall.function.name, "record"]);
+    assert.equal(persisted.messages.some(m => m.role === "tool"), false);
+
+    const name = JSON.stringify([id.tenant, id.tree]);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const rows = new Map((await db.exec(
+      "SELECT kind,payload FROM sa_documents WHERE id=? AND kind IN ('thread','queue')", id.thread,
+    )).map(row => [row.kind, JSON.parse(row.payload)]));
+    assert.equal(rows.get("thread").agent_id, "@fixtures/secondary/probe");
+    assert.deepEqual(rows.get("thread").arguments, {
+      question: "Handoff: accepted", paths: ["/two.png", "/docs/receipt.pdf", "/one.png"],
+    });
+    assert.deepEqual(rows.get("queue").map(q => [q.id, q.side, q.content]), [[mid, "a", "Handoff: accepted"]]);
+    // A long-running turn must keep a wake even after the first watchdog
+    // alarm is consumed. Storage inspection and status reads do not kick it.
+    const tree = (await mf.getDurableObjectNamespace("STANDARD_TREES", "standard")).getByName(name);
+    const first = await tree.fixtureAlarmTime();
+    assert(Number.isSafeInteger(first), "first fallback alarm is scheduled");
+    let renewed;
+    do {
+      await sleep(50);
+      renewed = await tree.fixtureAlarmTime();
+    } while (!(renewed > first) && Date.now() < first + 2000);
+    assert(renewed > first, "alarm re-armed while the source turn was still paused");
+    const stillPaused = (await post("/threads/status", id)).body;
+    assert.equal(stillPaused.status.since, persisted.status.since, "watchdog does not start a second execution");
+    assert.deepEqual(stillPaused.messages, persisted.messages);
+  } finally { conn.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  // Only observe the non-kicking status route. The renewed alarm must wake
+  // the new process without a new client or endpoint turn.
+  const recovered = await waitFor(id, state => state.status.state === "idle" && state.messages.some(targetReply),
+    { timeout: 6500, interval: 80 });
+  assert.deepEqual(recovered.children, []);
+  const persistedInput = recovered.messages.filter(m => m.metadata?.handoff_input);
+  assert.deepEqual(persistedInput.map(m => [m.id, m.role, m.content]), [[mid, "user", "Handoff: accepted"]]);
+  assert.deepEqual(recovered.messages.filter(m => m.tool_calls).map(m => m.id), [callMessage.id]);
+  assert.equal(recovered.messages.filter(m => m.role === "tool").length, 0,
+    "do not replay the old calls or fabricate a missing source result");
+  const target = recovered.messages.filter(targetReply);
+  assert.equal(target.length, 1);
+  assert.deepEqual(JSON.parse(target[0].content).input, { role: "user", content: [
+    { type: "text", text: "Handoff: accepted" },
+    { type: "image", data: "AgD/", mediaType: "image/png" },
+    { type: "text", text: "[file: receipt.pdf]" },
+    { type: "image", data: "AP8D", mediaType: "image/png" },
+  ] });
+  assert.equal(JSON.parse(target[0].content).agent, "@fixtures/secondary/probe");
+  assert.equal(JSON.parse(target[0].content).thread, id.thread);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const again = await turn(id, "ordinary input after recovery", s =>
+    s.status.state === "idle" && hasText("secondary-ok")(s));
+  assert.deepEqual(again.messages.filter(m => m.metadata?.handoff_input), persistedInput);
+  assert.deepEqual(again.messages.filter(targetReply), target);
+  assert.deepEqual(again.messages.filter(m => m.role === "tool" && m.name === "record").map(m => m.content),
+    ["recorded-in-secondary"]);
 });
 
 test("rejected handoff inputs leave ownership and the input queue unchanged", async () => {

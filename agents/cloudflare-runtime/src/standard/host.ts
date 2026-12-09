@@ -29,6 +29,8 @@ export interface StandardEndpointIngress {
   pauseFixtureHandlerClaim?(message: Message, env: StandardEnv): Promise<void> | undefined;
   beforeFixtureMessageWrite?(messages: readonly Message[]): void;
   beforeFixtureHandoffCommit?(content: string): void;
+  pauseFixtureHandoffAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
+  fixtureRecoveryAlarmMs?(env: StandardEnv): number | undefined;
   failFixtureDeletionAfterFence?(req: Request): boolean;
   // These callbacks are a trusted application boundary. The location must
   // come from an application-owned directory, not an unverified tenant header.
@@ -189,7 +191,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         ingress?.testClientApi ? ingress.beforeFixtureMessageWrite : undefined,
         ingress?.testClientApi && ingress.pauseFixtureHandlerClaim
           ? message => ingress.pauseFixtureHandlerClaim?.(message, env) : undefined,
-        ingress?.testClientApi ? ingress.beforeFixtureHandoffCommit : undefined);
+        ingress?.testClientApi ? ingress.beforeFixtureHandoffCommit : undefined,
+        ingress?.testClientApi && ingress.pauseFixtureHandoffAfterCommit
+          ? content => ingress.pauseFixtureHandoffAfterCommit?.(content, env) : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }
@@ -245,10 +249,22 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       this.ctx.waitUntil(run);
     }
 
+    #recoveryAlarmTime() {
+      const fixtureDelay = ingress?.testClientApi ? ingress.fixtureRecoveryAlarmMs?.(this.env) : undefined;
+      return Date.now() + (fixtureDelay ?? 30_000);
+    }
+
+    // Private binding inspection for the workerd recovery fixture, not a client route.
+    async fixtureAlarmTime() {
+      if (!ingress?.testClientApi || !ingress.fixtureRecoveryAlarmMs?.(this.env))
+        throw Error("Fixture alarm inspection is disabled");
+      return this.ctx.storage.getAlarm();
+    }
+
     async #pump() {
       // Make sure eviction or a process crash cannot silently leave the tree
       // without a wake. Ambiguous steps are not reported as successful.
-      await this.ctx.storage.setAlarm(Date.now() + 30_000);
+      await this.ctx.storage.setAlarm(this.#recoveryAlarmTime());
       const full = this.#store.get<string | null>("", "package", null);
       if (!full) { await this.ctx.storage.deleteAlarm(); return; }
       const packageId = full.slice(0, full.lastIndexOf("@"));
@@ -286,6 +302,18 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     }
 
     override async alarm() {
+      if (this.#active) {
+        const busy = await this.ctx.blockConcurrencyWhile(async () => {
+          if (!this.#active) return false;
+          // This alarm has fired, but a client-started pump can still be active.
+          // Keep a durable recovery wake without duplicating that pump or
+          // replacing a more specific alarm installed by its final drain.
+          if ((await this.ctx.storage.getAlarm()) === null)
+            await this.ctx.storage.setAlarm(this.#recoveryAlarmTime());
+          return true;
+        });
+        if (busy) return;
+      }
       this.#kick();
       await this.#active;
     }

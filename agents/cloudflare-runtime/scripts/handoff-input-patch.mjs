@@ -29,7 +29,12 @@ export function handoffInputPatch(part, source, replace) {
             return { status: 'error', error: 'Thread is no longer available for handoff' };
         // Do not change the live owner if the durable commit was rejected.
         thread.data.agent_id = target;
-        thread.data.arguments = validated.value;`);
+        thread.data.arguments = validated.value;
+        const pause = initial && this.store.pauseFixtureHandoffAfterCommit?.(initial.content);
+        if (pause) {
+            this.emit(thread, 'fixture_after_handoff_commit', { messageId: initial.id });
+            await pause;
+        }`);
   source = replace(source, `    agentArgsSchema(agent, ref) {
         const side = agent.sideA;`, `    agentArgsSchema(agent, ref) {
         const side = agent.sideA?.human === true ? agent.sideB : agent.sideA;`);

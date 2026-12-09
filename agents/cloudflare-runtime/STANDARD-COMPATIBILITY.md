@@ -409,17 +409,27 @@ a workerd fault injected after both writes but before commit rolls back both.
 The workerd fixture checks A/B orientation, exact projected image bytes,
 non-image placeholders, a same-thread reference after restart and rejection
 of invalid schema or missing, other-thread, directory and URL attachments.
-A handoff without mapped input still waits for the next turn. This test
-does not interrupt a process after commit but before the next dispatch; it
-does not prove crash atomicity with the outgoing tool-result record, file
-immutability before delivery, or provider-native PDF input.
+A handoff without mapped input still waits for the next turn.
+
+A [queue recovery](https://standardagentspec.org/0.2.0/infrastructure/runtime/#9-queue-and-delivery-semantics)
+fixture parks the source turn after the ownership-and-input transaction,
+before the source tool result or any target dispatch. A client-started pump
+used to spend its one fallback alarm waiting on the same live turn without
+renewing the wake. A busy alarm now preserves a successor without launching
+another pump or overwriting another pending alarm. Workerd restarts after
+that renewal and recovers via the alarm with no new client turn. The target
+receives the original input ID, same thread and same ordered file references;
+the test verifies projected image bytes and no replay of the source call
+batch. The source result was not stored at this cut and is not fabricated.
+This does not prove atomicity with the outgoing result, recovery after target
+dispatch, file immutability before delivery, or provider-native PDF input.
 
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
 | [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. Remaining: broader package layouts and cross-runtime artifact coverage. |
-| [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
+| [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. A busy fallback alarm and restart after a committed direct handoff before delivery are covered. Remaining: other queue boundaries and storage failures, long alarm-started pumps, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, scoped-variable completion API, broader immediate and hidden child edge cases, and crash recovery during cross-thread transfer. Test queued prompt, handoff and lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
