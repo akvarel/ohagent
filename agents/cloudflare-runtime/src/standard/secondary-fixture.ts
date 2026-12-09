@@ -4,7 +4,10 @@ import type { ParentHookRequirement, ProviderRequest, ProviderResponse } from "@
 import { z } from "zod";
 import type { PackedModule } from "./registry";
 
-const requires: ParentHookRequirement[] = [{ hook: "foreign_system", stage: "after_parent", reason: "Test namespace isolation" }];
+const requires: ParentHookRequirement[] = [
+  { hook: "foreign_before_system", stage: "before_parent", reason: "Test parent hook ordering" },
+  { hook: "foreign_system", reason: "Test namespace isolation" },
+];
 const probe = defineAgent({ name: "probe", description: "Foreign entry probe", primary: false, toolDescription: "Invoke the foreign probe", exposeAsTool: true, parentHooks: requires,
   sideA: { prompt: "probe_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
 const privateProbe = defineAgent({ name: "private_probe", description: "Internal implementation detail",
@@ -16,6 +19,8 @@ const model = defineModel({ name: "scripted", model: "secondary-model", provider
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     if (!req.messages.some(m => m.role === "system" && JSON.stringify(m.content).includes("SECOND package")))
       throw Error("Foreign prompt resolved in wrong package");
+    if (req.messages.some(m => m.role === "system" && JSON.stringify(m.content).includes("foreign-hook-verified")))
+      throw Error("Parent requirement leaked after ownership transfer");
     return req.messages.at(-1)?.role === "tool"
       ? { finishReason: "stop", usage, content: "secondary-ok" }
       : { finishReason: "tool_calls", usage, content: null,
@@ -27,6 +32,19 @@ const model = defineModel({ name: "scripted", model: "secondary-model", provider
 } });
 const record = defineTool({ description: "Foreign private record implementation", args: z.object({}),
   async execute() { return { status: "success", result: "recorded-in-secondary" }; } });
+const beforeHook = defineHook({
+  id: "foreign_before_system", hook: "after_system_message",
+  async execute(state, message, context) {
+    if (!state.agentId.endsWith("/handoff_only")) return message;
+    const source = context?.source;
+    if (source?.kind !== "child" || source.relationshipName !== "probe" ||
+        source.agentName !== "probe" || source.package?.packageId !== "@fixtures/secondary")
+      throw Error("Unexpected foreign handoff hook provenance");
+    // Hook resolves its own resources while operating on the parent thread.
+    if (!state.threadId) throw Error("Required hook did not receive the parent thread");
+    return message + " / foreign-before";
+  },
+});
 const hook = defineHook({
   id: "foreign_system", hook: "after_system_message",
   async execute(state, message) {
@@ -42,7 +60,7 @@ export const secondaryFixture: PackedModule = {
   agents: { probe: async () => probe, private_probe: async () => privateProbe },
   prompts: { probe_prompt: async () => prompt },
   models: { scripted: async () => model },
-  hooks: { foreign_system: async () => hook },
+  hooks: { foreign_before_system: async () => beforeHook, foreign_system: async () => hook },
   tools: { record: async () => record },
   effects: { private_effect: async () => privateEffect },
   threadEndpoints: {

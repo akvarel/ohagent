@@ -73,7 +73,10 @@ test("packed install validates declared tool dependencies and disclosed parent h
     ["foreign-private-agent", /secondary\/private_probe/],
     ["invalid-uses", /uses/],
     ["invalid-use-name", /uses/],
-    ["missing-parent-hook", /foreign_system/],
+    ["missing-parent-hook", /foreign_before_system/],
+    ["invalid-parent-hook-type", /Invalid required parent hook 'foreign_system'/],
+    ["invalid-parent-hook-body", /Invalid required parent hook 'foreign_system'/],
+    ["user-parent-hook", /foreign_system.*user-scoped/],
     ["manifest-mismatch", /package\.json/],
     ["local-endpoint-collision", /Conflicting packed thread routes/],
   ]) {
@@ -598,6 +601,32 @@ test("cross-package handoff uses a unique tool alias and keeps the original thre
     tenant: parent.tenant, tree: parent.tree, package: "ohagent-standard-fixture", agent: "probe",
   });
   assert.equal(createdAgain.body.thread, parent.thread);
+});
+
+test("direct handoff activates namespaced parent hooks before ownership changes", async () => {
+  const parent = await make("handoff_only");
+  const isSnapshot = message => message.content?.startsWith('{"fixture":"handoff"');
+  const first = await turn(parent, "inspect only", body => body.status.state === "idle" && body.messages.some(isSnapshot));
+  const result = JSON.parse(first.messages.find(isSnapshot).content);
+  assert.deepEqual(result, { fixture: "handoff", system: "handoff system / foreign-before / parent-base / foreign-hook-verified",
+    tools: [result.tools[0]], thread: parent.thread });
+  assert.match(result.tools[0], /^packed_probe_[a-f0-9]{16}$/);
+  assert.equal(first.children.length, 0);
+
+  await mf.dispose();
+  mf = await start(dir);
+  await turn(parent, "transfer now", body => body.status.state === "idle" && hasText("Handed off to probe")(body));
+  const resumed = await turn(parent, "continue after ownership transfer", hasText("secondary-ok"));
+  assert(hasText("recorded-in-secondary")(resumed));
+  assert.equal(resumed.children.length, 0);
+
+  const mismatch = await make("handoff_wrong_surface");
+  const other = await endpoint(mismatch, "/messages", { token: "fixture-owner", method: "POST",
+    data: { content: "inspect on side B", role: "assistant" } });
+  assert.equal(other.status, 202, JSON.stringify(other));
+  const blocked = await waitFor(mismatch, body => body.status.state === "idle" && body.messages.some(isSnapshot));
+  const opposite = JSON.parse(blocked.messages.find(isSnapshot).content);
+  assert.deepEqual(opposite, { fixture: "handoff", system: "handoff system / parent-base", tools: [], thread: mismatch.thread });
 });
 
 async function endpoint(id, path, { token, method = "GET", data, headers = {} } = {}) {
@@ -1388,7 +1417,8 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
     "@fixtures/secondary/probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
-    "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
+    "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_only",
+    "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",

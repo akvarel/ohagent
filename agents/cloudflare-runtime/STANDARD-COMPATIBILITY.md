@@ -330,7 +330,8 @@ its namespace before opening a thread. Local tools and prompts, installed
 public entry agents, and built-in lifecycle tools can be named. Misspelled
 or private foreign dependencies and malformed declarations fail installation.
 An entry agent's disclosed parent hook must be present even if no host agent
-composes it yet. The workerd fixture exercises both accepted and rejected
+composes it yet. Required hooks with an invalid type, missing implementation,
+or user scope are rejected before namespace wrappers are applied. The workerd fixture exercises both accepted and rejected
 catalogs; it does not infer dependencies from tool bodies.
 
 The optional build-time [packed discovery](https://standardagentspec.org/0.2.0/distribution/packaging/#discovery)
@@ -386,6 +387,18 @@ Workerd starts the discovered local agent and invokes its JavaScript tool.
 It also dispatches default GET and nested method-suffixed POST routes with
 decoded parameters, tests authentication, rejects a route collision with an
 installed package, and reopens the local thread after restart.
+
+[Direct handoff composition](https://standardagentspec.org/0.2.0/specification/agents/#6-required-parent-hooks):
+an eligible agent referenced directly as a prompt tool contributes its required
+hooks on the parent. A workerd fixture observes the target package's before
+hook, the explicit prompt hook, and the target's default after hook in order,
+with target-package provenance and the original parent thread. A disabled
+explicit child does not add another copy. A target with a different human
+side is not offered and does not contribute hooks. The same thread resumes
+in the target package after handoff without the original requirements on the
+target's subsequent prompt requests. This does not cover every tool result
+hook during ownership change, queued/nested handoff completion or transfer
+of configured initial messages and attachments.
 
 ## Full release: open requirements
 

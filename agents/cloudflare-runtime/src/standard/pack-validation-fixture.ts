@@ -30,6 +30,13 @@ export async function packValidationFixture(scenario: string) {
     }
   } else if (scenario === "missing-parent-hook") {
     remote = { ...secondaryFixture, hooks: {} };
+  } else if (["invalid-parent-hook-type", "invalid-parent-hook-body", "user-parent-hook"].includes(scenario)) {
+    const hook = scenario === "user-parent-hook" ? "user_value_changed" :
+      scenario === "invalid-parent-hook-type" ? "not_a_hook_type" : "after_system_message";
+    remote = { ...secondaryFixture, hooks: { ...secondaryFixture.hooks, foreign_system: async () => ({
+      id: "foreign_system", hook,
+      execute: scenario === "invalid-parent-hook-body" ? null : async () => undefined,
+    }) } };
   } else {
     const uses = new Map<string, unknown>([
       ["valid", ["record", localId + "/probe_prompt", remoteId + "/probe", "subagent_message"]],
@@ -48,7 +55,8 @@ export async function packValidationFixture(scenario: string) {
   }
   try {
     await registerCatalog(new Map(scenario === "missing-parent-hook" ? [[remoteId, remote]] :
-      [[localId, local], [remoteId, remote]]));
+      [[localId, local], [remoteId, remote]]),
+      (_id, hook) => ({ ...hook, execute: (...args: Parameters<typeof hook.execute>) => hook.execute(...args) }));
     return Response.json({ accepted: true });
   } catch (error) {
     return Response.json({ accepted: false, error: String(error) }, { status: 422 });

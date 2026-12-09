@@ -1,3 +1,4 @@
+import { handoffCompositionPatch } from "./handoff-composition-patch.mjs";
 import { subpromptAttachmentPatch } from "./subprompt-attachment-patch.mjs";
 import { subpromptContextPatch } from "./subprompt-context-patch.mjs";
 import { providerHistoryPatch } from "./provider-history-patch.mjs";
@@ -463,6 +464,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = providerHistoryPatch(part, source, replace);
     source = subpromptAttachmentPatch(part, source, replace);
     source = subpromptContextPatch(part, source, replace);
+    source = handoffCompositionPatch(part, source, replace);
     source = immediateBootstrapPatch(part, source, replace);
     source = queuedClaimPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);

@@ -1,3 +1,4 @@
+import { handoffFixtureBase, handoffFixtureModel, handoffFixturePrompt, handoffOnly, handoffWrongSurface } from "./fixture-handoff";
 import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpromptText, subpromptRouterModel,
   subpromptVisionModel, subpromptTextModel, subpromptObserved, subpromptSeed, subpromptStripped,
   subpromptWithTools, subpromptWithoutTools, nestedHistorySystem, nestedHistoryFilter, nestedHistoryPrefilter } from "./fixture-subprompt";
@@ -277,19 +278,20 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "tool_order_probe", "subprompt_probe"], packedAt: 0 },
-  agents: { subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "tool_order_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface"], packedAt: 0 },
+  agents: { handoff_only: async () => handoffOnly, handoff_wrong_surface: async () => handoffWrongSurface,
+    subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
     grandchild_probe: async () => grandchildAgent, transfer_parent: async () => transferParent, transfer_child: async () => transferChild,
     snapshot_probe: async () => snapshotAgent, perspectives_probe: async () => perspectivesAgent,
     focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild },
-  prompts: { subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
+  prompts: { handoff_fixture_prompt: async () => handoffFixturePrompt, subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
     subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,
     subprompt_with_tools: async () => subpromptWithTools, subprompt_without_tools: async () => subpromptWithoutTools,
     probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
     tool_order_prompt: async () => toolOrderPrompt, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
     immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt },
-  models: { subprompt_router_model: async () => subpromptRouterModel,
+  models: { handoff_fixture_model: async () => handoffFixtureModel, subprompt_router_model: async () => subpromptRouterModel,
     subprompt_vision_model: async () => subpromptVisionModel, subprompt_text_model: async () => subpromptTextModel, scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel,
     tool_order_model: async () => toolOrderModel, perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel },
   tools: { arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
@@ -297,7 +299,7 @@ export const fixturePack: PackedModule = {
     tool_order_throw: async () => orderThrow, tool_order_follow: async () => orderFollow,
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
     transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },
-  hooks: { fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
+  hooks: { handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
     fixture_queued_result: async () => fixtureQueuedResult, snapshot_system: async () => snapshotSystem,
     order_started: async () => orderStarted, order_before: async () => orderBefore, order_failure: async () => orderFailure,
     order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter,

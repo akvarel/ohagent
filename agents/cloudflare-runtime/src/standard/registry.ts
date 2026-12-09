@@ -1,4 +1,4 @@
-import { parseQualifiedName, SPEC_VERSION } from "@standardagents/spec";
+import { defineHook, parseQualifiedName, SPEC_VERSION } from "@standardagents/spec";
 import type { PackageSignature, ParentHookRequirement } from "@standardagents/spec";
 import { hasErrors, validateRegistry } from "./.engine/loader.js";
 import type { AnyHook, Registry } from "./.engine/loader.js";
@@ -112,10 +112,21 @@ function validatePackedDependencies(project: Installed, view: Scope) {
       throw Error(`Packed tool '${project.packageId}/${name}' uses unavailable dependency '${ref}'`);
     }
   }
-  for (const name of project.entryAgents) {
-    for (const requirement of view.agents.get(name)?.parentHooks ?? []) {
-      if (!view.hooks.has(requirement.hook))
-        throw Error(`Packed entry agent '${project.packageId}/${name}' is missing parent hook '${requirement.hook}'`);
+  // Check original definitions before wrapping them in an executable
+  // namespace adapter. A malformed body must not appear callable after wrapping.
+  for (const [name, agent] of view.agents) {
+    for (const requirement of agent.parentHooks ?? []) {
+      const hook = project.registry.hooks.get(requirement.hook);
+      const label = `'${requirement.hook}' from '${project.packageId}/${name}'`;
+      if (!hook) throw Error(`Missing required parent hook ${label}`);
+      if (["user_client_attached", "user_client_detached", "user_value_changed"].includes(hook.hook))
+        throw Error(`Required parent hook ${label} is user-scoped`);
+      try {
+        if (typeof hook.execute !== "function") throw Error("Missing implementation");
+        defineHook(hook);
+      } catch {
+        throw Error(`Invalid required parent hook ${label}`);
+      }
     }
   }
 }
@@ -126,17 +137,12 @@ export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
   for (const [id, pack] of packs) {
     const project = await loadPacked(pack);
     if (id !== project.packageId || installed.has(id)) throw Error("Packed package identity mismatch");
-    if (wrapHooks) for (const [name, hook] of project.registry.hooks) {
-      project.registry.hooks.set(name, wrapHooks(id, hook));
-    }
     installed.set(id, project);
   }
   if (local) {
     const project = await loadPacked({ ...local, __meta: {
       packageId: GLOBAL_SCOPE, version: local.revision, packedAt: 0, entryAgents: Object.keys(local.agents ?? {}),
     } }, true);
-    if (wrapHooks) for (const [name, hook] of project.registry.hooks)
-      project.registry.hooks.set(name, wrapHooks(GLOBAL_SCOPE, hook));
     installed.set(GLOBAL_SCOPE, project);
   }
   const views = new Map<string, Scope>();
@@ -173,9 +179,19 @@ export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
   }
   for (const [id, project] of installed) {
     const view = scope(id);
-    validatePackedDependencies(project, view);
     const issues = validateRegistry(view);
     if (hasErrors(issues)) throw Error("Invalid packed agent registry: " + JSON.stringify(issues));
+    validatePackedDependencies(project, view);
+  }
+  if (wrapHooks) {
+    for (const [id, project] of installed) {
+      for (const [name, hook] of project.registry.hooks) {
+        project.registry.hooks.set(name, wrapHooks(id, hook));
+      }
+    }
+    // Lookup snapshots insertion order for iteration. Rebuild the validated
+    // views so both lookup and iteration return the wrapped definitions.
+    views.clear();
   }
   return { installed, scope,
     versions: () => [...installed.values()].map(({ packageId, version }) => [packageId, version]).sort((a,b) => a[0]!.localeCompare(b[0]!)),
