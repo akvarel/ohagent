@@ -29,9 +29,16 @@ const host = standardHost(new Map([
     beforeFixtureHandoffCommit(content) {
       if (content === "Handoff: rollback") throw Error("Injected handoff transaction failure");
     },
+    beforeFixtureQueueCommit(content) {
+      if (content === "transfer-queue-rollback") throw Error("Injected cross-thread queue write failure");
+    },
     pauseFixtureHandoffAfterCommit(content, env) {
       if ((env as { FIXTURE_PAUSE_HANDOFF?: string }).FIXTURE_PAUSE_HANDOFF === "yes" &&
           content === "Handoff: accepted") return new Promise<void>(() => {});
+    },
+    pauseFixtureChildMessageAfterCommit(content, env) {
+      if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes" &&
+          content === "transfer-parked") return new Promise<void>(() => {});
     },
     fixtureRecoveryAlarmMs(env) {
       if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes") return 3000;

@@ -10,7 +10,9 @@ export class SqliteThreadStore {
     private readonly beforeFixtureMessageWrite?: (messages: readonly Message[]) => void,
     readonly pauseFixtureHandlerClaim?: (message: Message) => Promise<void> | undefined,
     private readonly beforeFixtureHandoffCommit?: (content: string) => void,
-    readonly pauseFixtureHandoffAfterCommit?: (content: string) => Promise<void> | undefined) {
+    readonly pauseFixtureHandoffAfterCommit?: (content: string) => Promise<void> | undefined,
+    private readonly beforeFixtureQueueCommit?: (content: string) => void,
+    readonly pauseFixtureChildMessageAfterCommit?: (content: string) => Promise<void> | undefined) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -176,8 +178,29 @@ export class SqliteThreadStore {
       return true;
     });
   }
+  commitChildMessage(parent: string, child: string, build: () => QueuedMessage) {
+    return this.storage.transactionSync(() => {
+      if (this.deletionRoot(parent) || this.deletionRoot(child)) throw Error("Thread is being deleted");
+      const target = this.load(child);
+      if (!target || target.parent_id !== parent || target.terminated !== null)
+        throw Error("No active child for the parent");
+      const entry = build();
+      this.saveQueue(child, [...this.loadQueue(child), entry]);
+      return entry;
+    });
+  }
   loadQueue(id: string) { return this.get<QueueEntry[]>(id, "queue", []); }
-  saveQueue(id: string, queue: QueueEntry[]) { this.put(id, "queue", queue); }
+  saveQueue(id: string, queue: QueueEntry[]) {
+    const tail = queue.at(-1);
+    if (!this.beforeFixtureQueueCommit || tail?.kind !== "message") {
+      this.put(id, "queue", queue);
+      return;
+    }
+    this.storage.transactionSync(() => {
+      this.put(id, "queue", queue);
+      this.beforeFixtureQueueCommit?.(tail.content);
+    });
+  }
   loadEffects(id: string) { return this.get<ScheduledEffect[]>(id, "effects", []); }
   saveEffects(id: string, effects: ScheduledEffect[]) { this.put(id, "effects", effects); }
   loadKv(id: string): Record<string, unknown> {

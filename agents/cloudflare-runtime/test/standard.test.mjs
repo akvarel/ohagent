@@ -606,6 +606,96 @@ test("cross-thread attachments are independent local copies on create, message, 
   }
 });
 
+test("later subagent attachment copies roll back with a failed queue write in workerd", async () => {
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const expectedError = count => body => body.status.state === "idle" &&
+    body.messages.filter(m => m.role === "assistant" && m.content === "transfer-dispatch:error").length === count;
+  const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  const directories = async () => {
+    const result = await endpoint(child, "/test/transfer?list=1", owner);
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+  const before = await directories();
+  assert.equal(before.length, 1, JSON.stringify(before));
+
+  await turn(parent, "transfer-rollback-request", expectedError(1));
+  assert.deepEqual(await directories(), before, "the failed queue commit left an orphan destination copy");
+  await turn(parent, "transfer-missing-request", expectedError(2));
+  assert.deepEqual(await directories(), before, "missing second attachment must roll back the first copy");
+  assert(!(await post("/threads/status", child)).body.messages.some(m =>
+    ["transfer-queue-rollback", "transfer-missing-copy"].includes(m.content)));
+
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await directories(), before, "rolled-back copies must not reappear after restart");
+  const saved = await post("/threads/status", child);
+  assert.deepEqual(saved.body.messages.filter(m => m.role === "user").map(m => m.content), ["transfer-success"]);
+
+  await turn(parent, "transfer-next", hasText("fixture failed"));
+  const next = await waitFor(child, hasText("transfer-failure"));
+  const messages = next.messages.filter(m => m.role === "user");
+  assert.deepEqual(messages.map(m => m.content), ["transfer-success", "transfer-failure"]);
+  assert.equal(messages[1].attachments.length, 1);
+  assert.equal(messages[1].metadata.subagent_id, child.thread);
+  const localPath = messages[1].attachments[0].path;
+  assert.equal((await directories()).length, 2);
+  assert.equal((await endpoint(parent, "/test/transfer", { ...owner, method: "DELETE" })).status, 200);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(localPath), owner);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.body.bytes, [0, 255, 2]);
+  const history = (await post("/threads/status", child)).body.messages.filter(m => m.role === "user");
+  assert.deepEqual(history.map(m => m.id), messages.map(m => m.id));
+  assert.equal(history[1].attachments[0].path, localPath);
+});
+
+test("workerd recovers a committed later child message and its same file before dispatch", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
+  const conn = connect(await upgrade(parent, "", owner));
+  let accepted, attachment;
+  try {
+    assert.equal((await post("/threads/message", { ...parent, content: "transfer-park-request" })).status, 202);
+    const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_child_message_commit");
+    accepted = paused.data.messageId;
+    assert.equal(paused.data.childId, child.thread);
+    assert(!(await post("/threads/status", child)).body.messages.some(m => m.id === accepted));
+    const name = JSON.stringify([parent.tenant, parent.tree]);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child.thread);
+    const queue = JSON.parse(row.payload);
+    assert.deepEqual(queue.map(q => [q.id, q.content]), [[accepted, "transfer-parked"]]);
+    [attachment] = queue[0].attachments;
+    assert.match(attachment.path, /^\/attachments\/[^/]+\/transfer\.bin$/);
+    assert.equal((await db.exec("SELECT path FROM sa_file_parts WHERE id=? AND path=?", child.thread, attachment.path)).length, 1);
+  } finally { conn.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const recovered = await waitFor(child, body => body.status.state === "idle" &&
+    body.messages.some(m => m.id === accepted), { timeout: 7500, interval: 60 });
+  const delivered = recovered.messages.filter(m => m.content === "transfer-parked");
+  assert.deepEqual(delivered.map(m => [m.id, m.attachments]), [[accepted, [attachment]]]);
+  assert.equal(recovered.messages.filter(m => m.role === "tool" && m.name === "transfer_complete").length, 2);
+  const file = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(attachment.path), owner);
+  assert.equal(file.status, 200);
+  assert.deepEqual(file.body.bytes, [0, 255, 2]);
+  const interrupted = await post("/threads/status", parent);
+  assert.equal(interrupted.body.messages.find(m => m.content === "transfer-park-request")?.metadata.handler_outcome, "interrupted");
+  assert.equal(interrupted.body.messages.filter(m => m.content === "transfer-dispatch:success").length, 1,
+    "only initial send succeeded; do not replay the interrupted parent handler");
+});
+
 test("accepted handler messages retain their IDs and are delivered once, in persisted order", async () => {
   const id = await make("handler_probe");
   const one = await post("/threads/message", { ...id, content: "ordered one" });
