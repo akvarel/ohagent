@@ -746,6 +746,51 @@ test("handoff delivers validated text and same-thread attachments on both orient
   assert.equal(b.messages.find(m => m.content === "Handoff: reverse").role, "assistant");
 });
 
+test("nested same-thread handoff transfers validated input and fences every source prompt", async () => {
+  const receive = message => message.content?.startsWith('{"fixture":"handoff-target"');
+  const auth = { token: "fixture-owner" };
+  const id = await make("handoff_nested");
+  const other = await make("handoff_nested");
+  assert.equal((await endpoint(id, "/test/subprompt", { ...auth, method: "POST" })).status, 200);
+  assert.equal((await endpoint(other, "/test/subprompt?foreign", { ...auth, method: "POST" })).status, 200);
+  const completed = command => body => body.status.state === "idle" && hasText(command)(body);
+  const success = await turn(id, "nested transfer files", completed("nested transfer files"));
+  const target = JSON.parse(success.messages.find(receive)?.content ?? "null");
+  assert(target, JSON.stringify(success.messages));
+  assert.equal(target.thread, id.thread);
+  assert.equal(target.agent, "@fixtures/secondary/probe");
+  assert.equal(success.children.length, 0);
+  assert.deepEqual(target.input, { role: "user", content: [
+    { type: "text", text: "Handoff: nested" },
+    { type: "image", data: "AgD/", mediaType: "image/png" },
+    { type: "text", text: "[file: receipt.pdf]" },
+    { type: "image", data: "AP8D", mediaType: "image/png" },
+  ] });
+  assert(!success.messages.some(m => m.role === "tool" && m.name === "record"));
+  const inputs = success.messages.filter(m => m.metadata?.handoff_input);
+  assert.equal(inputs.length, 1);
+  assert.deepEqual(inputs[0].attachments.map(x => x.path), ["/two.png", "/docs/receipt.pdf", "/one.png"]);
+  const trace = await endpoint(id, "/test/nested-handoff", auth);
+  assert.equal(trace.status, 200, JSON.stringify(trace));
+  assert.deepEqual(trace.body, { agent: "@fixtures/secondary/probe", calls: ["root", "relay", "leaf"], staleTool: false });
+
+  const rejected = await make("handoff_nested");
+  assert.equal((await endpoint(rejected, "/test/subprompt", { ...auth, method: "POST" })).status, 200);
+  const failure = await turn(rejected, "nested transfer foreign", completed("nested transfer foreign"));
+  assert(failure.messages.some(m => m.role === "tool" && m.content?.includes("not a thread file")));
+  assert(!failure.messages.some(m => m.metadata?.handoff_input || receive(m)));
+  const failureTrace = await endpoint(rejected, "/test/nested-handoff", auth);
+  assert.deepEqual(failureTrace.body, { agent: "ohagent-standard-fixture/handoff_nested",
+    calls: ["root", "relay", "leaf", "leaf", "relay", "root"], staleTool: false });
+
+  await mf.dispose();
+  mf = await start(dir);
+  const restarted = (await post("/threads/status", id)).body;
+  assert.deepEqual(restarted.messages.filter(m => m.metadata?.handoff_input), inputs);
+  assert.deepEqual((await endpoint(id, "/test/nested-handoff", auth)).body, trace.body);
+  assert.deepEqual((await endpoint(rejected, "/test/nested-handoff", auth)).body, failureTrace.body);
+});
+
 test("workerd recovers a committed handoff before the source result and target dispatch", { timeout: 25000 }, async () => {
   await mf.dispose();
   mf = await start(dir, false, true);
@@ -1644,7 +1689,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
     "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "local_probe", "ohagent-standard-fixture/focused_history_probe",
-    "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_only",
+    "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",

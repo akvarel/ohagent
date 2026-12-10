@@ -49,9 +49,14 @@ function appendHandoffs(registry, parent, promptRef, children, seen) {
             if (agent) {`, `            const agent = this.runtime.registry.agents.get(name);
             if (hasCompatibleHandoff(this.thread.agent, agent)) {`);
     source = replace(source, `            if (!tool) return [];
-            return [tool.kind === 'prompt'`, `            if (!tool || (tool.kind === 'agent' &&
-                !hasCompatibleHandoff(thread.agent, this.registry.agents.get(tool.agentName)))) return [];
-            return [tool.kind === 'prompt'`);
+            return [tool.kind === 'prompt' && typeof entry !== 'string' ? { ...tool, config: entry } : tool];`,
+      `            if (!tool) return [];
+            if (tool.kind === 'agent') {
+                if (!hasCompatibleHandoff(thread.agent, this.registry.agents.get(tool.agentName))) return [];
+                const config = typeof entry === 'string' ? {} : entry;
+                return [{ ...tool, config, name: packedToolAlias(this.registry, name) }];
+            }
+            return [tool.kind === 'prompt' && typeof entry !== 'string' ? { ...tool, config: entry } : tool];`);
     source = replace(source, `        const validated = validateArgs(this.agentArgsSchema(agent, spec.agentName), args);`,
       `        if (!hasCompatibleHandoff(thread.agent, agent))
             return { status: 'error', error: 'Handoff target does not match the human side of this thread' };

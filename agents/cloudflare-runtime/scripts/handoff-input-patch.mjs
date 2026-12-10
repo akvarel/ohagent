@@ -1,4 +1,4 @@
-/** Apply Standard Prompts §3.3 to direct, same-thread agent handoffs. */
+/** Apply Prompts §3.3 and fence source prompt loops after a same-thread handoff. */
 export function handoffInputPatch(part, source, replace) {
   if (part !== "runtime") return source;
   source = replace(source, "    /** Hand off the same thread to an exposed agent; its human side waits next. */",
@@ -42,5 +42,33 @@ export function handoffInputPatch(part, source, replace) {
                     if (this.sessionEnded)`, `                    await this.executeToolCall(call, side, config, prompt.name);
                     // Later calls in this batch were proposed for the old owner.
                     if (this.sessionEnded || this.handoffRequested)`);
+  source = replace(source, `    async runSubPrompt(thread, spec, args, execution, side) {
+        const prompt = this.registry.prompts.get(spec.promptName);`, `    async runSubPrompt(thread, spec, args, execution, side) {
+        const sourceOwner = thread.data.agent_id;
+        const transferred = () => thread.data.agent_id !== sourceOwner || execution?.handoffRequested === true;
+        const prompt = this.registry.prompts.get(spec.promptName);`);
+  source = replace(source, `        for (let step = 0; step < this.maxSteps; step++) {
+            const response = await this.callModel(thread, prompt, {
+                model: model.model,
+                messages: await context.contextMessages(prompt, side, model, omitted, null, messages),`,
+    `        nested: for (let step = 0; step < this.maxSteps; step++) {
+            if (transferred()) break;
+            const requestMessages = await context.contextMessages(prompt, side, model, omitted, null, messages);
+            if (transferred()) break;
+            const response = await this.callModel(thread, prompt, {
+                model: model.model,
+                messages: requestMessages,`);
+  source = replace(source, `            });
+            if (response.reasoning) {
+                messages.push`, `            });
+            if (transferred()) break;
+            if (response.reasoning) {
+                messages.push`);
+  source = replace(source, `            for (const call of calls) {
+                const target = tools.find((tool) => tool.name === call.name);`, `            for (const call of calls) {
+                // A deeper prompt can transfer this same thread. Keep its
+                // result, but never run another call selected by the old owner.
+                if (transferred()) break nested;
+                const target = tools.find((tool) => tool.name === call.name);`);
   return source;
 }

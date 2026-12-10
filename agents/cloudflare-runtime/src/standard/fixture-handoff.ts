@@ -1,5 +1,6 @@
-import { defineAgent, defineHook, defineModel, definePrompt } from "@standardagents/spec";
+import { defineAgent, defineHook, defineModel, definePrompt, defineThreadEndpoint } from "@standardagents/spec";
 import type { ProviderRequest, ProviderResponse } from "@standardagents/spec";
+import { z } from "zod";
 import { fixtureProviderStream } from "./fixture-provider-stream";
 
 const foreign = "@fixtures/secondary/probe";
@@ -25,6 +26,23 @@ export const handoffFixtureBase = defineHook({ id: "handoff_fixture_base", hook:
     return message + " / parent-base";
   } });
 
+const nestedInput = z.object({ command: z.string() });
+const nestedConfig = (name: string) => ({ name, initUserMessageProperty: "command" });
+export const handoffNested = defineAgent({ name: "handoff_nested", primary: false, sideB: { human: true },
+  sideA: { prompt: "handoff_nested_root", maxSteps: 3 } });
+export const handoffNestedRoot = definePrompt({ name: "handoff_nested_root", prompt: "nested handoff root",
+  model: "handoff_fixture_model", toolDescription: "Nested handoff source",
+  tools: [nestedConfig("handoff_nested_relay"), "record"] });
+export const handoffNestedRelay = definePrompt({ name: "handoff_nested_relay", prompt: "nested handoff relay",
+  model: "handoff_fixture_model", toolDescription: "Relay to nested handoff prompt", requiredSchema: nestedInput,
+  tools: [nestedConfig("handoff_nested_leaf"), "record"] });
+export const handoffNestedLeaf = definePrompt({ name: "handoff_nested_leaf", prompt: "nested handoff leaf",
+  model: "handoff_fixture_model", toolDescription: "Nested handoff entry", requiredSchema: nestedInput,
+  tools: [{ name: foreign, ...mapped }, "probe", "record"] });
+export const handoffNestedTrace = defineThreadEndpoint(async (_req, state) =>
+  Response.json({ calls: await state.getValue("nested-handoff-trace"),
+    staleTool: Boolean(await state.readFile("/fixture.txt")), agent: state.agentId }));
+
 export const handoffFixtureModel = defineModel({ name: "handoff_fixture_model", model: "handoff-fixture",
   provider: (_config, context) => {
     async function generate(req: ProviderRequest): Promise<ProviderResponse> {
@@ -32,6 +50,27 @@ export const handoffFixtureModel = defineModel({ name: "handoff_fixture_model", 
       const system = req.messages.find(message => message.role === "system")?.content;
       const tools = (req.tools ?? []).map(tool => (tool as unknown as { function: { name: string } }).function.name);
       const handoff = tools.find(name => /^packed_probe(?:_b)?_[a-f0-9]{16}$/.test(name));
+      const stage = /^nested handoff (root|relay|leaf)/.exec(String(system))?.[1];
+      if (stage) {
+        const state = context?.state;
+        if (!state) throw Error("Missing nested handoff provider context");
+        const trace = (await state.getValue("nested-handoff-trace") as string[] | null) ?? [];
+        await state.setValue("nested-handoff-trace", [...trace, stage]);
+        const input = req.messages.at(-1);
+        if (input?.role === "tool" || !["nested transfer files", "nested transfer foreign"].includes(String(input?.content)))
+          return { finishReason: "stop", usage, content: "nested " + stage + " returned" };
+        const command = String(input?.content), valid = command === "nested transfer files";
+        if (stage === "leaf" && (!handoff || !tools.includes("probe")))
+          throw Error("Nested target alias is missing or collides");
+        const target = stage === "root" ? "handoff_nested_relay" : stage === "relay" ? "handoff_nested_leaf" : handoff!;
+        const inputArgs = stage === "leaf" ? {
+          question: "  Handoff: nested  ", paths: valid ? ["/two.png", "/docs/receipt.pdf", "/one.png"] : "/foreign.png",
+          discarded: "not forwarded",
+        } : { command };
+        return { finishReason: "tool_calls", usage, content: null,
+          toolCalls: [{ id: crypto.randomUUID(), name: target, arguments: inputArgs },
+            ...(valid ? [{ id: crypto.randomUUID(), name: "record", arguments: {} }] : [])] };
+      }
       const args: Record<string, unknown> | undefined = ({
         "transfer now": {},
         "transfer with files": { question: "  Handoff: accepted  ", paths: ["/two.png", "/docs/receipt.pdf", "/one.png"], stripped: "ignored" },
