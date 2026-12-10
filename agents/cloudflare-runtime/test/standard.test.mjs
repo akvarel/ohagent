@@ -2334,7 +2334,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "local_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
-    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
+    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
     "ohagent-standard-fixture/tool_choice_parent",
     "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
@@ -2346,7 +2346,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
     ["ohagent-standard-fixture/focused_history_probe", "ohagent-standard-fixture/handler_probe",
       "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
-      "ohagent-standard-fixture/snapshot_probe",
+      "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
       "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);
@@ -2588,4 +2588,97 @@ test("interrupted deletion persists the fence across restart and an authorized r
   assert.deepEqual(retried.body.deletedThreadIds, [made.body.threadId]);
   assert.equal(retried.status, 200);
   assert.equal((await managed(title + "/stream")).status, 404);
+});
+
+async function scopedBootstrapParent(env = {}) {
+  const agent_id = "ohagent-standard-fixture/scoped_bootstrap_parent";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id, env });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  return made.body.threadId;
+}
+
+async function scopedBootstrapTurn(id, content) {
+  const messages = "/threads/" + id + "/messages";
+  assert.equal((await managed(messages, "fixture-owner", "POST", { role: "user", content })).status, 202);
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    const result = await managed(messages);
+    assert.equal(result.status, 200);
+    if (result.body.messages.some(m => m.content === "fixture scoped parent finished"))
+      return result.body.messages.find(m => m.name === "subagent_create" && m.role === "tool");
+  }
+  assert.fail("scoped bootstrap fixture did not finish");
+}
+
+test("missing required scoped child variables return an authorized names-only request after restart", async () => {
+  const root = await scopedBootstrapParent();
+  const invalid = await scopedBootstrapTurn(await scopedBootstrapParent(), "missing-arguments");
+  assert.match(invalid.content, /subagent_arguments_required/);
+  assert.equal(invalid.metadata.error_data, undefined);
+
+  const result = await scopedBootstrapTurn(root, "spawn");
+  assert.equal(result.tool_status, "error");
+  assert.equal(result.metadata.error_code, "subagent_env_required");
+  const { requestId } = result.metadata.error_data;
+  assert.match(requestId, /^[0-9a-f-]{36}$/);
+  assert(!result.content.includes(requestId), "the provider-facing tool text need not receive a request ID");
+  const path = "/threads/" + root + "/variables/" + requestId;
+  assert.deepEqual(await managed(path), { status: 200, body: { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] } });
+  assert.equal((await managed(path, "wrong")).status, 401);
+  assert.equal((await managed(path, "fixture-visitor")).status, 403);
+  const neighbor = await scopedBootstrapParent();
+  assert.equal((await managed("/threads/" + neighbor + "/variables/" + requestId)).status, 404);
+  assert.equal((await managed(path, "fixture-other", "GET", undefined,
+    { "x-fixture-tree": "foreign", "x-fixture-tenant": "tenant-2" })).status, 403);
+  assert.equal((await managed("/threads/" + root + "/variables/bad-id")).status, 404);
+  assert.equal((await managed(path, "fixture-owner", "POST", { FIXTURE_SCOPED_A: "not-accepted" })).status, 405);
+  const read = await mf.dispatchFetch("http://runtime/standard" + path, { headers: { authorization: "Bearer fixture-owner" } });
+  assert.equal(read.headers.get("cache-control"), "no-store");
+  assert.deepEqual((await managed("/threads?agent_id=" + encodeURIComponent("ohagent-standard-fixture/scoped_bootstrap_child"))).body.threads, []);
+
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await managed(path), { status: 200, body: { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] } });
+  assert.equal((await managed("/threads/" + root, "fixture-owner", "DELETE")).status, 200);
+  assert.equal((await managed(path)).status, 404);
+});
+
+test("configured required scoped child variables bypass bootstrap without reaching the model", async () => {
+  const root = await scopedBootstrapParent({ FIXTURE_SCOPED_A: "scoped-value-a-" + randomUUID(),
+    FIXTURE_SCOPED_Z: "scoped-value-z-" + randomUUID(), FIXTURE_SCOPED_DEFAULT: "not-an-authorized-parent-override" });
+  const result = await scopedBootstrapTurn(root, "spawn");
+  assert.equal(result.tool_status, "success");
+  assert.equal(result.metadata.error_data, undefined);
+  const child = result.content.match(/Reference: ([0-9a-f-]+)/)?.[1];
+  assert(child);
+  let rows;
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    const current = await managed("/threads/" + child + "/messages");
+    assert.equal(current.status, 200);
+    rows = current.body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert.deepEqual(rows?.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+});
+
+test("expired required scoped child variable requests close without booting a child", async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const root = await scopedBootstrapParent({ FIXTURE_SCOPED_Z: "provided-fixture-z" });
+  const result = await scopedBootstrapTurn(root, "spawn");
+  const { requestId } = result.metadata.error_data;
+  const path = "/threads/" + root + "/variables/" + requestId;
+  assert.deepEqual(await managed(path), { status: 200, body: { missing: ["FIXTURE_SCOPED_A"] } });
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const kind = "scoped_bootstrap_requests";
+  const [stored] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", root, kind);
+  assert(!stored.payload.includes("scoped-task-original"));
+  assert(!stored.payload.includes("provided-fixture-z"));
+  const [request] = JSON.parse(stored.payload);
+  assert.equal(request.id, requestId);
+  assert(request.expiresAt > Date.now());
+  const expired = JSON.stringify([{ ...request, expiresAt: Date.now() - 1 }]);
+  await db.exec("UPDATE sa_documents SET payload=? WHERE id=? AND kind=?", expired, root, kind);
+  assert.equal((await managed(path)).status, 404);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
 });

@@ -54,6 +54,7 @@ const base = z.object({ tenant: id, tree: id });
 const create = base.extend({ package: z.string().min(1).max(200), agent: id }).strict();
 const access = base.extend({ thread: z.uuid() }).strict();
 const inbound = access.extend({ content: z.string().min(1).max(8192) }).strict();
+const isClientVariables = (path: readonly string[]) => path[0] === "variables";
 const isClientStop = (path: readonly string[]) => path.length === 1 && path[0] === "stop";
 async function hasBodyBytes(req: Request) {
   const reader = req.body?.getReader();
@@ -431,8 +432,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         return endpointError(400, "invalid_thread_id", "Invalid thread ID");
       const isMessageRoute = ingress?.testClientApi && hasClientMessageRoute(parsed.path);
       const stop = ingress?.testClientApi && isClientStop(parsed.path);
-      if ((isMessageRoute || stop) && !auth.caller) return endpointError(401, "unauthenticated", "Authentication is required");
-      if ((isMessageRoute || stop) && !auth.threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
+      const variables = ingress?.testClientApi && isClientVariables(parsed.path);
+      if ((isMessageRoute || stop || variables) && !auth.caller) return endpointError(401, "unauthenticated", "Authentication is required");
+      if ((isMessageRoute || stop || variables) && !auth.threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
       if (stop && req.method !== "POST")
         return endpointError(404, "route_not_found", "Thread client route not found");
       if (stop && await hasBodyBytes(req))
@@ -452,12 +454,24 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         }
         return Response.json({ status: "stopped" });
       }
-      const found = isMessageRoute ? undefined : matchEndpoint(req.method, parsed.path);
-      if (!isMessageRoute && !found) return endpointError(404, "endpoint_not_found", "Thread endpoint not found");
+      const found = isMessageRoute || variables ? undefined : matchEndpoint(req.method, parsed.path);
+      if (!isMessageRoute && !variables && !found) return endpointError(404, "endpoint_not_found", "Thread endpoint not found");
       try {
         const full = this.#store.get<string>("", "package", "");
         const packageId = full.slice(0, full.lastIndexOf("@"));
         const { catalog } = await this.#getProject(packageId);
+        if (variables) {
+          const requestId = parsed.path[1];
+          if (parsed.path.length !== 2 || !z.uuid().safeParse(requestId).success)
+            return endpointError(404, "variable_request_not_found", "Variable request not found");
+          // Keep this prefix reserved in the fixture; no packed endpoint
+          // can intercept credentials sent to an unimplemented write route.
+          if (req.method !== "GET")
+            return endpointError(405, "method_not_allowed", "Scoped variable submission is not enabled");
+          const pending = this.#store.readScopedBootstrap(threadId, requestId!);
+          if (!pending) return endpointError(404, "variable_request_not_found", "Variable request not found");
+          return Response.json({ missing: pending.missing }, { headers: { "Cache-Control": "no-store" } });
+        }
         this.#runtime ??= this.#createRuntime(catalog, packageId);
         const live = this.#runtime.threadFor(record);
         if (!found)
@@ -477,7 +491,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         this.#kick();
         return response;
       } catch (error) {
-        if (isMessageRoute && error instanceof HttpError)
+        if ((isMessageRoute || variables) && error instanceof HttpError)
           return endpointError(error.status === 413 ? 400 : error.status, error.code, error.message);
         return endpointError(500, "endpoint_failed", "Thread endpoint failed");
       }
@@ -630,7 +644,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           } else {
             caller = endpointCaller(await ingress.authenticate(req, env));
           }
-          if (ingress.testClientApi && (manage || stream || isClientStop(parsed.path) || hasClientMessageRoute(parsed.path)) && !caller)
+          if (ingress.testClientApi && (manage || stream || isClientStop(parsed.path) || isClientVariables(parsed.path) || hasClientMessageRoute(parsed.path)) && !caller)
             return endpointError(401, "unauthenticated", "Authentication is required");
           let stub: DurableObjectStub<StandardTree> | undefined;
           let threadAccess = false;

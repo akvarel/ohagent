@@ -4,6 +4,16 @@ import type { Message, ScheduledEffect } from "@standardagents/spec";
 import type { CreateThreadInput, QueueEntry, QueuedMessage, QueuedTool, ThreadRecord } from "./.engine/store.js";
 import { SqliteThreadFiles } from "./files";
 
+type ScopedBootstrapRequest = {
+  id: string;
+  parentAgent: string;
+  side: "a" | "b";
+  relationship: string;
+  missing: string[];
+  expiresAt: number;
+};
+const scopedBootstrapKind = "scoped_bootstrap_requests";
+
 export class SqliteThreadStore {
   readonly sql;
   constructor(readonly storage: DurableObjectStorage, private readonly key: Buffer,
@@ -49,6 +59,29 @@ export class SqliteThreadStore {
       for (let k = 0; k < bytes.length; k += chunk)
         this.sql.exec("INSERT INTO sa_document_parts VALUES(?,?,?,?)", id, kind, k / chunk, bytes.slice(k, k + chunk).buffer);
     });
+  }
+  requestScopedBootstrap(parent: string, parentAgent: string, side: "a" | "b",
+    relationship: string, missing: string[]) {
+    if (!missing.length || missing.length > 64 || missing.some(name => !name.length || name.length > 256)) return null;
+    return this.storage.transactionSync(() => {
+      const row = this.load(parent);
+      if (!row || row.terminated !== null || row.agent_id !== parentAgent || this.deletionRoot(parent)) return null;
+      const now = Date.now();
+      const pending = this.get<ScopedBootstrapRequest[]>(parent, scopedBootstrapKind, [])
+        .filter(request => request.expiresAt > now && request.parentAgent === parentAgent);
+      if (pending.length >= 16) return null;
+      const id = crypto.randomUUID();
+      this.put(parent, scopedBootstrapKind, [...pending, {
+        id, parentAgent, side, relationship, missing, expiresAt: now + 5 * 60_000,
+      }]);
+      return id;
+    });
+  }
+  readScopedBootstrap(parent: string, id: string) {
+    const row = this.load(parent);
+    if (!row || row.terminated !== null || this.deletionRoot(parent)) return null;
+    return this.get<ScopedBootstrapRequest[]>(parent, scopedBootstrapKind, []).find(request =>
+      request.id === id && request.parentAgent === row.agent_id && request.expiresAt > Date.now()) ?? null;
   }
   create(input: CreateThreadInput): ThreadRecord {
     if (input.parentId && this.deletionRoot(input.parentId)) throw Error("Parent thread is being deleted");
