@@ -9,7 +9,7 @@ export function streamPatch(part, source, replace) {
       "        if (acceptedId) message.id = acceptedId;\n        if (presentation) message.created_at = presentation.createdAt;");
   }
   if (part !== "runtime") return source;
-  source = 'import { collectProviderStream, modelDraftRecord } from "../provider-stream.ts";\n' + source;
+  source = 'import { collectProviderStream, modelDraftRecord, ProviderToolChoiceError } from "../provider-stream.ts";\n' + source;
   source = replace(source, "this.onEvent = options.onEvent;", "this.onEvent = options.onEvent;\n        this.streamAssistant = options.streamAssistant ?? false;");
   source = replace(source, "async callModel(thread, prompt, request)", "async callModel(thread, prompt, request, draft)");
   source = replace(source, `                    return await provider.generate({
@@ -29,15 +29,23 @@ export function streamPatch(part, source, replace) {
                             ...(request.providerOptions ?? {}),
                         },
                     };
-                    if (!draft) return await provider.generate(effective);
-                    const stream = await provider.stream(effective);
-                    return await collectProviderStream(stream, draft, (kind, chunk, first) => {
-                        if (first) this.notify({ type: 'message', threadId: thread.threadId, message: modelDraftRecord(draft) });
-                        this.notify({ type: 'model_chunk', threadId: thread.threadId,
-                            messageId: draft.id, depth: 0, kind, chunk });
-                    }, effective.signal);`);
+                    const response = draft
+                        ? await collectProviderStream(await provider.stream(effective), draft, (kind, chunk, first) => {
+                            if (first) this.notify({ type: 'message', threadId: thread.threadId, message: modelDraftRecord(draft) });
+                            this.notify({ type: 'model_chunk', threadId: thread.threadId,
+                                messageId: draft.id, depth: 0, kind, chunk });
+                        }, effective.signal)
+                        : await provider.generate(effective);
+                    if (effective.toolChoice === 'none' && (response.toolCalls?.length ||
+                        response.providerTools?.length || response.finishReason === 'tool_calls')) {
+                        // Reject a nonconforming response before history or
+                        // runtime dispatch. An upstream tool action may already
+                        // have occurred; do not retry through a fallback.
+                        throw new ProviderToolChoiceError();
+                    }
+                    return response;`);
   source = replace(source, "                    lastError = error;",
-    "                    if (draft?.published || request.signal?.aborted) throw error;\n                    lastError = error;");
+    "                    if (error instanceof ProviderToolChoiceError || draft?.published || request.signal?.aborted) throw error;\n                    lastError = error;");
   source = replace(source, `            let response;
             try {
                 response = await this.runtime.callModel(this.thread, prompt, request);`, `            let response;

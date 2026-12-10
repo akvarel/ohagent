@@ -1,5 +1,12 @@
 import type { Message, ProviderResponse, ProviderStreamChunk, ProviderToolCallPart } from "@standardagents/spec";
 
+/** A provider did not honor a no-tool request; do not retry an uncertain call. */
+export class ProviderToolChoiceError extends Error {
+  constructor() {
+    super("Provider returned tool calls despite toolChoice 'none'");
+  }
+}
+
 export type ModelDraft = {
   id: string; createdAt: number; prompt: string; published: boolean; content: string; reasoning: string;
 };

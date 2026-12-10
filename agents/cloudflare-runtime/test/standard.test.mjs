@@ -1374,6 +1374,49 @@ test("a partially streamed failure ends the same draft without replay", async ()
   } finally { c.ws.close(1000); }
 });
 
+test("tool choice none rejects unsolicited runtime calls from streaming and nested providers", async () => {
+  const owner = { token: "fixture-owner" };
+  const expected = { wrote: false, requests: [{ toolChoice: "none", tools: ["tool_choice_record"] }], fallback: false };
+  const allowed = await make("tool_choice_closed");
+  const good = await turn(allowed, "plain response", body => body.status.state === "idle" &&
+    hasText("fixture choice plain response")(body));
+  assert.equal(good.messages.at(-1).status, "completed");
+  assert.deepEqual((await endpoint(allowed, "/test/tool-choice", owner)).body, expected);
+
+  const id = await make("tool_choice_closed");
+  const c = connect(await upgrade(id, "", owner));
+  let failed;
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...owner, method: "POST", data: { role: "user", content: "propose tool" },
+    })).status, 202);
+    const chunk = await frameUntil(c, f => f.type === "message_chunk");
+    const terminal = await frameUntil(c, f => f.type === "message_data" && f.message_id === chunk.message_id && f.data.status === "failed");
+    failed = terminal.data;
+    assert.equal(failed.content, "fixture choice partial text");
+    assert.equal(failed.tool_calls, null);
+    await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+    assert(!JSON.stringify(c.frames).includes("fixture-forbidden-call"));
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, expected);
+  } finally { c.ws.close(1000); }
+
+  for (const command of ["nested choice", "nested native report"]) {
+    const nested = await make("tool_choice_parent");
+    const done = await turn(nested, command, body => body.status.state === "idle" && hasText("fixture choice parent finished")(body));
+    const results = done.messages.filter(m => m.role === "tool");
+    assert.deepEqual(results.map(m => [m.tool_call_id, m.tool_status]), [["fixture-choice-nested", "error"]]);
+    assert.match(results[0].content, /Provider returned tool calls despite toolChoice 'none'/);
+    assert.deepEqual((await endpoint(nested, "/test/tool-choice", owner)).body, expected);
+  }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(id, "/messages", owner);
+  assert.deepEqual(reopened.body.messages.filter(m => m.role === "assistant"), [failed]);
+  assert(!reopened.body.messages.some(m => m.role === "tool"));
+  assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, expected);
+});
+
 test("standard stop checks access, aborts an active provider, and does not terminate the thread", async () => {
   const id = await make();
   const owner = { token: "fixture-owner" };
@@ -1732,7 +1775,8 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
-    "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
+    "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_parent",
+    "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
   ]);
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");

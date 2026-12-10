@@ -282,6 +282,18 @@ result is a stored row and runs its before-store hook. This does not cover
 nested agent/prompt tool result hooks, provider-native functions, nested
 history/streaming parity, or completion hooks across Stop/handoff.
 
+[Tool choice `none`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)
+is sent with unchanged definitions. Both streamed and generated responses
+are rejected before dispatch and persistence if they still contain tool
+calls, report provider-executed tools, or finish requesting tools. Workerd
+verifies ordinary text is accepted; a nonconforming streamed reply closes
+the same partial draft as failed without running the function, persisting
+its proposal or broadcasting its completion, including after restart. A
+nested nonconforming response becomes the parent tool's error, without a
+retry through another model. The guard cannot undo a provider-side action.
+It does not cover the separate
+`required` retry strategy or affect independently queued named tools.
+
 A queued tool now publishes its call message and claims only its own queue
 entry in one SQLite transaction. Untouched successors remain durable. A
 workerd restart after the first tool writes but before its result proves
