@@ -1223,6 +1223,46 @@ test("ordered tool failures stay in the turn with committed and redacted results
   });
 });
 
+test("nested runtime functions use their prompt's lifecycle hooks and redact provider results in workerd", async () => {
+  const id = await make("tool_order_probe");
+  const owner = { token: "fixture-owner" };
+  const connection = connect(await upgrade(id, "", owner));
+  try {
+    const state = await turn(id, "run nested tools", body =>
+      hasText("fixture finished nested tools")(body) && body.status.state === "idle");
+    const rows = state.messages.filter(row => row.role === "tool");
+    assert.deepEqual(rows.map(row => row.tool_call_id), ["fixture-nested"], "only the parent result is persisted");
+    const inspection = await endpoint(id, "/test/tool-order", owner);
+    assert.equal(inspection.status, 200);
+    assert.deepEqual(inspection.body.trace, [
+      "parent:provider:call", "start:fixture-nested", "nested:provider:calls",
+      "nested:start:fixture-failure", "execute:fixture-failure", "nested:failure:fixture-failure", "nested:done:fixture-failure:error",
+      "nested:start:fixture-success", "execute:fixture-success", "nested:success:fixture-success", "nested:done:fixture-success:success",
+      "nested:provider:results", "before:fixture-nested", "success:fixture-nested", "done:fixture-nested:success", "parent:provider:results",
+    ]);
+    const expected = [
+      { role: "tool", toolCallId: "fixture-failure", toolName: "tool_order_throw",
+        content: "Error: nested handled fixture exception: [redacted:TOOL_FIXTURE_SECRET]" },
+      { role: "tool", toolCallId: "fixture-success", toolName: "tool_order_nested_follow",
+        content: "nested handled fixture result: [redacted:TOOL_FIXTURE_SECRET]" },
+    ];
+    assert.deepEqual(inspection.body.provider, expected);
+    assert.match(rows[0].content, /nested handled fixture exception:/);
+    assert.match(rows[0].content, /nested handled fixture result:/);
+    await frameUntil(connection, frame => frame.type === "message_data" && frame.data.content === "fixture finished nested tools");
+    const events = connection.frames.filter(frame => frame.type === "event" &&
+      ["tool_call_started", "tool_call_done"].includes(frame.eventType) &&
+      ["fixture-failure", "fixture-success"].includes(frame.data?.id));
+    assert.deepEqual(events.map(frame => [frame.eventType, frame.data.id, frame.data.name, frame.data.status]), [
+      ["tool_call_started", "fixture-failure", "tool_order_throw", undefined],
+      ["tool_call_done", "fixture-failure", "tool_order_throw", "error"],
+      ["tool_call_started", "fixture-success", "tool_order_nested_follow", undefined],
+      ["tool_call_done", "fixture-success", "tool_order_nested_follow", "success"],
+    ]);
+    assert(!JSON.stringify(connection.frames).includes("synthetic-"));
+  } finally { connection.ws.close(1000); }
+});
+
 test("opposite silent inputs during tools keep the current exchange contiguous only in provider context", async () => {
   const id = await make("tool_order_probe");
   const owner = { token: "fixture-owner" };

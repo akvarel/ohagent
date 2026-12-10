@@ -1,3 +1,4 @@
+import { nestedToolHooksPatch } from "./nested-tool-hooks-patch.mjs";
 import { handoffInputPatch } from "./handoff-input-patch.mjs";
 import { handoffCompositionPatch } from "./handoff-composition-patch.mjs";
 import { subpromptAttachmentPatch } from "./subprompt-attachment-patch.mjs";
@@ -467,6 +468,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = subpromptContextPatch(part, source, replace);
     source = handoffCompositionPatch(part, source, replace);
     source = handoffInputPatch(part, source, replace);
+    source = nestedToolHooksPatch(part, source, replace);
     source = immediateBootstrapPatch(part, source, replace);
     source = queuedClaimPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);

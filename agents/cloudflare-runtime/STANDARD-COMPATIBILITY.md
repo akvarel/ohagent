@@ -270,6 +270,18 @@ with its call ID, name and status after persistence. This is coverage for
 plain-text function results, not redaction of arbitrary encodings or file
 contents, full streaming start-hook timing, or nested-prompt parity.
 
+[Tool hooks](https://standardagentspec.org/0.2.0/specification/hooks/#5-tool-execution-hooks)
+now cover ordinary runtime functions within a nested prompt. Workerd verifies
+that the nested prompt, not the caller, resolves start, success/failure and
+completion hooks. The first call can throw and the second still runs. Start
+and done events carry their respective call IDs and status; literal stored
+secret values in result/error text are masked after result hooks and before
+the next nested provider request. Completion observers cannot rewrite that
+text or status. The nested exchanges are in memory: only the parent tool
+result is a stored row and runs its before-store hook. This does not cover
+nested agent/prompt tool result hooks, provider-native functions, nested
+history/streaming parity, or completion hooks across Stop/handoff.
+
 A queued tool now publishes its call message and claims only its own queue
 entry in one SQLite transaction. Untouched successors remain durable. A
 workerd restart after the first tool writes but before its result proves
