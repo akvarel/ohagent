@@ -18,7 +18,7 @@ export const transferPrompt = definePrompt({ name: "transfer_prompt", toolDescri
 async function generateTransfer(request: ProviderRequest): Promise<ProviderResponse> {
   const user = request.messages.filter(message => message.role === "user").at(-1);
   const text = JSON.stringify(user?.content ?? "");
-  const failed = text.includes("transfer-failure");
+  const failed = text.includes("transfer-failure") || text.includes("transfer-return-parked-fail");
   const missingReturn = text.includes("transfer-return-missing");
   const summary = text.includes("transfer-return-rollback") ? "fixture return rollback"
     : text.includes("transfer-return-parked") ? "fixture return parked"
@@ -50,7 +50,7 @@ export const transferSender = defineHandler({ description: "Send initial and lat
   const missingFile = input.content === "transfer-missing-request";
   const park = input.content === "transfer-park-request";
   const returnRequest = input.content === "transfer-return-rollback" || input.content === "transfer-return-missing" ||
-    input.content === "transfer-return-parked";
+    input.content === "transfer-return-parked" || input.content === "transfer-return-parked-fail";
   if (!first && input.content !== "transfer-next" && !failingQueue && !missingFile && !park && !returnRequest) return;
   const stage = first ? 1 : 2;
   await state.writeFile(sourcePath, Uint8Array.of(0, 255, stage).buffer, "application/octet-stream",

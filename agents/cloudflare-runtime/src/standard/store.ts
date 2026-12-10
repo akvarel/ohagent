@@ -190,19 +190,26 @@ export class SqliteThreadStore {
       return entry;
     });
   }
-  commitChildResult(child: string, parent: string, status: "idle" | "failed", build: () => QueuedMessage) {
+  commitChildResult(child: string, parent: string, startedAt: number, status: ThreadRecord["status"],
+    build: () => QueuedMessage) {
+    if (status.state !== "idle" && status.state !== "failed") throw Error("Invalid terminal child status");
     return this.storage.transactionSync(() => {
       if (this.deletionRoot(child) || this.deletionRoot(parent)) return null;
       const source = this.load(child);
       const target = this.load(parent);
-      if (!source || source.parent_id !== parent || source.terminated !== null || !target || target.terminated !== null)
-        return null;
+      if (!source || source.parent_id !== parent || source.terminated !== null ||
+        source.status.state !== "running" || source.status.since !== startedAt ||
+        !target || target.terminated !== null) return null;
       const entry = target.children.find(item => item.reference === child);
       if (!entry) return null;
       // Use the persisted relationship mode. Explicit completion changes
       // the registry status but must not copy files, queue or wake the parent.
       const queued = entry.parentCommunication === "explicit" ? null : build();
-      entry.status = status;
+      entry.status = status.state;
+      // A restart after accepting the parent delivery must not declare the
+      // source execution lost. Persist the terminal state in this transaction;
+      // no recovery marker can be inherited by a later execution.
+      this.save({ ...source, status });
       this.save(target);
       if (queued) this.saveQueue(parent, [...this.loadQueue(parent), queued]);
       return { queued };

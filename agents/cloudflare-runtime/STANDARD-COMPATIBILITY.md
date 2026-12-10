@@ -101,9 +101,14 @@ queue-write failure leaves no partial parent attachment or notification.
 A workerd restart after commit but before the parent is dispatched preserves
 the same silent notification ID, child reference and file; the child tool
 result already stored is not replayed. An explicit relationship updates the
-registry without copying or queueing a result. This covers parent delivery
-after commit, not durable source intent before commit or restoration of
-the source execution's final status if it was interrupted before settling.
+registry without copying or queueing a result. The same transaction records
+the terminal status of the matching live child run. Workerd restarts at the
+post-commit boundary for both `session_stop` and `session_fail`, preserving
+the exact final status while delivering the parent queue entry once; it also
+verifies that a later execution on the same thread sets its own status. A Stop
+request after the commit is idempotent and does not undo that result. An
+uncommitted source intent, crashes before the return transaction, and external
+side-effect semantics remain outside this coverage.
 
 A workerd [context assembly](https://standardagentspec.org/0.2.0/infrastructure/runtime/#4-context-assembly)
 fixture checks `after_system_message`, `filter_messages`, provider projection,

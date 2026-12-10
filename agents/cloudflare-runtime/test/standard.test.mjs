@@ -734,49 +734,66 @@ test("child return files and the parent notification roll back together in worke
   assert.deepEqual(file.body.bytes, [253, 0, 8]);
 });
 
-test("workerd recovers a committed return and file without replaying the child", { timeout: 25000 }, async () => {
-  await mf.dispose();
-  mf = await start(dir, false, false, true);
-  const parent = await make("transfer_parent");
-  const owner = { token: "fixture-owner" };
-  const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
-  const child = { ...parent, thread: initial.children[0].reference };
-  await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
-  const conn = connect(await upgrade(parent, "", owner));
-  let accepted, attachment, terminalToolId;
-  try {
-    assert.equal((await post("/threads/message", { ...parent, content: "transfer-return-parked" })).status, 202);
-    const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_child_result_commit");
-    accepted = paused.data.messageId;
-    assert.equal(paused.data.childId, child.thread);
-    assert(!(await post("/threads/status", parent)).body.messages.some(m => m.id === accepted));
-    const childState = (await post("/threads/status", child)).body;
-    assert.equal(childState.status.state, "running");
-    terminalToolId = childState.messages.filter(m => m.role === "tool" && m.name === "transfer_complete").at(-1)?.id;
-    assert(terminalToolId);
-    const name = JSON.stringify([parent.tenant, parent.tree]);
-    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
-    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", parent.thread);
-    const queue = JSON.parse(row.payload);
-    assert.deepEqual(queue.map(q => [q.id, q.silent, q.metadata.subagent_id]), [[accepted, true, child.thread]]);
-    [attachment] = queue[0].attachments;
-    assert.equal((await db.exec("SELECT path FROM sa_file_parts WHERE id=? AND path=?", parent.thread, attachment.path)).length, 1);
-  } finally { conn.ws.close(1000); }
+for (const [mode, finalState, reason, terminalTool] of [
+  ["stop", "idle", "session_stop", "transfer_complete"],
+  ["fail", "failed", "session_fail", "transfer_fail"],
+]) {
+  test(`workerd recovers a committed return and file after session ${mode}`, { timeout: 25000 }, async () => {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const parent = await make("transfer_parent");
+    const owner = { token: "fixture-owner" };
+    const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+    const child = { ...parent, thread: initial.children[0].reference };
+    await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
+    const conn = connect(await upgrade(parent, "", owner));
+    let accepted, attachment, terminalToolId, settled;
+    try {
+      assert.equal((await post("/threads/message", { ...parent, content: mode === "fail" ? "transfer-return-parked-fail" : "transfer-return-parked" })).status, 202);
+      const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_child_result_commit");
+      accepted = paused.data.messageId;
+      assert.equal(paused.data.childId, child.thread);
+      assert(!(await post("/threads/status", parent)).body.messages.some(m => m.id === accepted));
+      const childState = (await post("/threads/status", child)).body;
+      assert.equal(childState.status.state, finalState);
+      assert.equal(childState.status.reason, reason);
+      settled = childState.status;
+      assert.equal((await endpoint(child, "/stop", { ...owner, method: "POST" })).status, 200);
+      terminalToolId = childState.messages.filter(m => m.role === "tool" && m.name === terminalTool).at(-1)?.id;
+      assert(terminalToolId);
+      const name = JSON.stringify([parent.tenant, parent.tree]);
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", parent.thread);
+      const queue = JSON.parse(row.payload);
+      assert.deepEqual(queue.map(q => [q.id, q.silent, q.metadata.subagent_id]), [[accepted, true, child.thread]]);
+      [attachment] = queue[0].attachments;
+      assert.equal((await db.exec("SELECT path FROM sa_file_parts WHERE id=? AND path=?", parent.thread, attachment.path)).length, 1);
+    } finally { conn.ws.close(1000); }
 
-  await mf.dispose();
-  mf = await start(dir);
-  const done = await waitFor(parent, body => body.status.state === "idle" &&
-    body.messages.some(m => m.id === accepted), { timeout: 7500, interval: 60 });
-  assert.deepEqual(done.messages.filter(m => m.content?.endsWith("\n\nfixture return parked"))
-    .map(m => [m.id, m.silent, m.attachments]), [[accepted, true, [attachment]]]);
-  const childState = (await post("/threads/status", child)).body;
-  const toolResults = childState.messages.filter(m => m.role === "tool" && m.name === "transfer_complete");
-  assert.equal(toolResults.length, 2);
-  assert.equal(toolResults.at(-1).id, terminalToolId);
-  const file = await endpoint(parent, "/test/transfer?path=" + encodeURIComponent(attachment.path), owner);
-  assert.equal(file.status, 200);
-  assert.deepEqual(file.body.bytes, [253, 0, 9]);
-});
+    await mf.dispose();
+    mf = await start(dir);
+    const done = await waitFor(parent, body => body.status.state === "idle" &&
+      body.messages.some(m => m.id === accepted), { timeout: 7500, interval: 60 });
+    assert.deepEqual(done.messages.filter(m => m.content?.endsWith("\n\nfixture return parked"))
+      .map(m => [m.id, m.silent, m.attachments]), [[accepted, true, [attachment]]]);
+    const childState = (await post("/threads/status", child)).body;
+    assert.deepEqual(childState.status, settled, "a committed terminal result must not become an execution loss");
+    assert.equal(childState.terminated, null);
+    const toolResults = childState.messages.filter(m => m.role === "tool" && m.name === terminalTool);
+    assert.equal(toolResults.length, mode === "fail" ? 1 : 2);
+    assert.equal(toolResults.at(-1).id, terminalToolId);
+    const file = await endpoint(parent, "/test/transfer?path=" + encodeURIComponent(attachment.path), owner);
+    assert.equal(file.status, 200);
+    assert.deepEqual(file.body.bytes, [253, 0, mode === "fail" ? 8 : 9]);
+    if (mode === "stop") {
+      await turn(parent, "transfer-next", hasText("fixture failed"));
+      const next = await waitFor(child, body => body.status.state === "failed" && body.status.reason === "session_fail");
+      assert.equal(next.terminated, null, "terminal session is not thread termination");
+      assert.notDeepEqual(next.status, settled, "a later execution owns its own terminal state");
+      assert.equal(next.messages.filter(m => m.role === "tool" && m.name === "transfer_fail").length, 1);
+    }
+  });
+}
 
 test("explicit child completion does not copy files or queue a parent wake", async () => {
   const parent = await make("transfer_parent");
