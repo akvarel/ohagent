@@ -12,7 +12,8 @@ export class SqliteThreadStore {
     private readonly beforeFixtureHandoffCommit?: (content: string) => void,
     readonly pauseFixtureHandoffAfterCommit?: (content: string) => Promise<void> | undefined,
     private readonly beforeFixtureQueueCommit?: (content: string) => void,
-    readonly pauseFixtureChildMessageAfterCommit?: (content: string) => Promise<void> | undefined) {
+    readonly pauseFixtureChildMessageAfterCommit?: (content: string) => Promise<void> | undefined,
+    readonly pauseFixtureChildResultAfterCommit?: (content: string) => Promise<void> | undefined) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -187,6 +188,24 @@ export class SqliteThreadStore {
       const entry = build();
       this.saveQueue(child, [...this.loadQueue(child), entry]);
       return entry;
+    });
+  }
+  commitChildResult(child: string, parent: string, status: "idle" | "failed", build: () => QueuedMessage) {
+    return this.storage.transactionSync(() => {
+      if (this.deletionRoot(child) || this.deletionRoot(parent)) return null;
+      const source = this.load(child);
+      const target = this.load(parent);
+      if (!source || source.parent_id !== parent || source.terminated !== null || !target || target.terminated !== null)
+        return null;
+      const entry = target.children.find(item => item.reference === child);
+      if (!entry) return null;
+      // Use the persisted relationship mode. Explicit completion changes
+      // the registry status but must not copy files, queue or wake the parent.
+      const queued = entry.parentCommunication === "explicit" ? null : build();
+      entry.status = status;
+      this.save(target);
+      if (queued) this.saveQueue(parent, [...this.loadQueue(parent), queued]);
+      return { queued };
     });
   }
   loadQueue(id: string) { return this.get<QueueEntry[]>(id, "queue", []); }

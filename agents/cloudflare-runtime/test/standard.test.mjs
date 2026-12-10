@@ -696,6 +696,102 @@ test("workerd recovers a committed later child message and its same file before 
     "only initial send succeeded; do not replay the interrupted parent handler");
 });
 
+test("child return files and the parent notification roll back together in workerd", async () => {
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const directories = async () => {
+    const result = await endpoint(parent, "/test/transfer?list=1", owner);
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+  const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  const before = await directories();
+  assert.equal(before.length, 1, JSON.stringify(before));
+  for (const command of ["transfer-return-rollback", "transfer-return-missing"]) {
+    assert.equal((await post("/threads/message", { ...parent, content: command })).status, 202);
+    await waitFor(child, body => body.status.state === "failed" && hasText(command)(body));
+    assert.deepEqual(await directories(), before, "a rejected notification left a partial return copy");
+  }
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await directories(), before);
+  const reopened = await post("/threads/status", parent);
+  assert.deepEqual(reopened.body.messages.filter(m => m.silent).map(m => m.id), initial.messages.filter(m => m.silent).map(m => m.id));
+  const recovered = await turn(parent, "transfer-next", hasText("fixture failed"));
+  const reply = recovered.messages.find(m => m.silent && m.content.includes("fixture failed"));
+  assert.equal(reply.metadata.subagent_id, child.thread);
+  assert.equal(reply.attachments.length, 1);
+  assert.equal((await directories()).length, 2);
+  assert.equal((await endpoint(child, "/test/transfer", { ...owner, method: "DELETE" })).status, 200);
+  const local = reply.attachments[0].path;
+  await mf.dispose();
+  mf = await start(dir);
+  const again = (await post("/threads/status", parent)).body.messages.find(m => m.id === reply.id);
+  assert.deepEqual(again.attachments, reply.attachments);
+  const file = await endpoint(parent, "/test/transfer?path=" + encodeURIComponent(local), owner);
+  assert.equal(file.status, 200);
+  assert.deepEqual(file.body.bytes, [253, 0, 8]);
+});
+
+test("workerd recovers a committed return and file without replaying the child", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
+  const conn = connect(await upgrade(parent, "", owner));
+  let accepted, attachment, terminalToolId;
+  try {
+    assert.equal((await post("/threads/message", { ...parent, content: "transfer-return-parked" })).status, 202);
+    const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_child_result_commit");
+    accepted = paused.data.messageId;
+    assert.equal(paused.data.childId, child.thread);
+    assert(!(await post("/threads/status", parent)).body.messages.some(m => m.id === accepted));
+    const childState = (await post("/threads/status", child)).body;
+    assert.equal(childState.status.state, "running");
+    terminalToolId = childState.messages.filter(m => m.role === "tool" && m.name === "transfer_complete").at(-1)?.id;
+    assert(terminalToolId);
+    const name = JSON.stringify([parent.tenant, parent.tree]);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", parent.thread);
+    const queue = JSON.parse(row.payload);
+    assert.deepEqual(queue.map(q => [q.id, q.silent, q.metadata.subagent_id]), [[accepted, true, child.thread]]);
+    [attachment] = queue[0].attachments;
+    assert.equal((await db.exec("SELECT path FROM sa_file_parts WHERE id=? AND path=?", parent.thread, attachment.path)).length, 1);
+  } finally { conn.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const done = await waitFor(parent, body => body.status.state === "idle" &&
+    body.messages.some(m => m.id === accepted), { timeout: 7500, interval: 60 });
+  assert.deepEqual(done.messages.filter(m => m.content?.endsWith("\n\nfixture return parked"))
+    .map(m => [m.id, m.silent, m.attachments]), [[accepted, true, [attachment]]]);
+  const childState = (await post("/threads/status", child)).body;
+  const toolResults = childState.messages.filter(m => m.role === "tool" && m.name === "transfer_complete");
+  assert.equal(toolResults.length, 2);
+  assert.equal(toolResults.at(-1).id, terminalToolId);
+  const file = await endpoint(parent, "/test/transfer?path=" + encodeURIComponent(attachment.path), owner);
+  assert.equal(file.status, 200);
+  assert.deepEqual(file.body.bytes, [253, 0, 9]);
+});
+
+test("explicit child completion does not copy files or queue a parent wake", async () => {
+  const parent = await make("transfer_parent");
+  const initial = await turn(parent, "transfer-explicit-start", body => body.children.length === 1 &&
+    hasText("transfer-dispatch:success")(body));
+  const child = { ...parent, thread: initial.children[0].reference };
+  await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
+  const snapshot = (await post("/threads/status", parent)).body;
+  assert.equal(snapshot.children[0].parentCommunication, "explicit");
+  assert(!snapshot.messages.some(m => m.silent && m.metadata?.subagent_id === child.thread));
+  const copies = await endpoint(parent, "/test/transfer?list=1", { token: "fixture-owner" });
+  assert.equal(copies.status, 200);
+  assert.deepEqual(copies.body, []);
+});
+
 test("accepted handler messages retain their IDs and are delivered once, in persisted order", async () => {
   const id = await make("handler_probe");
   const one = await post("/threads/message", { ...id, content: "ordered one" });

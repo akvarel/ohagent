@@ -1,3 +1,4 @@
+import { childResultPatch } from "./child-result-patch.mjs";
 import { childMessagePatch } from "./child-message-patch.mjs";
 import { nestedToolHooksPatch } from "./nested-tool-hooks-patch.mjs";
 import { handoffInputPatch } from "./handoff-input-patch.mjs";
@@ -471,6 +472,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = handoffInputPatch(part, source, replace);
     source = nestedToolHooksPatch(part, source, replace);
     source = childMessagePatch(part, source, replace);
+    source = childResultPatch(part, source, replace);
     source = immediateBootstrapPatch(part, source, replace);
     source = queuedClaimPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);

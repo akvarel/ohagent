@@ -6,7 +6,9 @@ import { fixtureProviderStream } from "./fixture-provider-stream";
 const sourcePath = "/transfer.bin";
 export const transferParent = defineAgent({ name: "transfer_parent", description: "Synthetic attachment sender",
   sideA: { handler: "transfer_sender", subagents: [{ agent: "transfer_child", as: "transfer", maxInstances: 1,
-    initUserMessageProperty: "task", initAttachmentsProperty: "files" }] }, sideB: { human: true } });
+    initUserMessageProperty: "task", initAttachmentsProperty: "files" },
+    { agent: "transfer_child", as: "transfer_explicit", maxInstances: 1, parentCommunication: "explicit",
+      initUserMessageProperty: "task", initAttachmentsProperty: "files" }] }, sideB: { human: true } });
 export const transferChild = defineAgent({ name: "transfer_child", description: "Synthetic attachment recipient",
   sideA: { prompt: "transfer_prompt", maxSteps: 2,
     sessionStop: { name: "transfer_complete", messageProperty: "summary", attachmentsProperty: "files" },
@@ -15,10 +17,15 @@ export const transferPrompt = definePrompt({ name: "transfer_prompt", toolDescri
   prompt: "Attachment fixture", model: "transfer_model", includeChat: true, tools: ["transfer_complete", "transfer_fail"] });
 async function generateTransfer(request: ProviderRequest): Promise<ProviderResponse> {
   const user = request.messages.filter(message => message.role === "user").at(-1);
-  const failed = JSON.stringify(user?.content ?? "").includes("transfer-failure");
+  const text = JSON.stringify(user?.content ?? "");
+  const failed = text.includes("transfer-failure");
+  const missingReturn = text.includes("transfer-return-missing");
+  const summary = text.includes("transfer-return-rollback") ? "fixture return rollback"
+    : text.includes("transfer-return-parked") ? "fixture return parked"
+      : missingReturn ? "fixture return missing" : failed ? "fixture failed" : "fixture complete";
   return { finishReason: "tool_calls", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
     content: null, toolCalls: [{ id: crypto.randomUUID(), name: failed ? "transfer_fail" : "transfer_complete",
-      arguments: { summary: failed ? "fixture failed" : "fixture complete", files: [sourcePath] } }] };
+      arguments: { summary, files: missingReturn ? [sourcePath, "/not-present.bin"] : [sourcePath] } }] };
 }
 export const transferModel = defineModel({ name: "transfer_model", model: "attachment-fixture", provider: () => ({
   name: "Fixture", specificationVersion: "1", generate: generateTransfer,
@@ -37,20 +44,23 @@ export const transferComplete = transferResult(9);
 export const transferFail = transferResult(8);
 
 export const transferSender = defineHandler({ description: "Send initial and later attachment copies", async execute(state, input) {
-  const first = input.content === "transfer-start";
+  const explicit = input.content === "transfer-explicit-start";
+  const first = input.content === "transfer-start" || explicit;
   const failingQueue = input.content === "transfer-rollback-request";
   const missingFile = input.content === "transfer-missing-request";
   const park = input.content === "transfer-park-request";
-  if (!first && input.content !== "transfer-next" && !failingQueue && !missingFile && !park) return;
+  const returnRequest = input.content === "transfer-return-rollback" || input.content === "transfer-return-missing" ||
+    input.content === "transfer-return-parked";
+  if (!first && input.content !== "transfer-next" && !failingQueue && !missingFile && !park && !returnRequest) return;
   const stage = first ? 1 : 2;
   await state.writeFile(sourcePath, Uint8Array.of(0, 255, stage).buffer, "application/octet-stream",
     { metadata: { origin: "parent", stage } });
   try {
-    const call = first ? await state.invokeTool("subagent_create", { agent: "transfer", name: "Attachment fixture",
+    const call = first ? await state.invokeTool("subagent_create", { agent: explicit ? "transfer_explicit" : "transfer", name: "Attachment fixture",
       arguments: { task: "transfer-success", files: [sourcePath] } })
       : await state.invokeTool("subagent_message", { agent: "transfer",
         message: failingQueue ? "transfer-queue-rollback"
-          : missingFile ? "transfer-missing-copy" : park ? "transfer-parked" : "transfer-failure",
+          : missingFile ? "transfer-missing-copy" : park ? "transfer-parked" : returnRequest ? input.content : "transfer-failure",
         attachments: missingFile ? [sourcePath, "/not-present.bin"] : [sourcePath] });
     await state.injectMessage({ role: "assistant", content: `transfer-dispatch:${call.status}` });
   } catch (error) {
