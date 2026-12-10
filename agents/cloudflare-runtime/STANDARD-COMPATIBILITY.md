@@ -99,9 +99,19 @@ Later `subagent_message` deliveries to an existing child use the same
 SQLite transaction. Both paths check the persisted parent registry and child
 linkage and both deletion fences. Workerd injects the missing file and queue
 failure, and in separate cases reopens rolled-back or already-committed
-storage before dispatch. This covers the tested referenced-file paths, not
-the blocking create-or-continue branch, inline-file materialization failures,
-crashes at earlier creation or hook boundaries, or external exactly-once effects.
+storage before dispatch.
+
+[Blocking create-or-continue](https://standardagentspec.org/0.2.0/specification/subagents/#33-blocking-and-create-or-continue)
+uses the same transaction when a singleton child already exists. In workerd
+an idle child retains its ID, history, display name and spawn-time arguments.
+A new mapped message, attachment-only message or JSON arguments reaches the
+same child and the caller receives the new session's result. Missing files
+and injected queue-write failures leave the prior history and files intact.
+A restart after commit but before dispatch delivers the original queued ID
+and local file once; an interrupted waiting parent is not replayed or shown
+a result it did not receive. This covers the tested idle-child referenced-file
+paths, not waiting on a child already running, inline materialization
+failures, earlier creation/hook crashes or external exactly-once effects.
 
 For implicit [completion/failure returns](https://standardagentspec.org/0.2.0/infrastructure/runtime/#82-child---parent),
 the runtime commits destination copies, the parent registry status update and

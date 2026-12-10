@@ -12,7 +12,9 @@ export const transferParent = defineAgent({ name: "transfer_parent", description
     { agent: "transfer_child", as: "transfer_attachments_only", maxInstances: 1, parentCommunication: "explicit",
       initAttachmentsProperty: "files" },
     { agent: "transfer_child", as: "transfer_blocking", maxInstances: 1, blocking: true, parentCommunication: "explicit",
-      initAttachmentsProperty: "files" }] }, sideB: { human: true } });
+      initAttachmentsProperty: "files" },
+    { agent: "transfer_child", as: "transfer_blocking_mapped", maxInstances: 1, blocking: true, parentCommunication: "explicit",
+      initUserMessageProperty: "task", initAttachmentsProperty: "files" }] }, sideB: { human: true } });
 export const transferChild = defineAgent({ name: "transfer_child", description: "Synthetic attachment recipient",
   sideA: { prompt: "transfer_prompt", maxSteps: 2,
     sessionStop: { name: "transfer_complete", messageProperty: "summary", attachmentsProperty: "files" },
@@ -26,7 +28,9 @@ async function generateTransfer(request: ProviderRequest): Promise<ProviderRespo
   const missingReturn = text.includes("transfer-return-missing");
   const summary = text.includes("transfer-return-rollback") ? "fixture return rollback"
     : text.includes("transfer-return-parked") ? "fixture return parked"
-      : missingReturn ? "fixture return missing" : failed ? "fixture failed" : "fixture complete";
+      : missingReturn ? "fixture return missing" : failed ? "fixture failed"
+        : text.includes("transfer-continuation-new") || text.includes("transfer-parked") ? "fixture continued"
+          : "fixture complete";
   return { finishReason: "tool_calls", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
     content: null, toolCalls: [{ id: crypto.randomUUID(), name: failed ? "transfer_fail" : "transfer_complete",
       arguments: { summary, files: missingReturn ? [sourcePath, "/not-present.bin"] : [sourcePath] } }] };
@@ -48,12 +52,29 @@ export const transferComplete = transferResult(9);
 export const transferFail = transferResult(8);
 
 export const transferSender = defineHandler({ description: "Send initial and later attachment copies", async execute(state, input) {
+  const continuation = input.content?.match(/^transfer-continue-(next|files-only|args-only|missing|rollback|park)$/)?.[1];
+  if (continuation) {
+    await state.writeFile(sourcePath, Uint8Array.of(0, 255, 2).buffer, "application/octet-stream",
+      { metadata: { origin: "parent", stage: 2 } });
+    const task = continuation === "rollback" ? "transfer-queue-rollback"
+      : continuation === "park" ? "transfer-parked"
+        : continuation === "args-only" || continuation === "files-only" ? undefined : "transfer-continuation-new";
+    const files = continuation === "args-only" ? undefined
+      : continuation === "missing" ? [sourcePath, "/not-present.bin"] : [sourcePath];
+    const call = await state.invokeTool("subagent_create", {
+      agent: "transfer_blocking_mapped", name: "Do not replace spawn metadata",
+      arguments: { task, files, note: "transfer-continuation-new" },
+    });
+    await state.injectMessage({ role: "assistant", content: `transfer-continuation:${call.status}:${call.result ?? call.error}` });
+    return;
+  }
   const explicit = input.content === "transfer-explicit-start";
   const initRollback = input.content === "transfer-init-rollback-request";
   const initMissing = input.content === "transfer-init-missing-request";
   const initPark = input.content === "transfer-init-park-request";
   const attachmentsOnly = input.content === "transfer-init-files-only";
-  const blocking = input.content === "transfer-init-blocking";
+  const mappedBlocking = input.content === "transfer-init-blocking-mapped";
+  const blocking = mappedBlocking || input.content === "transfer-init-blocking";
   const first = input.content === "transfer-start" || explicit || initRollback || initMissing || initPark ||
     attachmentsOnly || blocking;
   const failingQueue = input.content === "transfer-rollback-request";
@@ -69,7 +90,9 @@ export const transferSender = defineHandler({ description: "Send initial and lat
     const task = initRollback ? "transfer-init-queue-rollback" : initMissing ? "transfer-init-missing-copy"
       : initPark ? "transfer-init-parked" : "transfer-success";
     const call = first ? await state.invokeTool("subagent_create", {
-      agent: attachmentsOnly ? "transfer_attachments_only" : blocking ? "transfer_blocking" : explicit ? "transfer_explicit" : "transfer",
+      agent: attachmentsOnly ? "transfer_attachments_only"
+        : mappedBlocking ? "transfer_blocking_mapped" : blocking ? "transfer_blocking"
+          : explicit ? "transfer_explicit" : "transfer",
       name: "Attachment fixture",
       arguments: { ...(attachmentsOnly ? {} : { task }), files: initMissing ? [sourcePath, "/not-present.bin"] : [sourcePath] },
     })

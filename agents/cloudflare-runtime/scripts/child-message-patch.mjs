@@ -63,6 +63,29 @@ export function childMessagePatch(part, source, replace) {
             }
             child = created.thread;
             if (created.hasInput || relationship.blocking) {`);
+    source = replace(source, `                const content = relationship.initUserMessageProperty
+                    ? asText(validated.value[relationship.initUserMessageProperty])
+                    : asText(args.message ?? validated.value.message ?? '');
+                const attachments = declaredAttachments.length ? child.copyAttachmentsFrom(this.thread, declaredAttachments) : undefined;
+                if (content) {
+                    await child.queueMessage({ role: 'user', content, attachments });
+                }
+                await this.runtime.start(child, 'a');`, `                const mapped = relationship.initUserMessageProperty
+                    ? asText(validated.value[relationship.initUserMessageProperty])
+                    : asText(args.message ?? validated.value.message ?? '');
+                // A continuation is a new message, not a rewrite of spawn-time
+                // arguments. Keep attachment-only input even without text.
+                const content = mapped || (declaredAttachments.length ? '' : JSON.stringify(validated.value));
+                try {
+                    await child.queueParentMessage(this.thread, {
+                        role: 'user', content,
+                        metadata: { subagent_id: child.threadId, forwarded_from: this.thread.threadId },
+                    }, declaredAttachments, { trigger: false });
+                }
+                catch (error) {
+                    return { status: 'error', error: errorMessage(error) };
+                }
+                await this.runtime.start(child, 'a');`);
     return replace(source, `            // §8.1 also covers later messaging: the parent names a file, the child gets its own copy.
             const attachments = child.copyAttachmentsFrom(this.thread, asAttachmentList(args.attachments));
             await child.queueMessage({
