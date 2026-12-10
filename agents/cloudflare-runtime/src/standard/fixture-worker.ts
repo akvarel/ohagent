@@ -7,6 +7,7 @@ import { fixturePack } from "./fixture-pack";
 import { secondaryFixture } from "./secondary-fixture";
 
 let failedFirstWrite = false;
+let failedScopedQueue = false;
 
 const host = standardHost(new Map([
   ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
@@ -30,6 +31,10 @@ const host = standardHost(new Map([
       if (content === "Handoff: rollback") throw Error("Injected handoff transaction failure");
     },
     beforeFixtureQueueCommit(content) {
+      if (!failedScopedQueue && content === "scoped-task-rollback-fixture") {
+        failedScopedQueue = true;
+        throw Error("Injected scoped bootstrap queue write failure");
+      }
       if (content === "transfer-queue-rollback" || content === "transfer-init-queue-rollback") throw Error("Injected cross-thread queue write failure");
       if (content.endsWith("\n\nfixture return rollback")) throw Error("Injected return queue write failure");
     },
@@ -44,6 +49,9 @@ const host = standardHost(new Map([
     pauseFixtureChildResultAfterCommit(content, env) {
       if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes" &&
           content.endsWith("\n\nfixture return parked")) return new Promise<void>(() => {});
+    },
+    deferFixtureScopedKick(env) {
+      return (env as { FIXTURE_DEFER_SCOPED_KICK?: string }).FIXTURE_DEFER_SCOPED_KICK === "yes";
     },
     fixtureRecoveryAlarmMs(env) {
       if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes") return 3000;

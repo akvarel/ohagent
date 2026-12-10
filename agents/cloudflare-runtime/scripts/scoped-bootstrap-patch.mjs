@@ -1,5 +1,5 @@
 /** Standard 0.2.0 §5.2: reject an on-demand create before making a child
- * when declared required scoped inputs are missing. Discovery only; no POST. */
+ * when declared required scoped inputs are missing, then allow scoped launch. */
 export function scopedBootstrapPatch(part, source, replace) {
   if (part !== "runtime") return source;
   const create = `    async createChild(parent, owningSide, relationship, options) {
@@ -34,11 +34,64 @@ export function scopedBootstrapPatch(part, source, replace) {
         const record = this.store.create({
             agentId: this.registry.qualify(relationship.agent),`);
   source = replace(source, "runtimeOnlyEnv: scopedEnv,", "runtimeOnlyEnv: scoped,");
+  // Both ordinary creation and synchronous deferred acceptance share the
+  // child identity/registry constructor. Hook execution stays outside it.
+  source = replace(source, create + '\n        const { env, scoped } = this.childEnvironment(parent, relationship, childAgent);',
+    create.replace("async createChild(parent, owningSide, relationship, options)",
+        "createChildRecord(parent, owningSide, relationship, options, values)") + `
+        const { env, scoped } = this.childEnvironment(parent, relationship, childAgent);
+        if (values) Object.assign(env, values);`);
+  source = replace(source, `        parent.data.children.push(entry);
+        parent.save();
+        this.notify({ type: 'subagent', threadId: parent.threadId, reference: entry.reference, relationship: entry.relationship, name: entry.name, status: entry.status });`, `        parent.data.children.push(entry);
+        this.store.save(parent.data);
+        return { record, entry, childAgent };
+    }
+    completeScopedChild(parentData, pending, launch, values) {
+        const parentAgent = this.registry.agents.get(parentData.agent_id);
+        if (!parentAgent || parentData.status.state === 'running' || this.isBusy(parentData.id)) return null;
+        const config = pending.side === 'a' ? parentAgent.sideA : parentAgent.sideB;
+        const relationship = (config.subagents ?? []).find(r => !r.hidden &&
+            (r.as ?? unqualify(r.agent)) === pending.relationship &&
+            relationshipEnabled(r, flag => parentData.env[flag] ?? this.instanceEnv(flag)));
+        if (!relationship || relationship.blocking || relationship.immediate || relationship.initAttachmentsProperty || relationship.initAgentNameProperty ||
+            this.registry.qualify(relationship.agent) !== launch.agent ||
+            (relationship.maxInstances !== undefined && parentData.children.filter(c => c.relationship === pending.relationship).length >= relationship.maxInstances))
+            return null;
+        const childAgent = this.registry.agents.get(relationship.agent);
+        if (!childAgent?.sideA?.prompt ||
+            [childAgent.sideA, childAgent.sideB].some(side => side?.subagents?.some(r => r.immediate))) return null;
+        // Don't skip hooks whose original execution cannot be checkpointed by
+        // this bounded boot path. Recheck on completion, not just issuance.
+        if (resolveHooks(this.registry, parentAgent, config.prompt ?? null, 'after_subagent_created',
+            flag => parentData.env[flag] ?? parentAgent.env?.[flag] ?? this.instanceEnv(flag)).length)
+            return null;
+        const parent = { data: parentData, agent: parentAgent, userId: parentData.user_id, threadId: parentData.id };
+        const missing = this.missingChildScopedVariables(parent, relationship, childAgent);
+        if (JSON.stringify(missing) !== JSON.stringify(pending.missing)) return null;
+        const { record } = this.createChildRecord(parent, pending.side, relationship, launch, values);
+        this.store.saveQueue(record.id, [{
+            kind: 'message', id: newId(), role: 'user', side: 'a', content: launch.content,
+            attachments: [], silent: false, createdAt: nowUs(),
+            metadata: { subagent_id: record.id, forwarded_from: parentData.id },
+        }]);
+        return record.id;
+    }
+    async createChild(parent, owningSide, relationship, options) {
+        const { record, entry, childAgent } = this.createChildRecord(parent, owningSide, relationship, options);
+        this.notify({ type: 'subagent', threadId: parent.threadId, reference: entry.reference, relationship: entry.relationship, name: entry.name, status: entry.status });`);
   source = replace(source, "            let created;\n            try {\n                created = await this.runtime.createChild", `            const missing = this.runtime.missingChildScopedVariables(this.thread, relationship, childAgent);
             if (missing.length) {
                 if (this.abort.signal.aborted) return { status: 'error', error: 'Child creation stopped' };
+                const content = relationship.initUserMessageProperty
+                    ? asText(validated.value[relationship.initUserMessageProperty])
+                    : typeof args.message === 'string' ? args.message : '';
+                const launch = modelCall && content && !relationship.blocking && !relationship.immediate &&
+                    !relationship.initAttachmentsProperty && !relationship.initAgentNameProperty && !declaredAttachments.length
+                    ? { name: instanceName, args: validated.value, content,
+                        agent: this.runtime.registry.qualify(relationship.agent) } : undefined;
                 const requestId = this.thread.store.requestScopedBootstrap(
-                    this.thread.threadId, this.thread.data.agent_id, side, label, missing);
+                    this.thread.threadId, this.thread.data.agent_id, side, label, missing, launch);
                 if (!requestId)
                     return { status: 'error', error: 'Cannot open a scoped variable request' };
                 return { status: 'error', error: 'subagent_env_required: required scoped variables are missing',
@@ -59,4 +112,12 @@ export function scopedBootstrapPatch(part, source, replace) {
                 this.thread.store.readScopedBootstrap(this.thread.threadId, requestId)
                 ? { error_code: 'subagent_env_required', error_data: { requestId } } : {}) },`);
   return source;
+}
+
+export function scopedBootstrapDeclarations(part, source, replace) {
+  if (part !== "runtime") return source;
+  return replace(source, "    threadFor(record: ThreadRecord): Thread;",
+    `    threadFor(record: ThreadRecord): Thread;
+    completeScopedChild(parent: ThreadRecord, pending: import("../store.js").ScopedBootstrapRequest,
+        launch: import("../store.js").DeferredScopedLaunch, values: Record<string, string>): string | null;`);
 }

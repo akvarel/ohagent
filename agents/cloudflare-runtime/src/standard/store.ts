@@ -4,15 +4,27 @@ import type { Message, ScheduledEffect } from "@standardagents/spec";
 import type { CreateThreadInput, QueueEntry, QueuedMessage, QueuedTool, ThreadRecord } from "./.engine/store.js";
 import { SqliteThreadFiles } from "./files";
 
-type ScopedBootstrapRequest = {
+export type DeferredScopedLaunch = {
+  agent: string;
+  name: string;
+  args: Record<string, unknown>;
+  content: string;
+};
+export type ScopedBootstrapRequest = {
   id: string;
   parentAgent: string;
   side: "a" | "b";
   relationship: string;
   missing: string[];
   expiresAt: number;
+  sealedLaunch?: string;
+  childThreadId?: string;
 };
 const scopedBootstrapKind = "scoped_bootstrap_requests";
+function scopedLaunchAad(parent: string, request: ScopedBootstrapRequest) {
+  return ["deferred-scoped-launch-v1", parent, request.id, request.parentAgent, request.side,
+    request.relationship, request.expiresAt, request.missing];
+}
 
 export class SqliteThreadStore {
   readonly sql;
@@ -61,7 +73,7 @@ export class SqliteThreadStore {
     });
   }
   requestScopedBootstrap(parent: string, parentAgent: string, side: "a" | "b",
-    relationship: string, missing: string[]) {
+    relationship: string, missing: string[], launch?: DeferredScopedLaunch) {
     if (!missing.length || missing.length > 64 || missing.some(name => !name.length || name.length > 256)) return null;
     return this.storage.transactionSync(() => {
       const row = this.load(parent);
@@ -71,9 +83,13 @@ export class SqliteThreadStore {
         .filter(request => request.expiresAt > now && request.parentAgent === parentAgent);
       if (pending.length >= 16) return null;
       const id = crypto.randomUUID();
-      this.put(parent, scopedBootstrapKind, [...pending, {
-        id, parentAgent, side, relationship, missing, expiresAt: now + 5 * 60_000,
-      }]);
+      const request: ScopedBootstrapRequest = { id, parentAgent, side, relationship, missing, expiresAt: now + 5 * 60_000 };
+      if (launch) {
+        const payload = JSON.stringify(launch);
+        if (Buffer.byteLength(payload, "utf8") <= 16_384)
+          request.sealedLaunch = this.#seal(scopedLaunchAad(parent, request), payload);
+      }
+      this.put(parent, scopedBootstrapKind, [...pending, request]);
       return id;
     });
   }
@@ -82,6 +98,26 @@ export class SqliteThreadStore {
     if (!row || row.terminated !== null || this.deletionRoot(parent)) return null;
     return this.get<ScopedBootstrapRequest[]>(parent, scopedBootstrapKind, []).find(request =>
       request.id === id && request.parentAgent === row.agent_id && request.expiresAt > Date.now()) ?? null;
+  }
+  completeScopedBootstrap(parent: string, id: string, caller: string, values: Record<string, string>,
+    create: (record: ThreadRecord, request: ScopedBootstrapRequest, launch: DeferredScopedLaunch) => string | null) {
+    return this.storage.transactionSync(() => {
+      const row = this.load(parent);
+      const request = this.readScopedBootstrap(parent, id);
+      if (!row || row.user_id !== caller || !request) return { status: "unavailable" } as const;
+      if (request.childThreadId) return { status: "completed" } as const;
+      if (!request.sealedLaunch) return { status: "unsupported" } as const;
+      if (Object.keys(values).length !== request.missing.length ||
+          request.missing.some(name => !Object.hasOwn(values, name))) return { status: "invalid" } as const;
+      const launch = JSON.parse(this.#open(scopedLaunchAad(parent, request), request.sealedLaunch)) as DeferredScopedLaunch;
+      const childThreadId = create(row, request, launch);
+      if (!childThreadId) return { status: "stale" } as const;
+      const { sealedLaunch: _, ...receipt } = request;
+      const requests = this.get<ScopedBootstrapRequest[]>(parent, scopedBootstrapKind, []);
+      this.put(parent, scopedBootstrapKind, requests.map(item => item.id === id
+        ? { ...receipt, childThreadId, missing: [] } : item));
+      return { status: "accepted", childThreadId, parent: row } as const;
+    });
   }
   create(input: CreateThreadInput): ThreadRecord {
     if (input.parentId && this.deletionRoot(input.parentId)) throw Error("Parent thread is being deleted");
@@ -97,27 +133,31 @@ export class SqliteThreadStore {
     this.save(record);
     return record;
   }
+  #seal(aad: unknown, value: string) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
+    cipher.setAAD(Buffer.from(JSON.stringify(aad)));
+    return Buffer.concat([iv, cipher.update(value, "utf8"), cipher.final(), cipher.getAuthTag()]).toString("base64");
+  }
+  #open(aad: unknown, ciphertext: string) {
+    const input = Buffer.from(ciphertext, "base64");
+    if (input.length < 28) throw Error("Invalid encrypted thread value");
+    const decipher = createDecipheriv("aes-256-gcm", this.key, input.subarray(0, 12));
+    decipher.setAAD(Buffer.from(JSON.stringify(aad)));
+    decipher.setAuthTag(input.subarray(-16));
+    return Buffer.concat([decipher.update(input.subarray(12, -16)), decipher.final()]).toString("utf8");
+  }
   save(record: ThreadRecord) {
-    const env = Object.fromEntries(Object.entries(record.env).map(([name, value]) => {
-      const iv = randomBytes(12);
-      const cipher = createCipheriv("aes-256-gcm", this.key, iv);
-      cipher.setAAD(Buffer.from(JSON.stringify([record.id, name])));
-      const payload = Buffer.concat([iv, cipher.update(value, "utf8"), cipher.final(), cipher.getAuthTag()]);
-      return [name, payload.toString("base64")];
-    }));
+    // Keep the existing thread-env AAD format for stored threads.
+    const env = Object.fromEntries(Object.entries(record.env).map(([name, value]) =>
+      [name, this.#seal([record.id, name], value)]));
     this.put(record.id, "thread", { ...record, env });
   }
   load(id: string): ThreadRecord | null {
     const record = this.get<ThreadRecord | null>(id, "thread", null);
     if (!record) return null;
-    record.env = Object.fromEntries(Object.entries(record.env).map(([name, value]) => {
-      const input = Buffer.from(value, "base64");
-      if (input.length < 28) throw Error("Invalid encrypted thread environment");
-      const decipher = createDecipheriv("aes-256-gcm", this.key, input.subarray(0, 12));
-      decipher.setAAD(Buffer.from(JSON.stringify([id, name])));
-      decipher.setAuthTag(input.subarray(-16));
-      return [name, Buffer.concat([decipher.update(input.subarray(12, -16)), decipher.final()]).toString("utf8")];
-    }));
+    record.env = Object.fromEntries(Object.entries(record.env).map(([name, value]) =>
+      [name, this.#open([id, name], value)]));
     return record;
   }
   list(): ThreadRecord[] {
@@ -205,6 +245,10 @@ export class SqliteThreadStore {
       const authority = this.load(record.id);
       if (!authority || authority.terminated !== null || authority.agent_id !== record.agent_id) return false;
       this.save({ ...authority, agent_id: agentId, arguments: args });
+      // A round trip through another owner must not revive authority to
+      // complete an invocation proposed before the handoff.
+      if (this.get<ScopedBootstrapRequest[]>(record.id, scopedBootstrapKind, []).length)
+        this.put(record.id, scopedBootstrapKind, []);
       if (input) {
         this.saveQueue(record.id, [...this.loadQueue(record.id), input]);
         this.beforeFixtureHandoffCommit?.(input.content);

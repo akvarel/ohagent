@@ -1,4 +1,4 @@
-import { scopedBootstrapPatch } from "./scoped-bootstrap-patch.mjs";
+import { scopedBootstrapDeclarations, scopedBootstrapPatch } from "./scoped-bootstrap-patch.mjs";
 import { childResultPatch } from "./child-result-patch.mjs";
 import { childMessagePatch } from "./child-message-patch.mjs";
 import { nestedToolHooksPatch } from "./nested-tool-hooks-patch.mjs";
@@ -488,6 +488,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     declaration = replace(declaration, "role: 'user' | 'assistant';", "role: 'user' | 'assistant' | 'system';");
     declaration = replace(declaration, "    args: Record<string, unknown>;", "    args: Record<string, unknown>;\n    namespace?: string;");
   }
+  declaration = scopedBootstrapDeclarations(part, declaration, replace);
   await writeFile(new URL(part + ".d.ts", out), stopDeclarations(part, streamDeclarations(part, declaration, replace), replace));
 }
 await copyFile(join(dist, "..", "LICENSE"), new URL("UPSTREAM-LICENSE", out));

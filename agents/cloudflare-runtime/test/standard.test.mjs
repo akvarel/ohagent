@@ -10,7 +10,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
 let mf, dir, num = 0;
-async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff) {
+async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff, deferScopedKick = false) {
   const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
   assert(wasm, "Wasm must be statically bundled");
   return new Miniflare({
@@ -24,7 +24,8 @@ async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shor
       bindings: { STANDARD_STORAGE_KEY: "ab".repeat(32),
         FIXTURE_PAUSE_HANDLER_CLAIM: pauseHandlerClaim ? "yes" : "no",
         FIXTURE_PAUSE_HANDOFF: pauseHandoff ? "yes" : "no",
-        FIXTURE_SHORT_WATCHDOG: shortWatchdog ? "yes" : "no" },
+        FIXTURE_SHORT_WATCHDOG: shortWatchdog ? "yes" : "no",
+        FIXTURE_DEFER_SCOPED_KICK: deferScopedKick ? "yes" : "no" },
     }),
     resourcePersistencePath: root,
     unsafeInspectDurableObjects: shortWatchdog,
@@ -2630,7 +2631,8 @@ test("missing required scoped child variables return an authorized names-only re
   assert.equal((await managed(path, "fixture-other", "GET", undefined,
     { "x-fixture-tree": "foreign", "x-fixture-tenant": "tenant-2" })).status, 403);
   assert.equal((await managed("/threads/" + root + "/variables/bad-id")).status, 404);
-  assert.equal((await managed(path, "fixture-owner", "POST", { FIXTURE_SCOPED_A: "not-accepted" })).status, 405);
+  assert.equal((await managed(path, "fixture-owner", "POST", { FIXTURE_SCOPED_A: "not-accepted" })).status, 400);
+  assert.equal((await managed(path, "fixture-owner", "PUT")).status, 405);
   const read = await mf.dispatchFetch("http://runtime/standard" + path, { headers: { authorization: "Bearer fixture-owner" } });
   assert.equal(read.headers.get("cache-control"), "no-store");
   assert.deepEqual((await managed("/threads?agent_id=" + encodeURIComponent("ohagent-standard-fixture/scoped_bootstrap_child"))).body.threads, []);
@@ -2680,5 +2682,117 @@ test("expired required scoped child variable requests close without booting a ch
   const expired = JSON.stringify([{ ...request, expiresAt: Date.now() - 1 }]);
   await db.exec("UPDATE sa_documents SET payload=? WHERE id=? AND kind=?", expired, root, kind);
   assert.equal((await managed(path)).status, 404);
+  assert.equal((await managed(path, "fixture-owner", "POST", { values: { FIXTURE_SCOPED_A: "expired-value" } })).status, 404);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+});
+
+test("scoped bootstrap completion commits one child using its original invocation, even after restart", async () => {
+  const root = await scopedBootstrapParent();
+  const result = await scopedBootstrapTurn(root, "spawn");
+  const { requestId } = result.metadata.error_data;
+  const path = "/threads/" + root + "/variables/" + requestId;
+  const values = { FIXTURE_SCOPED_A: "scoped-post-fixture-a-" + randomUUID(),
+    FIXTURE_SCOPED_Z: "scoped-post-fixture-z-" + randomUUID() };
+  const submit = (body = { values }, token = "fixture-owner") => managed(path, token, "POST", body);
+  assert.equal((await submit({ values }, "fixture-visitor")).status, 403);
+  assert.equal((await submit({ values }, "fixture-admin")).status, 403);
+  assert.equal((await submit({ values: { ...values, EXTRA: "not-granted" } })).status, 400);
+  assert.equal((await submit({ values, args: { task: "client-replacement" } })).status, 400);
+  assert.equal((await submit({ values: { ...values, FIXTURE_SCOPED_A: "" } })).status, 400);
+  const duplicate = await mf.dispatchFetch("http://runtime/standard" + path, { method: "POST",
+    headers: { authorization: "Bearer fixture-owner" },
+    body: '{"values":{"FIXTURE_SCOPED_A":"a","FIXTURE_SCOPED_A":"b","FIXTURE_SCOPED_Z":"z"}}' });
+  assert.equal(duplicate.status, 400);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+  await mf.dispose();
+  mf = await start(dir);
+  const outcomes = await Promise.all([submit(), submit()]);
+  assert.deepEqual(outcomes.map(x => x.status).sort(), [202, 409]);
+  const child = outcomes.find(x => x.status === 202).body.childThreadId;
+  assert.match(child, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(await managed(path), { status: 200, body: { childThreadId: child, missing: [] } });
+  const resultPath = "/threads/" + child + "/messages";
+  let rows = [];
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    const found = await managed(resultPath);
+    assert.equal(found.status, 200);
+    rows = found.body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert.deepEqual(rows.filter(m => m.role === "user").map(m => m.content), ["scoped-task-original"]);
+  assert.deepEqual(rows.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+
+  await mf.dispose();
+  const sqlite = (await readdir(dir, { recursive: true })).filter(file => /\.sqlite(?:-wal)?$/.test(file));
+  assert(sqlite.length);
+  for (const file of sqlite) {
+    const bytes = await readFile(join(dir, file));
+    for (const value of Object.values(values)) assert(!bytes.includes(Buffer.from(value)));
+  }
+  mf = await start(dir);
+  assert.deepEqual(await managed(path), { status: 200, body: { childThreadId: child, missing: [] } });
+  assert.equal((await submit({ values: { ...values, FIXTURE_SCOPED_A: "different" } })).status, 409);
+  const persisted = await managed("/threads/" + root + "/test/immediate-object");
+  assert.deepEqual(persisted.body.children.map(entry => [entry.id, entry.name, entry.arguments]),
+    [[child, "Fixture scoped worker", { task: "scoped-task-original" }]]);
+  const parentMessages = await managed("/threads/" + root + "/messages");
+  assert(!JSON.stringify(parentMessages.body).includes(values.FIXTURE_SCOPED_A));
+  assert(!JSON.stringify(parentMessages.body).includes(values.FIXTURE_SCOPED_Z));
+});
+
+test("scoped bootstrap rolls back failed acceptance and workerd starts its committed input after restart", { timeout: 14000 }, async () => {
+  const root = await scopedBootstrapParent();
+  const result = await scopedBootstrapTurn(root, "rollback");
+  const { requestId } = result.metadata.error_data;
+  const path = "/threads/" + root + "/variables/" + requestId;
+  const values = { FIXTURE_SCOPED_A: "recovery-fixture-a", FIXTURE_SCOPED_Z: "recovery-fixture-z" };
+  const submit = () => managed(path, "fixture-owner", "POST", { values });
+  // Enter a fresh object with a fixture gate before dispatch. The
+  // production path still arms a real alarm before the commit.
+  await mf.dispose();
+  mf = await start(dir, false, false, true, true);
+  assert.equal((await submit()).status, 500);
+  assert.deepEqual((await managed(path)).body, { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] });
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+  const accepted = await submit();
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const child = accepted.body.childThreadId;
+  assert.equal((await managed("/threads/" + child + "/messages")).body.total, 0);
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const queued = (await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child))
+    .flatMap(row => JSON.parse(row.payload));
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].content, "scoped-task-rollback-fixture");
+  assert.equal(queued[0].metadata.forwarded_from, root);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const resultPath = "/threads/" + child + "/messages";
+  let rows = [];
+  for (let until = Date.now() + 6500; Date.now() < until; await sleep(20)) {
+    const found = await managed(resultPath);
+    assert.equal(found.status, 200);
+    rows = found.body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert.deepEqual(rows.filter(m => m.role === "user").map(m => [m.id, m.content]),
+    [[queued[0].id, "scoped-task-rollback-fixture"]]);
+  assert.deepEqual(rows.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+  assert.deepEqual((await managed(path)).body, { missing: [], childThreadId: child });
+  assert.equal((await submit()).status, 409);
+});
+
+test("scoped bootstrap reports blocked missing inputs without bypassing unsupported blocking creation", async () => {
+  const root = await scopedBootstrapParent();
+  const result = await scopedBootstrapTurn(root, "blocking");
+  assert.equal(result.metadata.error_code, "subagent_env_required");
+  const path = "/threads/" + root + "/variables/" + result.metadata.error_data.requestId;
+  assert.deepEqual((await managed(path)).body, { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] });
+  const denied = await managed(path, "fixture-owner", "POST", {
+    values: { FIXTURE_SCOPED_A: "not-stored-a", FIXTURE_SCOPED_Z: "not-stored-z" },
+  });
+  assert.equal(denied.status, 409);
+  assert.equal(denied.body.error.code, "variable_request_unsupported");
   assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
 });

@@ -34,6 +34,7 @@ export interface StandardEndpointIngress {
   pauseFixtureChildResultAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
   pauseFixtureHandoffAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
   fixtureRecoveryAlarmMs?(env: StandardEnv): number | undefined;
+  deferFixtureScopedKick?(env: StandardEnv): boolean;
   failFixtureDeletionAfterFence?(req: Request): boolean;
   // These callbacks are a trusted application boundary. The location must
   // come from an application-owned directory, not an unverified tenant header.
@@ -55,6 +56,9 @@ const create = base.extend({ package: z.string().min(1).max(200), agent: id }).s
 const access = base.extend({ thread: z.uuid() }).strict();
 const inbound = access.extend({ content: z.string().min(1).max(8192) }).strict();
 const isClientVariables = (path: readonly string[]) => path[0] === "variables";
+const scopedValues = z.strictObject({
+  values: z.record(z.string().min(1).max(256), z.string().min(1).max(8192)),
+});
 const isClientStop = (path: readonly string[]) => path.length === 1 && path[0] === "stop";
 async function hasBodyBytes(req: Request) {
   const reader = req.body?.getReader();
@@ -464,13 +468,54 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           const requestId = parsed.path[1];
           if (parsed.path.length !== 2 || !z.uuid().safeParse(requestId).success)
             return endpointError(404, "variable_request_not_found", "Variable request not found");
-          // Keep this prefix reserved in the fixture; no packed endpoint
-          // can intercept credentials sent to an unimplemented write route.
-          if (req.method !== "GET")
-            return endpointError(405, "method_not_allowed", "Scoped variable submission is not enabled");
           const pending = this.#store.readScopedBootstrap(threadId, requestId!);
+          const headers = { "Cache-Control": "no-store" };
+          if (req.method === "GET") {
+            if (!pending) return endpointError(404, "variable_request_not_found", "Variable request not found");
+            return Response.json({ missing: pending.missing,
+              ...(pending.childThreadId && { childThreadId: pending.childThreadId }) }, { headers });
+          }
+          if (req.method !== "POST")
+            return endpointError(405, "method_not_allowed", "Scoped variable submission requires POST");
+          // Viewing a thread (including as fixture admin) is not sufficient
+          // to install credentials for one of its child instances.
+          const caller = auth.caller!.id;
+          if (record.user_id !== caller)
+            return endpointError(403, "forbidden", "Only the parent thread owner can submit values");
           if (!pending) return endpointError(404, "variable_request_not_found", "Variable request not found");
-          return Response.json({ missing: pending.missing }, { headers: { "Cache-Control": "no-store" } });
+          if (pending.childThreadId)
+            return endpointError(409, "variable_request_completed", "Variable request was already completed");
+          const { values } = parse(scopedValues, await readJson(req, 48_000, true));
+          this.#runtime ??= this.#createRuntime(catalog, packageId);
+          const runtime = this.#runtime;
+          const accepted = await this.ctx.blockConcurrencyWhile(async () => {
+            try {
+              if (await this.ctx.storage.getAlarm() === null) await this.#armRecovery();
+              // Authorization, child and queue, and the one-use receipt share
+              // one SQLite transaction. No package code is run.
+              const outcome = this.#store.completeScopedBootstrap(threadId, requestId!, caller, values,
+                (parent, request, launch) => this.#namespace.run(parseQualifiedName(parent.agent_id)[0] ?? packageId,
+                  () => runtime.completeScopedChild(parent, request, launch, values)));
+              if (outcome.status === "accepted")
+                runtime.threadFor(outcome.parent).data.children = outcome.parent.children;
+              return outcome;
+            } catch {
+              // Don't expose request values in diagnostics or reset the object
+              // by rejecting blockConcurrencyWhile after a rolled-back write.
+              return { status: "failed" } as const;
+            }
+          });
+          switch (accepted.status) {
+            case "unavailable": return endpointError(404, "variable_request_not_found", "Variable request not found");
+            case "invalid": return endpointError(400, "invalid_variable_names", "Submit exactly the requested variable names");
+            case "unsupported": return endpointError(409, "variable_request_unsupported", "Deferred launch is not supported for this request");
+            case "stale": return endpointError(409, "variable_request_changed", "Deferred launch is currently unavailable");
+            case "completed": return endpointError(409, "variable_request_completed", "Variable request was already completed");
+            case "failed": return endpointError(500, "variable_request_failed", "Deferred launch could not be accepted");
+            case "accepted":
+              if (!ingress?.deferFixtureScopedKick?.(this.env)) this.#kick();
+              return Response.json({ childThreadId: accepted.childThreadId }, { status: 202, headers });
+          }
         }
         this.#runtime ??= this.#createRuntime(catalog, packageId);
         const live = this.#runtime.threadFor(record);

@@ -7,6 +7,8 @@ export const scopedParent = defineAgent({ name: "scoped_bootstrap_parent", descr
   sideA: { prompt: "scoped_bootstrap_parent_prompt", stopOnResponse: true, subagents: [
     { agent: "scoped_bootstrap_child", as: "worker", scopedEnv: ["FIXTURE_SCOPED_Z", "FIXTURE_SCOPED_A"],
       parentCommunication: "explicit", initUserMessageProperty: "task" },
+    { agent: "scoped_bootstrap_child", as: "waiting_worker", scopedEnv: ["FIXTURE_SCOPED_Z", "FIXTURE_SCOPED_A"],
+      blocking: true, parentCommunication: "explicit", initUserMessageProperty: "task" },
   ] }, sideB: { human: true } });
 export const scopedChild = defineAgent({ name: "scoped_bootstrap_child", description: "Synthetic child needing scoped variables",
   sideA: { prompt: "scoped_bootstrap_child_prompt", stopOnResponse: true }, sideB: { human: true } });
@@ -29,8 +31,9 @@ export const scopedModel = defineModel({ name: "scoped_bootstrap_model", model: 
     if (req.messages[0]?.content === "fixture scoped request") {
       if (last?.role !== "tool")
         return { finishReason: "tool_calls", usage, content: null, toolCalls: [{
-          id: "fixture-create-scoped", name: "subagent_create", arguments: { agent: "worker", name: "Fixture scoped worker",
-            arguments: last?.content === "missing-arguments" ? {} : { task: "scoped-task-original" } },
+          id: "fixture-create-scoped", name: "subagent_create", arguments: { agent: last?.content === "blocking" ? "waiting_worker" : "worker", name: "Fixture scoped worker",
+            arguments: last?.content === "missing-arguments" ? {} : { task: last?.content === "rollback"
+              ? "scoped-task-rollback-fixture" : "scoped-task-original" } },
         }] };
       return { finishReason: "stop", usage, content: "fixture scoped parent finished" };
     }
@@ -38,7 +41,8 @@ export const scopedModel = defineModel({ name: "scoped_bootstrap_model", model: 
       .map(name => context?.state?.env(name)));
     const rendered = JSON.stringify(req.messages);
     const valid = values.every(value => value && !rendered.includes(value)) &&
-      values[2] === "fixture-bootstrap-default-value" && last?.content === "scoped-task-original";
+      values[2] === "fixture-bootstrap-default-value" &&
+      (last?.content === "scoped-task-original" || last?.content === "scoped-task-rollback-fixture");
     return { finishReason: "stop", usage, content: valid ? "fixture scoped child verified" : "fixture scoped child invalid" };
   }
   return { name: "Fixture", specificationVersion: "1", generate,
