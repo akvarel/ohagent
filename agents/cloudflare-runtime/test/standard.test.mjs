@@ -801,6 +801,97 @@ test("workerd recovers a blocking continuation after commit without rerunning th
     ["transfer-success", "transfer-parked", "transfer-continuation-new"]);
 });
 
+async function gatedBlockingContinuation() {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const initial = await turn(parent, "transfer-init-blocking-mapped", hasText("transfer-dispatch:success"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  async function gate(phase, method) {
+    const result = await endpoint(child, "/test/transfer-gate?gate=" + phase, { ...owner, method });
+    assert.equal(result.status, 200);
+    return result.body.started;
+  }
+  async function waitGate(phase) {
+    const until = Date.now() + 2500;
+    while (!await gate(phase)) {
+      if (Date.now() >= until) assert.fail("Gate not entered: " + phase);
+      await sleep(20);
+    }
+  }
+  assert.equal((await post("/threads/message", { ...parent, content: "transfer-continue-busy" })).status, 202);
+  await waitGate("prior");
+  const name = JSON.stringify([parent.tenant, parent.tree]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  let input;
+  const until = Date.now() + 2500;
+  while (!input && Date.now() < until) {
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child.thread);
+    input = JSON.parse(row?.payload ?? "[]").find(q => q.content === "transfer-work-continued");
+    if (!input) await sleep(20);
+  }
+  assert(input, "continuation was accepted durably while the first child run was busy");
+  assert.equal(input.metadata.forwarded_from, parent.thread);
+  assert.equal(input.attachments.length, 1);
+  assert(!(await post("/threads/status", child)).body.messages.some(m => m.id === input.id));
+  return { parent, child, input, gate, waitGate };
+}
+
+test("blocking continuation waits for its own input after an already-running child closes in workerd", { timeout: 25000 }, async () => {
+  const { parent, child, input, gate, waitGate } = await gatedBlockingContinuation();
+  await gate("prior", "POST");
+  await waitGate("continued");
+  try {
+    const waiting = (await post("/threads/status", parent)).body;
+    assert.equal(waiting.status.state, "running");
+    assert(!hasText("transfer-continuation:")(waiting), "the previous session must not resolve the waiting call");
+  } finally { await gate("continued", "POST"); }
+
+  const result = await waitFor(parent, body => body.status.state === "idle" &&
+    hasText("transfer-continuation:success:fixture new busy result")(body));
+  assert.deepEqual(result.children.map(c => c.reference), [child.thread]);
+  const settledChild = (await post("/threads/status", child)).body;
+  assert.deepEqual(settledChild.messages.filter(m => m.content === input.content).map(m => [m.id, m.attachments]),
+    [[input.id, input.attachments]]);
+  assert.equal(settledChild.messages.filter(m => m.role === "tool" && m.name === "transfer_complete").length, 3);
+  const local = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(input.attachments[0].path),
+    { token: "fixture-owner" });
+  assert.equal(local.status, 200);
+  assert.deepEqual(local.body.bytes, [0, 255, 2]);
+});
+
+test("stopping the waiting parent does not delete the accepted busy-child input in workerd", { timeout: 25000 }, async () => {
+  const { parent, child, input, gate, waitGate } = await gatedBlockingContinuation();
+  try {
+    assert.equal((await endpoint(parent, "/stop", { token: "fixture-owner", method: "POST" })).status, 200);
+    const stopped = await waitFor(parent, body => body.status.reason === "aborted_by_user");
+    assert.equal(stopped.messages.find(m => m.content === "transfer-continue-busy")?.metadata.handler_outcome, "aborted");
+    assert(!hasText("transfer-continuation:")(stopped));
+  } finally { await gate("prior", "POST"); }
+
+  await waitGate("continued");
+  await gate("continued", "POST");
+  const delivered = await waitFor(child, body => body.status.state === "idle" &&
+    body.messages.some(m => m.id === input.id));
+  assert.deepEqual(delivered.messages.filter(m => m.content === input.content).map(m => [m.id, m.attachments]),
+    [[input.id, input.attachments]]);
+  assert(!hasText("transfer-continuation:")((await post("/threads/status", parent)).body));
+  const next = await turn(parent, "transfer-continue-next", hasText("transfer-continuation:success:fixture continued"));
+  assert.deepEqual(next.children.map(c => c.reference), [child.thread]);
+});
+
+test("terminating a busy child releases its blocked parent without borrowing a previous result in workerd", { timeout: 25000 }, async () => {
+  const { parent, child, input } = await gatedBlockingContinuation();
+  assert.equal((await post("/threads/terminate", child)).status, 200);
+  const closed = await waitFor(parent, body => body.status.state === "idle" &&
+    hasText("transfer-continuation:error:Child thread no longer available")(body));
+  assert(!hasText("transfer-continuation:success")(closed));
+  const target = (await post("/threads/status", child)).body;
+  assert(target.terminated);
+  assert(!target.messages.some(m => m.id === input.id));
+});
+
 test("later subagent attachment copies roll back with a failed queue write in workerd", async () => {
   const parent = await make("transfer_parent");
   const owner = { token: "fixture-owner" };

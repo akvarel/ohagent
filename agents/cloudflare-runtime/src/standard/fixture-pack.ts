@@ -16,7 +16,7 @@ import { snapshotAgent, snapshotFilter, snapshotModel, snapshotPrefilter, snapsh
 import { focusedAgent, perspectiveA, perspectiveATool, perspectiveB, perspectiveBTool, perspectiveFocused,
   perspectivesAgent, perspectivesHistory,
   perspectivesModel } from "./fixture-perspectives";
-import { removeTransferSource, transferChild, transferComplete, transferFail, transferFile, transferModel, transferParent,
+import { removeTransferSource, transferChild, transferComplete, transferFail, transferFile, transferGate, transferModel, transferParent,
   transferPrompt, transferSender } from "./fixture-attachments";
 import type { ProviderRequest, ProviderResponse, ProviderStreamChunk, DecisionProviderFactory } from "@standardagents/spec";
 import { z } from "zod";
@@ -333,6 +333,8 @@ export const fixturePack: PackedModule = {
     "test/perspectives.get": async () => perspectivesHistory,
     "test/transfer.get": async () => transferFile,
     "test/transfer.delete": async () => removeTransferSource,
+    "test/transfer-gate.get": async () => transferGate,
+    "test/transfer-gate.post": async () => transferGate,
     "test/code/[scenario].get": async () => codeFixture,
     index: async () => defineThreadEndpoint((_req, state, _params, auth) =>
       Response.json({ id: state.threadId, auth, execution: state.execution }), { access: "public" }),

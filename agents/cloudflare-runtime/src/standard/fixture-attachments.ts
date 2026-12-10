@@ -26,7 +26,9 @@ async function generateTransfer(request: ProviderRequest): Promise<ProviderRespo
   const text = JSON.stringify(user?.content ?? "");
   const failed = text.includes("transfer-failure") || text.includes("transfer-return-parked-fail");
   const missingReturn = text.includes("transfer-return-missing");
-  const summary = text.includes("transfer-return-rollback") ? "fixture return rollback"
+  const summary = text.includes("transfer-work-prior") ? "fixture prior"
+    : text.includes("transfer-work-continued") ? "fixture new busy result"
+    : text.includes("transfer-return-rollback") ? "fixture return rollback"
     : text.includes("transfer-return-parked") ? "fixture return parked"
       : missingReturn ? "fixture return missing" : failed ? "fixture failed"
         : text.includes("transfer-continuation-new") || text.includes("transfer-parked") ? "fixture continued"
@@ -42,7 +44,18 @@ export const transferModel = defineModel({ name: "transfer_model", model: "attac
 
 function transferResult(stage: number) {
   return defineTool({ description: "Write a synthetic lifecycle attachment", args: z.object({ summary: z.string(), files: z.array(z.string()) }),
-    async execute(state) {
+    async execute(state, args) {
+      const gate = args.summary === "fixture prior" ? "prior"
+        : args.summary === "fixture new busy result" ? "continued" : undefined;
+      if (gate) {
+        const deadline = Date.now() + 5000;
+        await state.setValue("transfer-gate-started-" + gate, true);
+        while (!await state.getValue("transfer-gate-release-" + gate)) {
+          state.execution?.abortSignal.throwIfAborted();
+          if (Date.now() >= deadline) throw Error("Transfer fixture gate timed out");
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      }
       await state.writeFile(sourcePath, Uint8Array.of(253, 0, stage).buffer, "application/octet-stream",
         { metadata: { origin: "child", stage } });
       return { status: "success", result: "fixture written" };
@@ -52,19 +65,33 @@ export const transferComplete = transferResult(9);
 export const transferFail = transferResult(8);
 
 export const transferSender = defineHandler({ description: "Send initial and later attachment copies", async execute(state, input) {
-  const continuation = input.content?.match(/^transfer-continue-(next|files-only|args-only|missing|rollback|park)$/)?.[1];
+  const continuation = input.content?.match(/^transfer-continue-(next|busy|files-only|args-only|missing|rollback|park)$/)?.[1];
   if (continuation) {
+    if (continuation === "busy") {
+      const agent = "transfer_blocking_mapped";
+      const kicked = await state.invokeTool("subagent_message", { agent, message: "transfer-work-prior" });
+      if (kicked.status !== "success") throw Error("Prior fixture work was not queued");
+      const entry = state.children.find(c => c.relationship === agent);
+      const child = entry ? await state.getChildThread(entry.reference) : null;
+      const deadline = Date.now() + 2500;
+      while (!await child?.getValue("transfer-gate-started-prior")) {
+        if (Date.now() >= deadline) throw Error("Prior fixture work did not start");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
     await state.writeFile(sourcePath, Uint8Array.of(0, 255, 2).buffer, "application/octet-stream",
       { metadata: { origin: "parent", stage: 2 } });
     const task = continuation === "rollback" ? "transfer-queue-rollback"
       : continuation === "park" ? "transfer-parked"
-        : continuation === "args-only" || continuation === "files-only" ? undefined : "transfer-continuation-new";
+        : continuation === "busy" ? "transfer-work-continued"
+          : continuation === "args-only" || continuation === "files-only" ? undefined : "transfer-continuation-new";
     const files = continuation === "args-only" ? undefined
       : continuation === "missing" ? [sourcePath, "/not-present.bin"] : [sourcePath];
     const call = await state.invokeTool("subagent_create", {
       agent: "transfer_blocking_mapped", name: "Do not replace spawn metadata",
       arguments: { task, files, note: "transfer-continuation-new" },
     });
+    state.execution?.abortSignal.throwIfAborted();
     await state.injectMessage({ role: "assistant", content: `transfer-continuation:${call.status}:${call.result ?? call.error}` });
     return;
   }
@@ -125,4 +152,11 @@ export const transferFile = defineThreadEndpoint(async (req, state) => {
 export const removeTransferSource = defineThreadEndpoint(async (_req, state) => {
   await state.unlinkFile(sourcePath);
   return Response.json({ removed: true });
+});
+
+export const transferGate = defineThreadEndpoint(async (req, state) => {
+  const gate = new URL(req.url).searchParams.get("gate");
+  if (gate !== "prior" && gate !== "continued") return Response.json(null, { status: 400 });
+  if (req.method === "POST") await state.setValue("transfer-gate-release-" + gate, true);
+  return Response.json({ started: Boolean(await state.getValue("transfer-gate-started-" + gate)) });
 });

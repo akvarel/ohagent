@@ -2,6 +2,60 @@
 // entry. Preserve the boot order, and start only after SQLite commits.
 export function childMessagePatch(part, source, replace) {
   if (part === "runtime") {
+    source = replace(source, `    async settle() {
+        while (this.runs.size) {`, `    blockingChildInputs = new Map();
+    watchBlockingChildInput(threadId, id, signal) {
+        const inputs = this.blockingChildInputs.get(threadId) ?? new Map();
+        this.blockingChildInputs.set(threadId, inputs);
+        let finish;
+        const result = new Promise(resolve => {
+            const onAbort = () => finish({ status: 'error', error: 'Blocking call interrupted' });
+            finish = outcome => {
+                if (!inputs.delete(id)) return;
+                if (!inputs.size) this.blockingChildInputs.delete(threadId);
+                signal.removeEventListener('abort', onAbort);
+                resolve(outcome);
+            };
+            inputs.set(id, finish);
+            if (signal.aborted) onAbort();
+            else signal.addEventListener('abort', onAbort, { once: true });
+        });
+        return { result, finish };
+    }
+    cancelBlockingChildInputs(threadId) {
+        for (const finish of this.blockingChildInputs.get(threadId)?.values() ?? [])
+            finish({ status: 'error', error: 'Child thread no longer available' });
+    }
+    finishBlockingChildRun(execution, settled) {
+        const thread = execution.thread;
+        const inputs = this.blockingChildInputs.get(thread.threadId);
+        if (!inputs) return;
+        const queued = new Set(this.store.loadQueue(thread.threadId).map(entry => entry.id));
+        const delivered = new Set(thread.messages.map(message => message.id));
+        // One execution owns this thread. At its close, resolve only the
+        // watched receipts it drained/claimed, before start resets its result.
+        for (const [id, finish] of inputs) {
+            if (queued.has(id)) continue;
+            if (!delivered.has(id))
+                finish({ status: 'error', error: 'Child input no longer available' });
+            else if (!settled || (execution.abort.signal.aborted && !execution.committedTerminalStatus))
+                finish({ status: 'error', error: 'Child session interrupted' });
+            else
+                finish({ status: 'success', result: thread.lastSessionResult ?? 'The subagent session ended without a result.' });
+        }
+    }
+    async settle() {
+        while (this.runs.size) {`);
+    source = replace(source, "        const done = execution.run().finally(() => {", `        const done = execution.run().then(
+            () => this.finishBlockingChildRun(execution, true),
+            error => { this.finishBlockingChildRun(execution, false); throw error; },
+        ).finally(() => {`);
+    source = replace(source, "    requestTerminate(thread) {", `    requestTerminate(thread) {
+        this.cancelBlockingChildInputs(thread.threadId);`);
+    source = replace(source, `    async waitForDeletion(ids) {
+        const draining = [];`, `    async waitForDeletion(ids) {
+        for (const id of ids) this.cancelBlockingChildInputs(id);
+        const draining = [];`);
     source = replace(source, `        const initProperty = relationship.initUserMessageProperty;
         const content = initProperty ? asText(options.args[initProperty]) : options.message;
         // §8.1: the copy belongs to the child, not to its initial text — a blocking child with
@@ -70,22 +124,34 @@ export function childMessagePatch(part, source, replace) {
                 if (content) {
                     await child.queueMessage({ role: 'user', content, attachments });
                 }
-                await this.runtime.start(child, 'a');`, `                const mapped = relationship.initUserMessageProperty
+                await this.runtime.start(child, 'a');
+                const result = child.lastSessionResult ?? 'The subagent session ended without a result.';
+                return { status: 'success', result };`, `                const mapped = relationship.initUserMessageProperty
                     ? asText(validated.value[relationship.initUserMessageProperty])
                     : asText(args.message ?? validated.value.message ?? '');
                 // A continuation is a new message, not a rewrite of spawn-time
                 // arguments. Keep attachment-only input even without text.
                 const content = mapped || (declaredAttachments.length ? '' : JSON.stringify(validated.value));
+                let waiter;
                 try {
-                    await child.queueParentMessage(this.thread, {
+                    ({ waiter } = await child.queueParentMessage(this.thread, {
                         role: 'user', content,
                         metadata: { subagent_id: child.threadId, forwarded_from: this.thread.threadId },
-                    }, declaredAttachments, { trigger: false });
+                    }, declaredAttachments, { trigger: false, blockingSignal: this.abort.signal }));
                 }
                 catch (error) {
                     return { status: 'error', error: errorMessage(error) };
                 }
-                await this.runtime.start(child, 'a');`);
+                try {
+                    void this.runtime.start(child, 'a').catch(() => {
+                        if (!this.runtime.isBusy(child.threadId))
+                            waiter.finish({ status: 'error', error: 'Child continuation could not start' });
+                    });
+                }
+                catch {
+                    waiter.finish({ status: 'error', error: 'Child continuation could not start' });
+                }
+                return waiter.result;`);
     return replace(source, `            // §8.1 also covers later messaging: the parent names a file, the child gets its own copy.
             const attachments = child.copyAttachmentsFrom(this.thread, asAttachmentList(args.attachments));
             await child.queueMessage({
@@ -129,6 +195,11 @@ export function childMessagePatch(part, source, replace) {
     async queueParentMessage(parent, input, refs, options = {}) {
         const entry = this.store.commitChildMessage(parent.threadId, this.threadId, () =>
             this.queueEntry({ ...input, attachments: this.copyAttachmentsFrom(parent, refs, true) }));
+        // Register immediately after the synchronous commit, before any
+        // await can let an already-running child drain the new message.
+        const waiter = options.blockingSignal
+            ? this.runtime.watchBlockingChildInput(this.threadId, entry.id, options.blockingSignal)
+            : undefined;
         const paused = this.store.pauseFixtureChildMessageAfterCommit?.(entry.content);
         if (paused) {
             this.runtime.emit(parent, 'fixture_after_child_message_commit', { messageId: entry.id, childId: this.threadId });
@@ -136,6 +207,7 @@ export function childMessagePatch(part, source, replace) {
         }
         if (options.trigger !== false)
             void this.runtime.start(this, entry.side);
+        return { waiter };
     }
     async updateMessage`);
   source = replace(source, "    copyAttachmentsFrom(parent, attachments) {", "    copyAttachmentsFrom(parent, attachments, strict = false) {");

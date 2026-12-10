@@ -109,9 +109,19 @@ same child and the caller receives the new session's result. Missing files
 and injected queue-write failures leave the prior history and files intact.
 A restart after commit but before dispatch delivers the original queued ID
 and local file once; an interrupted waiting parent is not replayed or shown
-a result it did not receive. This covers the tested idle-child referenced-file
-paths, not waiting on a child already running, inline materialization
-failures, earlier creation/hook crashes or external exactly-once effects.
+a result it did not receive.
+
+When a blocking continuation reaches an already-running child, its in-memory
+waiter follows the accepted queue ID, not the promise for whichever session
+was already active. On session close, an input still queued cannot return that
+session's result. The waiter captures the result before the next start
+can reset it. Workerd gates both sessions to verify that the previous result
+cannot release the caller, even after the second input leaves the queue.
+Stopping the waiting parent releases its waiter but preserves the accepted
+child message; terminating the busy child releases the parent with an error.
+This is evidence for the tested prompt-backed child and handler caller,
+not recovery of a waiting caller, inline materialization failures, earlier
+creation/hook crashes or external exactly-once effects.
 
 For implicit [completion/failure returns](https://standardagentspec.org/0.2.0/infrastructure/runtime/#82-child---parent),
 the runtime commits destination copies, the parent registry status update and
