@@ -182,8 +182,10 @@ export class SqliteThreadStore {
   commitChildMessage(parent: string, child: string, build: () => QueuedMessage) {
     return this.storage.transactionSync(() => {
       if (this.deletionRoot(parent) || this.deletionRoot(child)) throw Error("Thread is being deleted");
+      const source = this.load(parent);
       const target = this.load(child);
-      if (!target || target.parent_id !== parent || target.terminated !== null)
+      if (!source || source.terminated !== null || !source.children.some(entry => entry.reference === child) ||
+        !target || target.parent_id !== parent || target.terminated !== null)
         throw Error("No active child for the parent");
       const entry = build();
       this.saveQueue(child, [...this.loadQueue(child), entry]);

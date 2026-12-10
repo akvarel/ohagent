@@ -83,16 +83,25 @@ attachment and any same-path destination file alone. The fixture checks
 bytes, display names, MIME type and metadata, deletes the original files,
 and reopens both histories and all four copies after restart.
 
-For later `subagent_message` deliveries to an existing child, the source
-references, destination copies and queued message are resolved within one
-SQLite transaction. An unavailable source file or a failed queue write rolls
-back all copies and the message. Workerd injects both failures and finds no
-new attachment directory or child input after reopening storage. A separate
-fixture parks the parent after the transaction and before child dispatch;
-the alarm recovers the original message ID and file bytes without replaying
-the interrupted parent handler. This covers the tested parent-to-existing-child
-path, not initial child creation, inline-file materialization failures,
-or external exactly-once effects.
+[Initial parent delivery](https://standardagentspec.org/0.2.0/infrastructure/runtime/#74-initial-payload-mapping)
+to a newly created child commits its destination-local referenced copies and
+first queue entry together, after creation hooks and before dispatch. Workerd
+verifies a mapped message, attachment-only input and the blocking JSON
+arguments fallback. An unavailable source file or a failed queue write leaves
+no initial input or orphan transfer files. The already-created child and
+completed creation hook effects are not rolled back; a parent can retry
+delivery to that child with `subagent_message`. A separate workerd fixture
+restarts after committing the mapped input but before starting the child.
+The alarm delivers the same ID, path and bytes once, without replaying child
+creation or the interrupted parent handler.
+
+Later `subagent_message` deliveries to an existing child use the same
+SQLite transaction. Both paths check the persisted parent registry and child
+linkage and both deletion fences. Workerd injects the missing file and queue
+failure, and in separate cases reopens rolled-back or already-committed
+storage before dispatch. This covers the tested referenced-file paths, not
+the blocking create-or-continue branch, inline-file materialization failures,
+crashes at earlier creation or hook boundaries, or external exactly-once effects.
 
 For implicit [completion/failure returns](https://standardagentspec.org/0.2.0/infrastructure/runtime/#82-child---parent),
 the runtime commits destination copies, the parent registry status update and
@@ -520,7 +529,7 @@ delivery.
 | --- | --- |
 | [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. Remaining: broader package layouts and cross-runtime artifact coverage. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
-| Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, scoped-variable completion API, broader immediate and hidden child edge cases, and broader crash recovery during initial transfers and before terminal-return commit. Test queued prompt, queued handoff, lifecycle tools, and other tool paths. |
+| Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, scoped-variable completion API, broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Test queued prompt, queued handoff, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Remaining: full isolation, broader diagnostics, other clone types and failures, and heap exhaustion during bridge/setup/serialization. Verify behavior within Cloudflare's account CPU and memory limits. |

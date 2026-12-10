@@ -30,7 +30,7 @@ const host = standardHost(new Map([
       if (content === "Handoff: rollback") throw Error("Injected handoff transaction failure");
     },
     beforeFixtureQueueCommit(content) {
-      if (content === "transfer-queue-rollback") throw Error("Injected cross-thread queue write failure");
+      if (content === "transfer-queue-rollback" || content === "transfer-init-queue-rollback") throw Error("Injected cross-thread queue write failure");
       if (content.endsWith("\n\nfixture return rollback")) throw Error("Injected return queue write failure");
     },
     pauseFixtureHandoffAfterCommit(content, env) {
@@ -39,7 +39,7 @@ const host = standardHost(new Map([
     },
     pauseFixtureChildMessageAfterCommit(content, env) {
       if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes" &&
-          content === "transfer-parked") return new Promise<void>(() => {});
+          (content === "transfer-parked" || content === "transfer-init-parked")) return new Promise<void>(() => {});
     },
     pauseFixtureChildResultAfterCommit(content, env) {
       if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes" &&
