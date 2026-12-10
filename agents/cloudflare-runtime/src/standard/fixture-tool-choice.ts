@@ -5,13 +5,19 @@ import { fixtureProviderStream } from "./fixture-provider-stream";
 
 export const choiceNoneAgent = defineAgent({ name: "tool_choice_closed", primary: false,
   sideA: { prompt: "tool_choice_none", stopOnResponse: true, maxSteps: 3 }, sideB: { human: true } });
+export const choiceRequiredAgent = defineAgent({ name: "tool_choice_mandatory", primary: false,
+  sideA: { prompt: "tool_choice_required", stopTool: "tool_choice_record", maxSteps: 3 }, sideB: { human: true } });
 export const choiceParentAgent = defineAgent({ name: "tool_choice_parent", primary: false,
   sideA: { prompt: "tool_choice_router", stopOnResponse: true, maxSteps: 3 }, sideB: { human: true } });
 export const choiceNone = definePrompt({ name: "tool_choice_none", prompt: "Fixture choice none", toolDescription: "Run without tools",
   model: "tool_choice_model", toolChoice: "none", tools: ["tool_choice_record"], includeChat: true,
   requiredSchema: z.object({ command: z.string() }) });
+export const choiceRequired = definePrompt({ name: "tool_choice_required", prompt: "Fixture choice required",
+  toolDescription: "Run with a tool", model: "tool_choice_model", toolChoice: "required",
+  tools: ["tool_choice_record"], includeChat: true, requiredSchema: z.object({ command: z.string() }) });
 export const choiceRouter = definePrompt({ name: "tool_choice_router", prompt: "Fixture choice router", toolDescription: "Route to nested fixture",
-  model: "tool_choice_model", tools: [{ name: "tool_choice_none", initUserMessageProperty: "command" }] });
+  model: "tool_choice_model", tools: [{ name: "tool_choice_none", initUserMessageProperty: "command" },
+    { name: "tool_choice_required", initUserMessageProperty: "command" }] });
 export const choiceRecord = defineTool({ description: "Store a test-only marker", args: z.object({}),
   async execute(state) {
     await state.setValue("tool-choice-write", true);
@@ -24,16 +30,32 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
   fallbacks: ["tool_choice_fallback"], provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-    const last = req.messages.at(-1), none = req.messages[0]?.content === "Fixture choice none";
-    if (!none) return last?.role === "tool"
-      ? { finishReason: "stop", usage, content: "fixture choice parent finished" }
-      : { finishReason: "tool_calls", usage, content: null,
-        toolCalls: [{ id: "fixture-choice-nested", name: "tool_choice_none", arguments: { command: last?.content === "nested native report" ? "report native tool" : "propose tool" } }] };
+    const last = req.messages.at(-1);
+    const required = req.messages[0]?.content === "Fixture choice required";
+    if (!required && req.messages[0]?.content !== "Fixture choice none") {
+      if (last?.role === "tool") return { finishReason: "stop", usage, content: "fixture choice parent finished" };
+      const nestedCommand = last?.content === "nested required missing" ? "required missing"
+        : last?.content === "nested required native" ? "required native" : null;
+      const name = nestedCommand ? "tool_choice_required" : "tool_choice_none";
+      return { finishReason: "tool_calls", usage, content: null, toolCalls: [{ id: "fixture-choice-nested", name,
+        arguments: { command: nestedCommand ?? (last?.content === "nested native report" ? "report native tool" : "propose tool") } }] };
+    }
     const state = context?.state;
     if (!state) throw Error("Missing tool choice fixture state");
     const prior = (await state.getValue("tool-choice-requests") as unknown[] | null) ?? [];
     const tools = (req.tools ?? []).map(tool => (tool as unknown as { function: { name: string } }).function.name);
     await state.setValue("tool-choice-requests", [...prior, { toolChoice: req.toolChoice, tools }]);
+    if (required) {
+      if (last?.content === "required recover" && prior.length === 1)
+        return { finishReason: "tool_calls", usage, content: "fixture accepted required",
+          toolCalls: [{ id: "fixture-required-call", name: "tool_choice_record", arguments: {} }] };
+      if (last?.content === "required native")
+        return { finishReason: "stop", usage, content: "fixture discarded required native",
+          providerTools: [{ id: "fixture-required-native", name: "fixture-native", status: "completed" }] };
+      if (last?.content === "required label")
+        return { finishReason: "tool_calls", usage, content: "fixture discarded misleading finish label" };
+      return { finishReason: "stop", usage, content: "fixture discarded required text", reasoning: "fixture discarded reasoning" };
+    }
     if (last?.role === "tool" || last?.content === "plain response")
       return { finishReason: "stop", usage, content: "fixture choice plain response" };
     if (last?.content === "report native tool")
@@ -43,7 +65,17 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
       toolCalls: [{ id: "fixture-forbidden-call", name: "tool_choice_record", arguments: {} }] };
   }
   return { name: "Fixture Tool Choice", specificationVersion: "1", generate,
-    async stream(request) { return fixtureProviderStream(await generate(request)); } };
+    async stream(request) {
+      const response = await generate(request);
+      return (async function* () {
+        for (const tool of response.providerTools ?? []) yield { type: "provider-tool-done" as const, tool };
+        if (request.messages.at(-1)?.content === "required search")
+          yield { type: "web-search-done" as const, result: { id: "fixture-search", status: "completed" as const } };
+        if (request.messages.at(-1)?.content === "required incomplete")
+          yield { type: "tool-call-start" as const, id: "fixture-incomplete-tool", name: "tool_choice_record" };
+        yield* fixtureProviderStream(response);
+      })();
+    } };
 } });
 
 export const choiceFallback = defineModel({ name: "tool_choice_fallback", model: "choice-fallback-fixture",

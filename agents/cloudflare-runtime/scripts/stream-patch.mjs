@@ -9,9 +9,13 @@ export function streamPatch(part, source, replace) {
       "        if (acceptedId) message.id = acceptedId;\n        if (presentation) message.created_at = presentation.createdAt;");
   }
   if (part !== "runtime") return source;
-  source = 'import { collectProviderStream, modelDraftRecord, ProviderToolChoiceError } from "../provider-stream.ts";\n' + source;
+  source = 'import { collectProviderStream, modelDraftRecord, ProviderToolChoiceError, requiredToolOutcome } from "../provider-stream.ts";\n' + source;
   source = replace(source, "this.onEvent = options.onEvent;", "this.onEvent = options.onEvent;\n        this.streamAssistant = options.streamAssistant ?? false;");
   source = replace(source, "async callModel(thread, prompt, request)", "async callModel(thread, prompt, request, draft)");
+  source = replace(source, "        let lastError;", `        let lastError;
+        const required = request.toolChoice === 'required';
+        if (required && !request.tools?.length) throw new ProviderToolChoiceError('required');
+        let retryRequired = required;`);
   source = replace(source, `                    return await provider.generate({
                         ...request,
                         model: model.model,
@@ -29,19 +33,44 @@ export function streamPatch(part, source, replace) {
                             ...(request.providerOptions ?? {}),
                         },
                     };
-                    const response = draft
-                        ? await collectProviderStream(await provider.stream(effective), draft, (kind, chunk, first) => {
-                            if (first) this.notify({ type: 'message', threadId: thread.threadId, message: modelDraftRecord(draft) });
-                            this.notify({ type: 'model_chunk', threadId: thread.threadId,
-                                messageId: draft.id, depth: 0, kind, chunk });
-                        }, effective.signal)
-                        : await provider.generate(effective);
+                    const publish = required ? undefined : (kind, chunk, first) => {
+                        if (first) this.notify({ type: 'message', threadId: thread.threadId, message: modelDraftRecord(draft) });
+                        this.notify({ type: 'model_chunk', threadId: thread.threadId,
+                            messageId: draft.id, depth: 0, kind, chunk });
+                    };
+                    const nativeMayRun = required && effective.tools.some(tool => tool.executionMode === 'provider');
+                    let response;
+                    for (;;) {
+                        effective.signal?.throwIfAborted();
+                        let consuming = false;
+                        try {
+                            if (draft) {
+                                const stream = await provider.stream(effective);
+                                consuming = true;
+                                response = await collectProviderStream(stream, draft, publish, effective.signal, required);
+                            }
+                            else response = await provider.generate(effective);
+                        }
+                        catch (error) {
+                            if (required && !effective.signal?.aborted && (consuming || nativeMayRun))
+                                throw new ProviderToolChoiceError('required');
+                            throw error;
+                        }
+                        effective.signal?.throwIfAborted();
+                        if (!required) break;
+                        const outcome = requiredToolOutcome(effective, response);
+                        if (outcome === 'accept') break;
+                        if (outcome !== 'retry' || !retryRequired) throw new ProviderToolChoiceError('required');
+                        // Only one completed no-tool response can be retried.
+                        // Nothing from a required-mode stream has been published.
+                        retryRequired = false;
+                    }
                     if (effective.toolChoice === 'none' && (response.toolCalls?.length ||
                         response.providerTools?.length || response.finishReason === 'tool_calls')) {
                         // Reject a nonconforming response before history or
                         // runtime dispatch. An upstream tool action may already
                         // have occurred; do not retry through a fallback.
-                        throw new ProviderToolChoiceError();
+                        throw new ProviderToolChoiceError('none');
                     }
                     return response;`);
   source = replace(source, "                    lastError = error;",

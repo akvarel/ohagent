@@ -1,4 +1,4 @@
-import { choiceFallback, choiceInspect, choiceModel, choiceNone, choiceNoneAgent, choiceParentAgent, choiceRecord, choiceRouter } from "./fixture-tool-choice";
+import { choiceFallback, choiceInspect, choiceModel, choiceNone, choiceNoneAgent, choiceParentAgent, choiceRecord, choiceRequired, choiceRequiredAgent, choiceRouter } from "./fixture-tool-choice";
 import { handoffFixtureBase, handoffFixtureModel, handoffFixturePrompt, handoffNested, handoffNestedLeaf,
   handoffNestedRelay, handoffNestedRoot, handoffNestedTrace, handoffOnly, handoffReverse, handoffReversePrompt, handoffWrongSurface } from "./fixture-handoff";
 import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpromptText, subpromptRouterModel,
@@ -286,8 +286,8 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "tool_order_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_parent"], packedAt: 0 },
-  agents: { tool_choice_closed: async () => choiceNoneAgent, tool_choice_parent: async () => choiceParentAgent,
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "tool_order_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_mandatory", "tool_choice_parent"], packedAt: 0 },
+  agents: { tool_choice_closed: async () => choiceNoneAgent, tool_choice_mandatory: async () => choiceRequiredAgent, tool_choice_parent: async () => choiceParentAgent,
     handoff_nested: async () => handoffNested, handoff_only: async () => handoffOnly, handoff_wrong_surface: async () => handoffWrongSurface,
     handoff_reverse: async () => handoffReverse,
     subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
@@ -295,7 +295,7 @@ export const fixturePack: PackedModule = {
     snapshot_probe: async () => snapshotAgent, perspectives_probe: async () => perspectivesAgent,
     focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild },
-  prompts: { tool_choice_none: async () => choiceNone, tool_choice_router: async () => choiceRouter,
+  prompts: { tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
     handoff_nested_root: async () => handoffNestedRoot, handoff_nested_relay: async () => handoffNestedRelay,
     handoff_nested_leaf: async () => handoffNestedLeaf, handoff_fixture_prompt: async () => handoffFixturePrompt, handoff_reverse_prompt: async () => handoffReversePrompt, subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
     subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,

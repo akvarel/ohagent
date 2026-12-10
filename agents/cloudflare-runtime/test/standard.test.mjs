@@ -1417,6 +1417,77 @@ test("tool choice none rejects unsolicited runtime calls from streaming and nest
   assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, expected);
 });
 
+test("tool choice required retries a clean omission without publishing it, then dispatches one call", async () => {
+  const owner = { token: "fixture-owner" };
+  const id = await make("tool_choice_mandatory");
+  const c = connect(await upgrade(id, "?reasoning=true", owner));
+  let accepted;
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...owner, method: "POST", data: { role: "user", content: "required recover" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_data" && f.data.tool_call_id === "fixture-required-call");
+    const result = await waitFor(id, body => body.status.state === "idle" &&
+      body.messages.some(m => m.tool_call_id === "fixture-required-call"));
+    const answers = result.messages.filter(m => m.role === "assistant");
+    assert.equal(answers.length, 1);
+    accepted = answers[0];
+    assert.equal(accepted.content, "fixture accepted required");
+    assert.equal(accepted.reasoning_content, null);
+    assert.deepEqual(JSON.parse(accepted.tool_calls).map(call => call.id), ["fixture-required-call"]);
+    assert.deepEqual(result.messages.filter(m => m.role === "tool").map(m => [m.tool_call_id, m.tool_status]),
+      [["fixture-required-call", "success"]]);
+    assert.deepEqual(c.frames.filter(f => f.type === "message_data" && f.data.role === "assistant")
+      .map(f => [f.message_id, f.data.status]), [[accepted.id, "completed"]]);
+    assert(!JSON.stringify(c.frames).includes("fixture discarded"));
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, {
+      wrote: true, fallback: false, requests: Array.from({ length: 2 },
+        () => ({ toolChoice: "required", tools: ["tool_choice_record"] })),
+    });
+  } finally { c.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(id, "/messages", owner);
+  assert.deepEqual(reopened.body.messages.filter(m => m.role === "assistant"), [accepted]);
+  assert.equal(reopened.body.messages.filter(m => m.tool_call_id === "fixture-required-call").length, 1);
+});
+
+test("tool choice required fails closed after one retry or ambiguous results", async () => {
+  const owner = { token: "fixture-owner" };
+  for (const [command, attempts] of [["required missing", 2], ["required native", 1],
+    ["required search", 1], ["required label", 1], ["required incomplete", 1]]) {
+    const id = await make("tool_choice_mandatory");
+    const c = connect(await upgrade(id, "?reasoning=true", owner));
+    try {
+      assert.equal((await endpoint(id, "/messages", {
+        ...owner, method: "POST", data: { role: "user", content: command },
+      })).status, 202);
+      await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+      const history = await endpoint(id, "/messages", owner);
+      assert.deepEqual(history.body.messages.map(m => m.role), ["user"], command);
+      assert(!c.frames.some(f => f.type === "message_chunk" || f.type === "reasoning_chunk" ||
+        (f.type === "message_data" && ["assistant", "tool"].includes(f.data.role))), command);
+      assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, {
+        wrote: false, fallback: false, requests: Array.from({ length: attempts },
+          () => ({ toolChoice: "required", tools: ["tool_choice_record"] })),
+      }, command);
+    } finally { c.ws.close(1000); }
+  }
+  for (const [command, attempts] of [["nested required missing", 2], ["nested required native", 1]]) {
+    const id = await make("tool_choice_parent");
+    const done = await turn(id, command, body => body.status.state === "idle" &&
+      hasText("fixture choice parent finished")(body));
+    const results = done.messages.filter(m => m.role === "tool");
+    assert.deepEqual(results.map(m => [m.tool_call_id, m.tool_status]), [["fixture-choice-nested", "error"]]);
+    assert.match(results[0].content, /Provider did not return a runtime tool call for toolChoice 'required'/);
+    assert(!JSON.stringify(done.messages).includes("fixture discarded"));
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, {
+      wrote: false, fallback: false, requests: Array.from({ length: attempts },
+        () => ({ toolChoice: "required", tools: ["tool_choice_record"] })),
+    });
+  }
+});
+
 test("standard stop checks access, aborts an active provider, and does not terminate the thread", async () => {
   const id = await make();
   const owner = { token: "fixture-owner" };
@@ -1775,7 +1846,8 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/snapshot_probe",
-    "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_parent",
+    "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
+    "ohagent-standard-fixture/tool_choice_parent",
     "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
   ]);

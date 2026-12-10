@@ -290,9 +290,22 @@ verifies ordinary text is accepted; a nonconforming streamed reply closes
 the same partial draft as failed without running the function, persisting
 its proposal or broadcasting its completion, including after restart. A
 nested nonconforming response becomes the parent tool's error, without a
-retry through another model. The guard cannot undo a provider-side action.
-It does not cover the separate
-`required` retry strategy or affect independently queued named tools.
+retry through another model. The guard cannot undo a provider-side action
+and does not affect independently queued named tools.
+
+[Tool choice `required`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)
+retries a clean completion with no tool call at most once in the same model
+step. The same request is sent without appending the rejected response to
+history. Required-mode streams are buffered until validation: discarded text
+and reasoning never create a draft, and an accepted response is published
+as a completed message before its call is dispatched. Workerd verifies
+one dispatch and durable call/result after the first response omits a call,
+and no dispatch, assistant message or model fallback after two omissions.
+A finish label alone, an incomplete tool stream or a reported native
+tool/search without a runtime call fails without that retry. The nested
+generate path verifies the retry limit and terminal native report as an
+error of the enclosing tool. These are fixture results: native-only
+tool-choice semantics and real provider behavior remain unverified.
 
 A queued tool now publishes its call message and claims only its own queue
 entry in one SQLite transaction. Untouched successors remain durable. A
