@@ -248,6 +248,36 @@ test("actually evaluates TypeScript through ThreadState.runCode in the Wasm sand
   assert.equal(result.value ?? result.result, 42, JSON.stringify(result));
 });
 
+test("QuickJS rejects malformed runCode options before evaluating guest source", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/option-" + name, { token: "fixture-owner" });
+  for (const [scenario, message] of [
+    ["unknown", /typo/], ["deadline", /timeoutMs/], ["unknown-nested", /execute.*values/],
+    ["non-enumerable", /other/], ["symbol", /symbol/i],
+    ["null", /options.*object/], ["array", /options.*object/],
+    ["execute-null", /execute.*object/], ["execute-args", /execute.*args.*array/], ["execute-fn", /execute.*fn/],
+    ["filename", /filename/], ["memory-type", /memoryLimitBytes/],
+    ["language", /language/], ["report", /report/], ["module-source", /modules/], ["import-namespace", /imports/],
+  ]) {
+    const { status, body } = await run(scenario);
+    assert.equal(status, 200, scenario);
+    assert.equal(body.outcome.status, "error", JSON.stringify({ scenario, body }));
+    assert.equal(body.outcome.error.name, "TypeError", scenario);
+    assert.match(body.outcome.error.message, message, scenario);
+    assert.equal(body.started, 0, scenario);
+    assert.equal(body.running, false, scenario);
+    assert(!Object.hasOwn(body.outcome, "result"), scenario);
+    assert.deepEqual(body.outcome.reports, []);
+    assert.deepEqual(body.outcome.logs, []);
+  }
+  const valid = await run("valid");
+  assert.equal(valid.status, 200);
+  assert.equal(valid.body.outcome.status, "success");
+  assert.equal(valid.body.outcome.result, 42);
+  assert.equal(valid.body.started, 1);
+  assert.equal(valid.body.running, false);
+});
+
 test("QuickJS resolves named, callable and thenable exports in workerd", async () => {
   const id = await make("handler_probe");
   const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });

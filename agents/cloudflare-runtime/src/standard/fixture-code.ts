@@ -96,6 +96,26 @@ const memoryCases: Record<string, readonly [string, number]> = {
   "memory-nonfinite": ["export default 42", Number.NaN],
 };
 
+const optionCases = {
+  "unknown": { typo: true },
+  "deadline": { timeoutMs: 1 },
+  "unknown-nested": { execute: { fn: "default", values: [] } },
+  "non-enumerable": Object.defineProperty({}, "other", { value: true }),
+  "symbol": { [Symbol("fixture")]: true },
+  "null": null,
+  "array": [],
+  "execute-null": { execute: null },
+  "execute-args": { execute: { args: "not-an-array" } },
+  "execute-fn": { execute: { fn: 3 } },
+  "filename": { filename: 3 },
+  "memory-type": { memoryLimitBytes: "1048576" },
+  "language": { language: "python" },
+  "report": { report: 3 },
+  "module-source": { modules: { "./fixture.js": 7 } },
+  "import-namespace": { imports: { fixture: ["not-a-namespace"] } },
+  "valid": { execute: { fn: "default", args: [] } },
+} satisfies Record<string, unknown>;
+
 export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   const scenario = params.scenario ?? "";
   if (Object.hasOwn(exportCases, scenario)) {
@@ -116,6 +136,19 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     const run = state.runCode(source, { language: "javascript", memoryLimitBytes });
     const outcome = await run;
     return Response.json({ ...outcome, running: run.running });
+  }
+  if (scenario.startsWith("option-")) {
+    const key = scenario.slice("option-".length) as keyof typeof optionCases;
+    if (!Object.hasOwn(optionCases, key)) return Response.json(null, { status: 404 });
+    let started = 0;
+    const requirements = { globals: { markStarted: () => { started++; } } };
+    const options = optionCases[key];
+    // Preserve non-enumerable and symbol keys from the fixed malformed inputs.
+    const input = options === null || Array.isArray(options) ? options
+      : Object.defineProperties(requirements, Object.getOwnPropertyDescriptors(options));
+    const run = state.runCode("markStarted(); export default 42;", input as CodeExecutionOptions);
+    const outcome = await run;
+    return Response.json({ outcome, started, running: run.running });
   }
   if (scenario === "isolate") {
     const source = `

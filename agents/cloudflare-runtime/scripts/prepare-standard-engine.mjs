@@ -334,6 +334,16 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     } } : options.globals ?? {};`);
       source = sandboxDiagnosticPatch(source, replace);
       source = sandboxBindingsPatch(source, replace);
+      source = 'import { readCodeOptions } from "../code-options.ts";\n' + source;
+      source = replace(source, "    const filename = options.filename ?? DEFAULT_FILENAME;\n", "");
+      source = replace(source, "    // §14.6: types are erased before evaluation, never checked.", `    try {
+        options = readCodeOptions(options);
+    }
+    catch (error) {
+        return finish('error', { error: { name: 'TypeError', message: error instanceof TypeError ? error.message : 'Invalid runCode options' } });
+    }
+    const filename = options.filename ?? DEFAULT_FILENAME;
+    // §14.6: types are erased before evaluation, never checked.`);
     }
     if (part === "util") {
       for (const prefix of ["import { mkdirSync", "import { dirname"]) {
