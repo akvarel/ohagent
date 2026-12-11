@@ -55,6 +55,10 @@ const moduleCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
   "missing-named-export": ['import { missing } from "fixture"; export default missing;',
     { imports: { fixture: { available: 1 } } }],
   "url-module": ['export default async () => (await import("https://fixture.invalid/module.js")).value;'],
+  "configured-url-module": ['export default async () => (await import("https://fixture.invalid/module.js")).value;',
+    { imports: { "https://fixture.invalid/module.js": { value: 42 } } }],
+  "configured-relative-import": ['export default async () => (await import("./missing.ts")).value;',
+    { imports: { "./missing.ts": { value: 42 } } }],
 };
 
 const syntaxCases: Record<string, readonly [string, CodeExecutionOptions]> = {
@@ -112,6 +116,40 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     const run = state.runCode(source, { language: "javascript", memoryLimitBytes });
     const outcome = await run;
     return Response.json({ ...outcome, running: run.running });
+  }
+  if (scenario === "isolate") {
+    const source = `
+      import { ambient, step } from "./counter.js";
+      import { labelPrefix } from "fixture-static";
+      const duringEntry = Object.getOwnPropertyNames(globalThis).sort();
+      const names = ["fetch", "setTimeout", "console", "process", "require", "fixtureLabel"];
+      const outside = names.every(name => !(name in globalThis));
+      const hadPrior = Object.hasOwn(Object.prototype, "fixtureProbe") ||
+        Object.hasOwn(Array.prototype, "fixtureProbe") || Object.hasOwn(globalThis, "fixtureProbe");
+      Object.prototype.fixtureProbe = Array.prototype.fixtureProbe = globalThis.fixtureProbe = true;
+      const label = fixtureLabel();
+      const { labelSuffix } = await import("fixture-dynamic");
+      const imported = labelPrefix + labelSuffix;
+      console.info("fixture console", label);
+      export default () => {
+        delete globalThis.fixtureProbe;
+        const afterEntry = Object.getOwnPropertyNames(globalThis).sort();
+        return { label, imported, outside, hadPrior, counter: step(),
+          entryAmbientStable: JSON.stringify(duringEntry) === JSON.stringify(afterEntry),
+          dependencyAmbientStable: JSON.stringify(ambient) === JSON.stringify(afterEntry) };
+      };
+    `;
+    const run = (label: string) => state.runCode(source, { language: "javascript",
+      globals: { fixtureLabel: () => label },
+      imports: { "fixture-static": { labelPrefix: "fixed-" }, "fixture-dynamic": { labelSuffix: label } },
+      modules: { "./counter.js": `let count = 0;
+        export const ambient = Object.getOwnPropertyNames(globalThis).sort();
+        export const step = () => ++count;` },
+    });
+    const first = await run("first");
+    const [second, third] = await Promise.all([run("second"), run("third")]);
+    const hostClean = ![Object.prototype, Array.prototype, globalThis].some(target => Object.hasOwn(target, "fixtureProbe"));
+    return Response.json({ first, second, third, hostClean });
   }
   if (scenario === "bridge-error") {
     const outcome = await state.runCode(`

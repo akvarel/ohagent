@@ -297,6 +297,22 @@ test("QuickJS clones arguments, host bridge values and export results in workerd
   assert.equal(late.body.result, 42);
 });
 
+test("QuickJS keeps module-only bindings off the ambient global and uses fresh guest state", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/isolate", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.hostClean, true);
+  for (const label of ["first", "second", "third"]) {
+    const outcome = body[label];
+    assert.equal(outcome.status, "success", JSON.stringify(outcome));
+    assert.deepEqual(outcome.result, {
+      label, imported: "fixed-" + label, outside: true, hadPrior: false, counter: 1,
+      entryAmbientStable: true, dependencyAmbientStable: true,
+    });
+    assert.deepEqual(outcome.logs.map(row => [row.level, row.args]), [["info", ["fixture console", label]]]);
+  }
+});
+
 test("QuickJS resolves modules relative to the synthetic filename in workerd", async () => {
   const id = await make("handler_probe");
   for (let i = 0; i < 2; i++) {
@@ -319,6 +335,8 @@ test("QuickJS links standard bare module namespaces and reports unresolved impor
     ["missing-dynamic-module", "./missing.ts"],
     ["missing-named-export", "fixture"],
     ["url-module", "https://fixture.invalid/module.js"],
+    ["configured-url-module", "https://fixture.invalid/module.js"],
+    ["configured-relative-import", "./missing.ts"],
   ]) {
     const { status, body } = await run(scenario);
     assert.equal(status, 200, scenario);

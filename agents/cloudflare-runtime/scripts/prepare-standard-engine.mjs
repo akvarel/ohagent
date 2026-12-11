@@ -9,6 +9,7 @@ import { subpromptContextPatch } from "./subprompt-context-patch.mjs";
 import { providerHistoryPatch } from "./provider-history-patch.mjs";
 import { immediateBootstrapPatch } from "./immediate-bootstrap-patch.mjs";
 import { sandboxDiagnosticPatch } from "./sandbox-diagnostic-patch.mjs";
+import { sandboxBindingsPatch } from "./sandbox-bindings-patch.mjs";
 import { queuedClaimPatch } from "./queued-claim-patch.mjs";
 import { stopPatch, stopDeclarations } from "./stop-patch.mjs";
 import { streamPatch, streamDeclarations } from "./stream-patch.mjs";
@@ -332,6 +333,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         report(value);
     } } : options.globals ?? {};`);
       source = sandboxDiagnosticPatch(source, replace);
+      source = sandboxBindingsPatch(source, replace);
     }
     if (part === "util") {
       for (const prefix of ["import { mkdirSync", "import { dirname"]) {
