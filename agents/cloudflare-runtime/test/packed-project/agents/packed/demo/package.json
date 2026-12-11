@@ -1,0 +1,8 @@
+{
+  "name": "standardagent-discovery-fixture",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": { ".": { "import": "./index.ts" } },
+  "keywords": ["standardagent"],
+  "standardagent": { "entryAgents": ["discovered_echo"] }
+}

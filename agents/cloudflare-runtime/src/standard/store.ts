@@ -1,0 +1,388 @@
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { Buffer } from "node:buffer";
+import type { Message, ScheduledEffect } from "@standardagents/spec";
+import type { CreateThreadInput, QueueEntry, QueuedMessage, QueuedTool, ThreadRecord } from "./.engine/store.js";
+import { SqliteThreadFiles } from "./files";
+import type { ScopedFileBinding } from "./scoped-attachments";
+
+export type DeferredScopedLaunch = {
+  agent: string;
+  name: string;
+  nameProperty?: string;
+  args: Record<string, unknown>;
+  content: string;
+  files?: ScopedFileBinding[];
+};
+export type ScopedBootstrapRequest = {
+  id: string;
+  parentAgent: string;
+  side: "a" | "b";
+  relationship: string;
+  missing: string[];
+  expiresAt: number;
+  sealedLaunch?: string;
+  childThreadId?: string;
+};
+const scopedBootstrapKind = "scoped_bootstrap_requests";
+function scopedLaunchAad(parent: string, request: ScopedBootstrapRequest) {
+  return ["deferred-scoped-launch-v1", parent, request.id, request.parentAgent, request.side,
+    request.relationship, request.expiresAt, request.missing];
+}
+
+export class SqliteThreadStore {
+  readonly sql;
+  constructor(readonly storage: DurableObjectStorage, private readonly key: Buffer,
+    private readonly beforeFixtureMessageWrite?: (messages: readonly Message[]) => void,
+    readonly pauseFixtureHandlerClaim?: (message: Message) => Promise<void> | undefined,
+    private readonly beforeFixtureHandoffCommit?: (content: string) => void,
+    readonly pauseFixtureHandoffAfterCommit?: (content: string) => Promise<void> | undefined,
+    private readonly beforeFixtureQueueCommit?: (content: string) => void,
+    readonly pauseFixtureChildMessageAfterCommit?: (content: string) => Promise<void> | undefined,
+    readonly pauseFixtureChildResultAfterCommit?: (content: string) => Promise<void> | undefined) {
+    this.sql = storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_files(id TEXT, path TEXT, record TEXT NOT NULL, PRIMARY KEY(id,path))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_deletion_fence(id TEXT PRIMARY KEY, root TEXT NOT NULL)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS sa_deletion_root ON sa_deletion_fence(root)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sa_file_parts(id TEXT,path TEXT,part INT,data BLOB NOT NULL,PRIMARY KEY(id,path,part))");
+  }
+  get<T>(id: string, kind: string, fallback: T): T {
+    const row = this.sql.exec<{ payload: string }>("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id, kind).toArray()[0];
+    if (!row) return fallback;
+    if (row.payload !== "chunks") return JSON.parse(row.payload) as T;
+    const parts = this.sql.exec<{ data: ArrayBuffer }>(
+      "SELECT data FROM sa_document_parts WHERE id=? AND kind=? ORDER BY part", id, kind,
+    ).toArray();
+    const text = new TextDecoder("utf8", { fatal: true, ignoreBOM: false });
+    return JSON.parse(parts.map(part => text.decode(part.data, { stream: true })).join("") + text.decode()) as T;
+  }
+  put(id: string, kind: string, value: unknown) {
+    // A package can still unwind an interrupted promise after the deletion
+    // fence. Its late writes must not resurrect data or queue new work.
+    if (id && this.deletionRoot(id)) return;
+    const payload = JSON.stringify(value);
+    const bytes = new TextEncoder().encode(payload);
+    const chunk = 256 * 1024;
+    this.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM sa_document_parts WHERE id=? AND kind=?", id, kind);
+      if (bytes.length <= chunk) {
+        this.sql.exec("INSERT OR REPLACE INTO sa_documents VALUES(?,?,?)", id, kind, payload);
+        return;
+      }
+      this.sql.exec("INSERT OR REPLACE INTO sa_documents VALUES(?,?,?)", id, kind, "chunks");
+      for (let k = 0; k < bytes.length; k += chunk)
+        this.sql.exec("INSERT INTO sa_document_parts VALUES(?,?,?,?)", id, kind, k / chunk, bytes.slice(k, k + chunk).buffer);
+    });
+  }
+  requestScopedBootstrap(parent: string, parentAgent: string, side: "a" | "b",
+    relationship: string, missing: string[], launch?: DeferredScopedLaunch) {
+    if (!missing.length || missing.length > 64 || missing.some(name => !name.length || name.length > 256)) return null;
+    return this.storage.transactionSync(() => {
+      const row = this.load(parent);
+      if (!row || row.terminated !== null || row.agent_id !== parentAgent || this.deletionRoot(parent)) return null;
+      const now = Date.now();
+      const pending = this.get<ScopedBootstrapRequest[]>(parent, scopedBootstrapKind, [])
+        .filter(request => request.expiresAt > now && request.parentAgent === parentAgent);
+      if (pending.length >= 16) return null;
+      const id = crypto.randomUUID();
+      const request: ScopedBootstrapRequest = { id, parentAgent, side, relationship, missing, expiresAt: now + 5 * 60_000 };
+      if (launch) {
+        const payload = JSON.stringify(launch);
+        if (Buffer.byteLength(payload, "utf8") <= 16_384)
+          request.sealedLaunch = this.#seal(scopedLaunchAad(parent, request), payload);
+      }
+      this.put(parent, scopedBootstrapKind, [...pending, request]);
+      return id;
+    });
+  }
+  readScopedBootstrap(parent: string, id: string) {
+    const row = this.load(parent);
+    if (!row || row.terminated !== null || this.deletionRoot(parent)) return null;
+    return this.get<ScopedBootstrapRequest[]>(parent, scopedBootstrapKind, []).find(request =>
+      request.id === id && request.parentAgent === row.agent_id && request.expiresAt > Date.now()) ?? null;
+  }
+  completeScopedBootstrap(parent: string, id: string, caller: string, values: Record<string, string>,
+    create: (record: ThreadRecord, request: ScopedBootstrapRequest, launch: DeferredScopedLaunch) => string | null) {
+    return this.storage.transactionSync(() => {
+      const row = this.load(parent);
+      const request = this.readScopedBootstrap(parent, id);
+      if (!row || row.user_id !== caller || !request) return { status: "unavailable" } as const;
+      if (request.childThreadId) return { status: "completed" } as const;
+      if (!request.sealedLaunch) return { status: "unsupported" } as const;
+      if (Object.keys(values).length !== request.missing.length ||
+          request.missing.some(name => !Object.hasOwn(values, name))) return { status: "invalid" } as const;
+      const launch = JSON.parse(this.#open(scopedLaunchAad(parent, request), request.sealedLaunch)) as DeferredScopedLaunch;
+      const childThreadId = create(row, request, launch);
+      if (!childThreadId) return { status: "stale" } as const;
+      const { sealedLaunch: _, ...receipt } = request;
+      const requests = this.get<ScopedBootstrapRequest[]>(parent, scopedBootstrapKind, []);
+      this.put(parent, scopedBootstrapKind, requests.map(item => item.id === id
+        ? { ...receipt, childThreadId, missing: [] } : item));
+      return { status: "accepted", childThreadId, parent: row } as const;
+    });
+  }
+  create(input: CreateThreadInput & { mappedDisplayName?: boolean }): ThreadRecord {
+    if (input.parentId && this.deletionRoot(input.parentId)) throw Error("Parent thread is being deleted");
+    const record: ThreadRecord = {
+      id: crypto.randomUUID(), agent_id: input.agentId, user_id: input.userId ?? null,
+      created_at: Date.now() * 1000, terminated: null,
+      status: { state: "idle", since: 0, reason: null }, arguments: input.arguments ?? {},
+      env: input.env ?? {}, ...(input.runtimeOnlyEnv?.length ? { runtimeOnlyEnv: input.runtimeOnlyEnv } : {}),
+      envTypes: {}, children: [], parent_id: input.parentId ?? null,
+      owning_side: input.owningSide ?? null, relationship: input.relationship ?? null,
+      thread_name: input.threadName ?? null, blocking: input.blocking ?? false,
+    };
+    if (input.mappedDisplayName && record.thread_name) {
+      this.storage.transactionSync(() => {
+        this.save(record);
+        this.put(record.id, "tags", ["name:" + record.thread_name]);
+      });
+    } else this.save(record);
+    return record;
+  }
+  #seal(aad: unknown, value: string) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
+    cipher.setAAD(Buffer.from(JSON.stringify(aad)));
+    return Buffer.concat([iv, cipher.update(value, "utf8"), cipher.final(), cipher.getAuthTag()]).toString("base64");
+  }
+  #open(aad: unknown, ciphertext: string) {
+    const input = Buffer.from(ciphertext, "base64");
+    if (input.length < 28) throw Error("Invalid encrypted thread value");
+    const decipher = createDecipheriv("aes-256-gcm", this.key, input.subarray(0, 12));
+    decipher.setAAD(Buffer.from(JSON.stringify(aad)));
+    decipher.setAuthTag(input.subarray(-16));
+    return Buffer.concat([decipher.update(input.subarray(12, -16)), decipher.final()]).toString("utf8");
+  }
+  save(record: ThreadRecord) {
+    // Keep the existing thread-env AAD format for stored threads.
+    const env = Object.fromEntries(Object.entries(record.env).map(([name, value]) =>
+      [name, this.#seal([record.id, name], value)]));
+    this.put(record.id, "thread", { ...record, env });
+  }
+  load(id: string): ThreadRecord | null {
+    const record = this.get<ThreadRecord | null>(id, "thread", null);
+    if (!record) return null;
+    record.env = Object.fromEntries(Object.entries(record.env).map(([name, value]) =>
+      [name, this.#open([id, name], value)]));
+    return record;
+  }
+  list(): ThreadRecord[] {
+    return this.sql.exec<{ id: string }>("SELECT id FROM sa_documents WHERE kind='thread'")
+      .toArray().map(x => this.load(x.id)!).sort((a, b) => a.created_at - b.created_at);
+  }
+  loadMessages(id: string) { return this.get<Message[]>(id, "messages", []); }
+  saveMessages(id: string, messages: Message[]) {
+    this.beforeFixtureMessageWrite?.(messages);
+    this.put(id, "messages", messages);
+  }
+  #ackQueuedMessage(id: string, messageId: string) {
+    const queue = this.loadQueue(id);
+    const remaining = queue.filter(entry => entry.kind !== "message" || entry.id !== messageId);
+    if (remaining.length !== queue.length) this.saveQueue(id, remaining);
+  }
+  saveMessageDeletion(id: string, messages: Message[], messageId: string) {
+    this.storage.transactionSync(() => {
+      this.saveMessages(id, messages);
+      this.#ackQueuedMessage(id, messageId);
+    });
+  }
+  beginHandler(id: string, messages: Message[], message: Message) {
+    const metadata = { ...message.metadata, handler_delivered: true };
+    this.storage.transactionSync(() => {
+      this.saveMessages(id, messages.map(item => item === message ? { ...message, metadata } : item));
+      this.put(id, "handler_in_flight", message.id);
+      this.#ackQueuedMessage(id, message.id);
+    });
+    message.metadata = metadata;
+  }
+  finishHandler(id: string, messages: Message[], outcome: "failed" | "interrupted" | "aborted" | null) {
+    const messageId = this.get<string | null>(id, "handler_in_flight", null);
+    if (!messageId) return null;
+    const message = outcome ? messages.find(item => item.id === messageId) : undefined;
+    if (!message) {
+      this.put(id, "handler_in_flight", null);
+      return { messageId, message: null };
+    }
+    const metadata = { ...message.metadata, handler_outcome: outcome };
+    this.storage.transactionSync(() => {
+      this.saveMessages(id, messages.map(item => item === message ? { ...message, metadata } : item));
+      this.put(id, "handler_in_flight", null);
+    });
+    message.metadata = metadata;
+    return { messageId, message };
+  }
+  claimQueuedTool(id: string, entry: QueuedTool, messages: Message[], draftId: string) {
+    return this.storage.transactionSync(() => {
+      if (this.deletionRoot(id)) return false;
+      const queue = this.loadQueue(id);
+      if (!queue.some(item => item.kind === "tool" && item.id === entry.id)) return false;
+      if (this.get(id, "queued_tool_in_flight", null)) throw Error("Unsettled queued tool claim");
+      this.saveMessages(id, messages);
+      this.put(id, "queued_tool_in_flight", { id: entry.id, name: entry.name, side: entry.side, draftId });
+      this.saveQueue(id, queue.filter(item => item.kind !== "tool" || item.id !== entry.id));
+      return true;
+    });
+  }
+  finishQueuedTool(id: string, messages: Message[], outcome: "interrupted" | "aborted") {
+    if (this.deletionRoot(id)) return null;
+    const claim = this.get<{ id: string; name: string; side: "a" | "b"; draftId: string } | null>(
+      id, "queued_tool_in_flight", null);
+    if (!claim) return null;
+    const draft = messages.find(message => message.id === claim.draftId);
+    const existing = messages.some(message => message.role === "tool" && message.tool_call_id === claim.id);
+    // Do not change a durable result, or resurrect an explicitly deleted call.
+    const message: Message | null = draft && !existing ? {
+      id: crypto.randomUUID(), role: "tool", name: claim.name, tool_call_id: claim.id, tool_status: "error",
+      content: outcome === "aborted" ? "Queued tool stopped" : "Queued tool interrupted; outcome may be unknown",
+      created_at: Date.now() * 1000, parent_id: null, depth: draft.depth, silent: false, status: "completed",
+      tool_calls: null, metadata: { side: claim.side, queued_tool_outcome: outcome }, attachments: null,
+      reasoning_content: null, reasoning_details: null, prompt: draft.prompt,
+    } : null;
+    this.storage.transactionSync(() => {
+      if (message) this.saveMessages(id, [...messages, message]);
+      this.put(id, "queued_tool_in_flight", null);
+    });
+    if (message) messages.push(message);
+    return message;
+  }
+  commitHandoff(record: ThreadRecord, agentId: string, args: Record<string, unknown>, input?: QueuedMessage) {
+    return this.storage.transactionSync(() => {
+      if (this.deletionRoot(record.id)) return false;
+      const authority = this.load(record.id);
+      if (!authority || authority.terminated !== null || authority.agent_id !== record.agent_id) return false;
+      this.save({ ...authority, agent_id: agentId, arguments: args });
+      // A round trip through another owner must not revive authority to
+      // complete an invocation proposed before the handoff.
+      if (this.get<ScopedBootstrapRequest[]>(record.id, scopedBootstrapKind, []).length)
+        this.put(record.id, scopedBootstrapKind, []);
+      if (input) {
+        this.saveQueue(record.id, [...this.loadQueue(record.id), input]);
+        this.beforeFixtureHandoffCommit?.(input.content);
+      }
+      return true;
+    });
+  }
+  commitChildMessage(parent: string, child: string, build: () => QueuedMessage) {
+    return this.storage.transactionSync(() => {
+      if (this.deletionRoot(parent) || this.deletionRoot(child)) throw Error("Thread is being deleted");
+      const source = this.load(parent);
+      const target = this.load(child);
+      if (!source || source.terminated !== null || !source.children.some(entry => entry.reference === child) ||
+        !target || target.parent_id !== parent || target.terminated !== null)
+        throw Error("No active child for the parent");
+      const entry = build();
+      this.saveQueue(child, [...this.loadQueue(child), entry]);
+      return entry;
+    });
+  }
+  commitChildResult(child: string, parent: string, startedAt: number, status: ThreadRecord["status"],
+    build: () => QueuedMessage) {
+    if (status.state !== "idle" && status.state !== "failed") throw Error("Invalid terminal child status");
+    return this.storage.transactionSync(() => {
+      if (this.deletionRoot(child) || this.deletionRoot(parent)) return null;
+      const source = this.load(child);
+      const target = this.load(parent);
+      if (!source || source.parent_id !== parent || source.terminated !== null ||
+        source.status.state !== "running" || source.status.since !== startedAt ||
+        !target || target.terminated !== null) return null;
+      const entry = target.children.find(item => item.reference === child);
+      if (!entry) return null;
+      // Use the persisted relationship mode. Explicit completion changes
+      // the registry status but must not copy files, queue or wake the parent.
+      const queued = entry.parentCommunication === "explicit" ? null : build();
+      entry.status = status.state;
+      // A restart after accepting the parent delivery must not declare the
+      // source execution lost. Persist the terminal state in this transaction;
+      // no recovery marker can be inherited by a later execution.
+      this.save({ ...source, status });
+      this.save(target);
+      if (queued) this.saveQueue(parent, [...this.loadQueue(parent), queued]);
+      return { queued };
+    });
+  }
+  loadQueue(id: string) { return this.get<QueueEntry[]>(id, "queue", []); }
+  saveQueue(id: string, queue: QueueEntry[]) {
+    const tail = queue.at(-1);
+    if (!this.beforeFixtureQueueCommit || tail?.kind !== "message") {
+      this.put(id, "queue", queue);
+      return;
+    }
+    this.storage.transactionSync(() => {
+      this.put(id, "queue", queue);
+      this.beforeFixtureQueueCommit?.(tail.content);
+    });
+  }
+  loadEffects(id: string) { return this.get<ScheduledEffect[]>(id, "effects", []); }
+  saveEffects(id: string, effects: ScheduledEffect[]) { this.put(id, "effects", effects); }
+  loadKv(id: string): Record<string, unknown> {
+    return Object.assign(Object.create(null), this.get<Record<string, unknown>>(id, "kv", {}));
+  }
+  saveKv(id: string, kv: Record<string, unknown>) {
+    const encoder = new TextEncoder();
+    const entries = Object.entries(kv);
+    if (entries.length > 1024) throw Error("Thread KV 1024-key cap exceeded");
+    for (const [name, value] of entries) {
+      if (encoder.encode(name).length > 512) throw Error("Thread KV 512-byte key cap exceeded");
+      if (encoder.encode(JSON.stringify(value)).length > 64 * 1024) throw Error("Thread KV 64-KiB value cap exceeded");
+    }
+    if (encoder.encode(JSON.stringify(kv)).length > 1024 * 1024) throw Error("Thread KV 1-MiB store cap exceeded");
+    this.put(id, "kv", kv);
+  }
+  filesRoot(id: string) { return id; }
+  files(id: string) { return new SqliteThreadFiles(this, id); }
+  deletionRoot(id: string) {
+    return this.sql.exec<{ root: string }>("SELECT root FROM sa_deletion_fence WHERE id=?", id).toArray()[0]?.root ?? null;
+  }
+
+  beginDeletion(root: string) {
+    return this.storage.transactionSync(() => {
+      const row = this.load(root);
+      if (!row) return null;
+      const byParent = new Map<string, string[]>();
+      for (const record of this.list()) {
+        if (!record.parent_id) continue;
+        const ids = byParent.get(record.parent_id) ?? [];
+        ids.push(record.id);
+        byParent.set(record.parent_id, ids);
+      }
+      const selected = new Set([root]);
+      for (const parent of selected) {
+        for (const id of byParent.get(parent) ?? []) selected.add(id);
+      }
+      for (const id of selected) {
+        const existing = this.deletionRoot(id);
+        if (existing && existing !== root) throw Error("An overlapping thread deletion remains in progress");
+        this.sql.exec("INSERT OR IGNORE INTO sa_deletion_fence VALUES(?,?)", id, root);
+      }
+      return { ids: [...selected], parent: row.parent_id };
+    });
+  }
+
+  completeDeletion(root: string, parent: string | null) {
+    return this.storage.transactionSync(() => {
+      const ids = this.sql.exec<{ id: string }>("SELECT id FROM sa_deletion_fence WHERE root=?", root).toArray().map(r => r.id);
+      if (parent) {
+        const row = this.load(parent);
+        if (row && !this.deletionRoot(parent)) {
+          row.children = row.children.filter(child => child.reference !== root);
+          this.save(row);
+        }
+      }
+      for (const id of ids) {
+        for (const table of ["sa_file_parts", "sa_files", "sa_document_parts", "sa_documents"])
+          this.sql.exec("DELETE FROM " + table + " WHERE id=?", id);
+      }
+      // The fence remains as a tombstone; it contains UUIDs, not thread data.
+      return ids;
+    });
+  }
+
+  destroy(id: string) {
+    for (const child of this.load(id)?.children ?? []) this.destroy(child.reference);
+    this.storage.transactionSync(() => {
+      for (const table of ["sa_file_parts", "sa_files", "sa_document_parts", "sa_documents"]) this.sql.exec("DELETE FROM " + table + " WHERE id=?", id);
+    });
+  }
+}

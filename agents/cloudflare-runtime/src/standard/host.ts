@@ -1,0 +1,744 @@
+import { DurableObject } from "cloudflare:workers";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { Message, ThreadEndpointAuth, ThreadState, ThreadUser } from "@standardagents/spec";
+import { parseQualifiedName } from "@standardagents/spec";
+import { Buffer } from "node:buffer";
+import { z } from "zod";
+import { HttpError, handle, json, parse, readJson } from "../contracts";
+import { Runtime } from "./.engine/runtime.js";
+import type { RuntimeOptions } from "./.engine/runtime.js";
+import type { Thread } from "./.engine/thread.js";
+import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
+import { GLOBAL_SCOPE, publicAgentId, registerCatalog } from "./registry";
+import type { LocalModule, PackedModule } from "./registry";
+import { SqliteThreadStore } from "./store";
+import { StreamTickets, publishMessage, publishRuntimeEvent, ticketPath, upgradeStream, wantsUpgrade } from "./client-stream";
+import { clientCreateThread, clientUpdateThread, describeAgent, readAgent, threadListEntry, threadPagination, threadSummary } from "./client-threads";
+import { clientMessageResponse, hasClientMessageRoute } from "./client-messages";
+import { endpointCaller, endpointError, invokeEndpoint, parseEndpointPath, registerEndpoints } from "./endpoints";
+
+export interface StandardEndpointIngress {
+  prefix?: string;
+  // Intermediate HTTP conformance harness only. Leave disabled for deployment
+  // until the full client route set and WebSocket contract are implemented.
+  testClientApi?: true;
+  // Optional fixture catalog/directory. The application supplies a tenant for
+  // a verified identity; do not let an external caller select the partition.
+  managedTenant?(caller: ThreadUser, env: StandardEnv): string | Promise<string>;
+  managedAdmin?(caller: ThreadUser, env: StandardEnv): boolean | Promise<boolean>;
+  pauseFixtureHandlerClaim?(message: Message, env: StandardEnv): Promise<void> | undefined;
+  beforeFixtureMessageWrite?(messages: readonly Message[]): void;
+  beforeFixtureHandoffCommit?(content: string): void;
+  beforeFixtureQueueCommit?(content: string): void;
+  pauseFixtureChildMessageAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
+  pauseFixtureChildResultAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
+  pauseFixtureHandoffAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
+  fixtureRecoveryAlarmMs?(env: StandardEnv): number | undefined;
+  deferFixtureScopedKick?(env: StandardEnv): boolean;
+  failFixtureDeletionAfterFence?(req: Request): boolean;
+  // These callbacks are a trusted application boundary. The location must
+  // come from an application-owned directory, not an unverified tenant header.
+  locate(req: Request, env: StandardEnv, thread: string): Promise<{ tenant: string; tree: string } | null>;
+  authenticate(req: Request, env: StandardEnv): Promise<ThreadUser | null>;
+  // Evaluated against resolved canonical location and thread, never just a role string.
+  canAccess(caller: ThreadUser, location: { tenant: string; tree: string }, thread: string,
+    env: StandardEnv): boolean | Promise<boolean>;
+}
+
+export interface StandardEnv {
+  STANDARD_TREES: DurableObjectNamespace;
+  STANDARD_STORAGE_KEY: string;
+}
+
+const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/);
+const base = z.object({ tenant: id, tree: id });
+const create = base.extend({ package: z.string().min(1).max(200), agent: id }).strict();
+const access = base.extend({ thread: z.uuid() }).strict();
+const inbound = access.extend({ content: z.string().min(1).max(8192) }).strict();
+const isClientVariables = (path: readonly string[]) => path[0] === "variables";
+const scopedValues = z.strictObject({
+  values: z.record(z.string().min(1).max(256), z.string().min(1).max(8192)),
+});
+const isClientStop = (path: readonly string[]) => path.length === 1 && path[0] === "stop";
+async function hasBodyBytes(req: Request) {
+  const reader = req.body?.getReader();
+  if (!reader) return false;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) return false;
+      if (part.value.byteLength) {
+        void reader.cancel().catch(() => undefined);
+        return true;
+      }
+    }
+  } finally { reader.releaseLock(); }
+}
+const paths = new Set(["/threads/create", "/threads/message", "/threads/status", "/threads/terminate"]);
+
+function decodeKey(value: unknown) {
+  if (typeof value !== "string" || !/^[a-fA-F0-9]{64}$/.test(value)) throw Error("Invalid standard storage key");
+  return Buffer.from(value, "hex");
+}
+
+type Catalog = Awaited<ReturnType<typeof registerCatalog>>;
+class CloudRuntime extends Runtime {
+  #deferStart = new AsyncLocalStorage<boolean>();
+  #bootstrap = new Map<string, Promise<void>>();
+  constructor(options: RuntimeOptions, private readonly catalog: Catalog,
+    private readonly rootPackage: string, private readonly namespace: AsyncLocalStorage<string>) {
+    super(options);
+    Object.defineProperty(this, "registry", {
+      get: () => catalog.scope(namespace.getStore() ?? rootPackage),
+    });
+  }
+  private packageOf(ref: string) { return parseQualifiedName(ref)[0] ?? this.rootPackage; }
+  registryFor(ref: string) { return this.catalog.scope(this.packageOf(ref)); }
+  currentToolNamespace() { return this.namespace.getStore() ?? this.rootPackage; }
+  withQueuedToolNamespace<T>(origin: string | undefined, callback: () => T): T {
+    // Older entries have no origin and retain the current agent's scope.
+    return this.namespace.run(origin ?? this.currentToolNamespace(), callback);
+  }
+  override createThread(input: CreateThreadInput, suppressStarts = false): Promise<Thread> {
+    return this.namespace.run(this.packageOf(input.agentId), () =>
+      this.#deferStart.run(suppressStarts || this.#deferStart.getStore() === true, () => super.createThread(input)));
+  }
+  override spawnImmediate(thread: Thread): Promise<void> {
+    return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.spawnImmediate(thread));
+  }
+  hasRecordedStop(thread: Thread) {
+    const store = this.store as unknown as SqliteThreadStore;
+    return store.get<number | null>(thread.threadId, "user_stop_since", null) === thread.data.status.since;
+  }
+  finishQueuedTool(thread: Thread, outcome: "interrupted" | "aborted") {
+    const store = this.store as unknown as SqliteThreadStore;
+    const message = store.finishQueuedTool(thread.threadId, thread.messages, outcome);
+    if (message) this.notify({ type: "message", threadId: thread.threadId, message });
+  }
+  recoverInterruptedWork(thread: Thread) {
+    if (this.isBusy(thread.threadId)) return;
+    const store = this.store as unknown as SqliteThreadStore;
+    if (store.deletionRoot(thread.threadId)) return;
+    const stopped = this.hasRecordedStop(thread);
+    this.finishQueuedTool(thread, stopped ? "aborted" : "interrupted");
+    const recovered = store.finishHandler(thread.threadId, thread.messages, stopped ? "aborted" : "interrupted");
+    if (!recovered) return;
+    if (!stopped) console.error(JSON.stringify({ origin: "standard-runtime", type: "handler_interrupted",
+      threadId: thread.threadId, messageId: recovered.messageId }));
+    if (recovered.message) this.notify({ type: "message_updated", threadId: thread.threadId, message: recovered.message });
+  }
+  override start(thread: Thread, side: "a" | "b" = "a") {
+    if (this.#deferStart.getStore()) return Promise.resolve();
+    const store = this.store as unknown as SqliteThreadStore;
+    if (store.deletionRoot(thread.threadId)) return Promise.resolve();
+    this.recoverInterruptedWork(this.threadFor(thread.data));
+    // Compatibility for existing rows created by the deferred-bootstrap build.
+    if (!store.get(thread.threadId, "defer_bootstrap", false))
+      return this.namespace.run(this.packageOf(thread.data.agent_id), () => super.start(this.threadFor(thread.data), side));
+    return this.namespace.run(this.packageOf(thread.data.agent_id), async () => {
+      let pending = this.#bootstrap.get(thread.threadId);
+      if (!pending) {
+        pending = this.spawnImmediate(thread).then(() => { store.put(thread.threadId, "defer_bootstrap", false); });
+        this.#bootstrap.set(thread.threadId, pending);
+      }
+      try { await pending; } finally { this.#bootstrap.delete(thread.threadId); }
+      if (store.deletionRoot(thread.threadId)) return;
+      return super.start(this.threadFor(thread.data), side);
+    });
+  }
+  async drainDeletion(ids: string[]) {
+    await Promise.allSettled(ids.map(id => this.#bootstrap.get(id)));
+    await this.waitForDeletion(ids);
+  }
+  override runEffect(threadId: string, effectId: string) {
+    if ((this.store as unknown as SqliteThreadStore).deletionRoot(threadId)) return Promise.resolve();
+    const row = this.store.load(threadId);
+    // Qualified scheduled effects keep their originating package even if a
+    // supported cross-package handoff changed the agent on the thread.
+    const effect = this.store.loadEffects(threadId).find(e => e.id === effectId);
+    const origin = effect ? parseQualifiedName(effect.name)[0] : undefined;
+    return this.namespace.run(origin ?? this.packageOf(row?.agent_id ?? ""),
+      () => super.runEffect(threadId, effectId));
+  }
+  override scheduleEffect() {}
+}
+
+export function standardHost(packages: ReadonlyMap<string, PackedModule>,
+  envLookup: (env: StandardEnv, name: string) => string | undefined = () => undefined,
+  ingress?: StandardEndpointIngress, local?: LocalModule) {
+  const prefix = ingress?.prefix ?? "/standard/threads";
+  if (!/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(prefix)) throw Error("Invalid thread endpoint prefix");
+  if (packages.has(GLOBAL_SCOPE)) throw Error("Reserved local definition scope");
+  const scopeIds = [...packages.keys(), ...(local ? [GLOBAL_SCOPE] : [])];
+  const routes = new Map<string, { threadEndpoints?: LocalModule["threadEndpoints"] }>(packages);
+  if (local) routes.set(GLOBAL_SCOPE, local);
+  const matchEndpoint = registerEndpoints(routes);
+  const apiPrefix = prefix.slice(0, -"/threads".length);
+  if (ingress?.testClientApi && !prefix.endsWith("/threads"))
+    throw Error("The client fixture must use a threads prefix");
+  const ticketsKey = "ohagent.standard.stream-ticket-authority.v1";
+  const upgradePath = "/__ohagent_standard_stream";
+  let workerCatalog: ReturnType<typeof registerCatalog> | undefined;
+  const catalogForMetadata = () => workerCatalog ??= registerCatalog(packages, undefined, local).catch(error => {
+    workerCatalog = undefined;
+    throw error;
+  });
+  const managedName = (tenant: string, pkg: string) => JSON.stringify(["managed", tenant, pkg]);
+  class StandardTree extends DurableObject<StandardEnv> {
+    #store: SqliteThreadStore;
+    #active: Promise<void> | undefined;
+    #catalog: ReturnType<typeof registerCatalog> | undefined;
+    #namespace = new AsyncLocalStorage<string>();
+    #runtime: CloudRuntime | undefined;
+    #tickets: StreamTickets | undefined;
+    #deleting = new Map<string, Promise<string[]>>();
+
+    constructor(ctx: DurableObjectState, env: StandardEnv) {
+      super(ctx, env);
+      this.#store = new SqliteThreadStore(ctx.storage, decodeKey(env.STANDARD_STORAGE_KEY),
+        ingress?.testClientApi ? ingress.beforeFixtureMessageWrite : undefined,
+        ingress?.testClientApi && ingress.pauseFixtureHandlerClaim
+          ? message => ingress.pauseFixtureHandlerClaim?.(message, env) : undefined,
+        ingress?.testClientApi ? ingress.beforeFixtureHandoffCommit : undefined,
+        ingress?.testClientApi && ingress.pauseFixtureHandoffAfterCommit
+          ? content => ingress.pauseFixtureHandoffAfterCommit?.(content, env) : undefined,
+        ingress?.testClientApi ? ingress.beforeFixtureQueueCommit : undefined,
+        ingress?.testClientApi && ingress.pauseFixtureChildMessageAfterCommit
+          ? content => ingress.pauseFixtureChildMessageAfterCommit?.(content, env) : undefined,
+        ingress?.testClientApi && ingress.pauseFixtureChildResultAfterCommit
+          ? content => ingress.pauseFixtureChildResultAfterCommit?.(content, env) : undefined);
+      if (ingress?.testClientApi)
+        ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
+    }
+
+    async issueStreamTicket(pathname: string, caller: ThreadUser) {
+      this.#tickets ??= new StreamTickets(this.ctx.storage.sql);
+      return this.#tickets.issue(pathname, caller);
+    }
+
+    async redeemStreamTicket(ticket: string, pathname: string) {
+      this.#tickets ??= new StreamTickets(this.ctx.storage.sql);
+      return this.#tickets.redeem(ticket, pathname);
+    }
+
+    async #getProject(packageId: string) {
+      const pack = packages.get(packageId);
+      const version = packageId === GLOBAL_SCOPE ? local?.revision :
+        pack?.__meta.packageId === packageId ? pack.__meta.version : undefined;
+      if (!version) throw new HttpError(404, "package_not_installed");
+      const expected = this.#store.get<string | null>("", "package", null);
+      if (expected && expected !== packageId + "@" + version) throw new HttpError(409, "package_version_conflict");
+      this.#catalog ??= registerCatalog(packages, (origin, hook) => ({
+        ...hook, execute: (...args: Parameters<typeof hook.execute>) =>
+          this.#namespace.run(origin, () => hook.execute(...args)),
+      }), local).catch(error => { this.#catalog = undefined; throw error; });
+      const catalog = await this.#catalog;
+      const versions = catalog.versions();
+      const checkpoint = this.#store.get<unknown | null>("", "package_versions", null);
+      if (checkpoint && JSON.stringify(checkpoint) !== JSON.stringify(versions))
+        throw new HttpError(409, "package_version_conflict");
+      return { catalog, project: catalog.installed.get(packageId)! };
+    }
+    #createRuntime(catalog: Catalog, packageId: string) {
+      return new CloudRuntime({ registry: catalog.scope(packageId),
+        store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0,
+        streamAssistant: ingress?.testClientApi,
+        onEvent: event => {
+          if (event.type === "handler_failed") {
+            // Exception text may include provider responses or instance
+            // secrets. Log the runtime failure and its correlation IDs only.
+            console.error(JSON.stringify({ origin: "standard-runtime", ...event }));
+          }
+          if (ingress?.testClientApi && !this.#store.deletionRoot(event.threadId))
+            publishRuntimeEvent(this.ctx, event);
+        } },
+        catalog, packageId, this.#namespace);
+    }
+
+    #kick() {
+      if (this.#active) return;
+      // Persist recovery before starting work. A handler that fired an alarm
+      // can await this write and let Cloudflare retry it if arming fails.
+      const armed = this.#armRecovery();
+      const run = armed.then(() => this.#pump()).finally(() => { this.#active = undefined; });
+      this.#active = run;
+      this.ctx.waitUntil(run);
+      return armed;
+    }
+
+    async #armRecovery() {
+      const fixtureDelay = ingress?.testClientApi ? ingress.fixtureRecoveryAlarmMs?.(this.env) : undefined;
+      await this.ctx.storage.setAlarm(Date.now() + (fixtureDelay ?? 30_000));
+      // setAlarm can enqueue a storage write; don't acknowledge a consumed
+      // alarm, or dispatch the protected work, before the write is durable.
+      await this.ctx.storage.sync();
+    }
+
+    // Private binding inspection for the workerd recovery fixture, not a client route.
+    async fixtureAlarmTime() {
+      if (!ingress?.testClientApi || !ingress.fixtureRecoveryAlarmMs?.(this.env))
+        throw Error("Fixture alarm inspection is disabled");
+      return this.ctx.storage.getAlarm();
+    }
+
+    async #pump() {
+      const full = this.#store.get<string | null>("", "package", null);
+      if (!full) { await this.ctx.storage.deleteAlarm(); return; }
+      const packageId = full.slice(0, full.lastIndexOf("@"));
+      const { catalog } = await this.#getProject(packageId);
+      this.#runtime ??= this.#createRuntime(catalog, packageId);
+      const runtime = this.#runtime;
+      const starts: Promise<void>[] = [];
+      for (const row of this.#store.list()) {
+        if (row.terminated || this.#store.deletionRoot(row.id)) continue;
+        const thread = runtime.threadFor(row);
+        runtime.recoverInterruptedWork(thread);
+        if (row.status.state === "running" && !runtime.isBusy(row.id)) {
+          const stopped = runtime.hasRecordedStop(thread);
+          row.status = stopped ? { state: "idle", since: Date.now() * 1000, reason: "aborted_by_user" }
+            : { state: "failed", since: Date.now() * 1000, reason: "execution_lost" };
+          this.#store.save(row);
+          thread.data.status = row.status;
+        }
+        await runtime.drainDueEffects(thread);
+        const first = this.#store.loadQueue(row.id)[0];
+        if (first) starts.push(runtime.start(thread, first.side));
+      }
+      await Promise.all(starts);
+      await runtime.settle();
+      await this.ctx.blockConcurrencyWhile(async () => {
+        let next = Infinity;
+        for (const row of this.#store.list()) {
+          if (row.terminated || this.#store.deletionRoot(row.id)) continue;
+          if (this.#store.loadQueue(row.id).length) next = Math.min(next, Date.now() + 1);
+          for (const eff of this.#store.loadEffects(row.id)) next = Math.min(next, Math.ceil(eff.scheduledAt / 1000));
+        }
+        if (Number.isFinite(next)) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next));
+        else await this.ctx.storage.deleteAlarm();
+      });
+    }
+
+    override async alarm() {
+      if (this.#active) {
+        const busy = await this.ctx.blockConcurrencyWhile(async () => {
+          if (!this.#active) return false;
+          // A pump can still be active when the watchdog alarm fires.
+          // Keep a durable recovery wake without duplicating that pump or
+          // replacing a more specific alarm installed by its final drain.
+          if ((await this.ctx.storage.getAlarm()) === null)
+            await this.#armRecovery();
+          return true;
+        });
+        if (busy) return;
+      }
+      // Only one alarm handler runs at a time. Return after arming so a long
+      // effect or turn cannot block its own successor recovery alarm.
+      await this.#kick();
+    }
+
+    async createManagedThread(packageId: string, agent: string, owner: string, tags: string[], env: Record<string, string>) {
+      const qualified = packageId + "/" + agent;
+      const { catalog, project } = await this.#getProject(packageId);
+      if (!project.entryAgents.has(agent)) throw Error("Agent is not a package entry");
+      this.#store.put("", "package", project.packageId + "@" + project.version);
+      this.#store.put("", "package_versions", catalog.versions());
+      this.#runtime ??= this.#createRuntime(catalog, packageId);
+      const thread = await this.#runtime.createThread({ agentId: qualified, userId: owner, env }, true);
+      this.#store.put(thread.threadId, "tags", tags);
+      // Immediate relationships exist now, but this request must not run a turn.
+      return { threadId: thread.threadId, agent_id: publicAgentId(qualified) };
+    }
+
+    managedOwner(threadId: string) {
+      const record = this.#store.load(threadId);
+      return record ? { owner: record.user_id } : null;
+    }
+
+    async #deleteManagedThread(threadId: string, injectedFailure: boolean) {
+      const existing = this.#deleting.get(threadId);
+      if (existing) return existing;
+      const selection = this.#store.beginDeletion(threadId);
+      if (!selection) throw new HttpError(404, "thread_not_found");
+      for (const id of selection.ids) {
+        for (const socket of this.ctx.getWebSockets(id)) {
+          try { socket.close(1000, "Thread deleted"); } catch { /* already closed */ }
+        }
+      }
+      const work = (async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            this.#runtime?.drainDeletion(selection.ids) ?? Promise.resolve(),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(Error("Thread deletion is waiting for execution to stop")), 2000);
+            }),
+          ]);
+        } finally { clearTimeout(timer); }
+        if (injectedFailure) throw Error("Fixture storage failure after deletion fence");
+        const removed = this.#store.completeDeletion(threadId, selection.parent);
+        this.#runtime?.forgetDeleted(removed, selection.parent);
+        return [threadId, ...removed.filter(id => id !== threadId)];
+      })();
+      this.#deleting.set(threadId, work);
+      try { return await work; } finally { this.#deleting.delete(threadId); }
+    }
+
+    async managedThreadResponse(req: Request, threadId: string, injectedFailure = false) {
+      try {
+        if (req.method === "DELETE") {
+          const ids = await this.#deleteManagedThread(threadId, injectedFailure);
+          return Response.json({ success: true, threadId, deletedThreadIds: ids, deletedCount: ids.length });
+        }
+        const input = req.method === "PATCH" ? parse(clientUpdateThread, await readJson(req, 48000, true)) : null;
+        const catalog = await catalogForMetadata();
+        const record = this.#store.load(threadId);
+        if (!record) return endpointError(404, "thread_not_found", "Thread not found");
+        if (input) {
+          if (this.#store.deletionRoot(threadId)) return endpointError(503, "thread_deleting", "Thread is being deleted");
+          this.#store.storage.transactionSync(() => {
+            this.#store.put(threadId, "tags", input.tags);
+            this.#store.put(threadId, "tags_updated", Date.now() * 1000);
+          });
+          return Response.json(threadSummary(record, input.tags));
+        }
+        const pkg = parseQualifiedName(record.agent_id)[0];
+        const agent = pkg ? catalog.installed.get(pkg)?.registry.agents.get(parseQualifiedName(record.agent_id)[1]) : undefined;
+        return Response.json({
+          thread: { ...threadSummary(record, this.#store.get(threadId, "tags", [])),
+            parent: record.parent_id, terminated: record.terminated },
+          agent: agent ? readAgent(publicAgentId(record.agent_id), agent) : null,
+          status: record.status,
+        });
+      } catch (error) {
+        if (error instanceof HttpError) return endpointError(error.status === 413 ? 400 : error.status, error.code, error.message);
+        return endpointError(503, "thread_failed", "Thread request did not complete");
+      }
+    }
+
+    async listManagedThreads(owner: string | null, onlyAgent: string | null) {
+      const catalog = await catalogForMetadata();
+      return this.#store.list().filter(record =>
+        (owner === null || record.user_id === owner) && (onlyAgent === null || publicAgentId(record.agent_id) === onlyAgent)).map(record => {
+        const [pkg, name] = parseQualifiedName(record.agent_id);
+        const agent = pkg ? catalog.installed.get(pkg)?.registry.agents.get(name) : undefined;
+        const messages = this.#store.loadMessages(record.id);
+        const last = messages.reduce<typeof messages[number] | undefined>((latest, item) =>
+          !item.silent && (!latest || item.created_at >= latest.created_at) ? item : latest, undefined);
+        return threadListEntry(record, this.#store.get(record.id, "tags", []),
+          this.#store.get(record.id, "tags_updated", 0), last, agent);
+      });
+    }
+
+    // A Worker Service/DO binding is the only caller of this internal RPC.
+    async invokePackedEndpoint(req: Request, threadId: string, auth: ThreadEndpointAuth) {
+      const parsed = parseEndpointPath(new URL(req.url), prefix);
+      if (!parsed || "error" in parsed || parsed.thread !== threadId)
+        return endpointError(400, "invalid_thread_id", "Invalid thread ID");
+      const isMessageRoute = ingress?.testClientApi && hasClientMessageRoute(parsed.path);
+      const stop = ingress?.testClientApi && isClientStop(parsed.path);
+      const variables = ingress?.testClientApi && isClientVariables(parsed.path);
+      if ((isMessageRoute || stop || variables) && !auth.caller) return endpointError(401, "unauthenticated", "Authentication is required");
+      if ((isMessageRoute || stop || variables) && !auth.threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
+      if (stop && req.method !== "POST")
+        return endpointError(404, "route_not_found", "Thread client route not found");
+      if (stop && await hasBodyBytes(req))
+        return endpointError(400, "unexpected_body", "Stop does not take a request body");
+      const record = this.#store.load(threadId);
+      if (!record) return endpointError(404, "thread_not_found", "Thread not found");
+      if (this.#store.deletionRoot(threadId))
+        return isMessageRoute && req.method === "POST"
+          ? endpointError(423, "thread_terminated", "Thread cannot accept work")
+          : endpointError(503, "thread_deleting", "Thread is being deleted");
+      if (stop) {
+        if (record.status.state === "running" && this.#runtime?.isBusy(threadId)) {
+          // Save the request for this run before signaling. A later run
+          // has a different start timestamp and never inherits the stop.
+          this.#store.put(threadId, "user_stop_since", record.status.since);
+          this.#runtime.abortByUser(threadId);
+        }
+        return Response.json({ status: "stopped" });
+      }
+      const found = isMessageRoute || variables ? undefined : matchEndpoint(req.method, parsed.path);
+      if (!isMessageRoute && !variables && !found) return endpointError(404, "endpoint_not_found", "Thread endpoint not found");
+      try {
+        const full = this.#store.get<string>("", "package", "");
+        const packageId = full.slice(0, full.lastIndexOf("@"));
+        const { catalog } = await this.#getProject(packageId);
+        if (variables) {
+          const requestId = parsed.path[1];
+          if (parsed.path.length !== 2 || !z.uuid().safeParse(requestId).success)
+            return endpointError(404, "variable_request_not_found", "Variable request not found");
+          const pending = this.#store.readScopedBootstrap(threadId, requestId!);
+          const headers = { "Cache-Control": "no-store" };
+          if (req.method === "GET") {
+            if (!pending) return endpointError(404, "variable_request_not_found", "Variable request not found");
+            return Response.json({ missing: pending.missing,
+              ...(pending.childThreadId && { childThreadId: pending.childThreadId }) }, { headers });
+          }
+          if (req.method !== "POST")
+            return endpointError(405, "method_not_allowed", "Scoped variable submission requires POST");
+          // Viewing a thread (including as fixture admin) is not sufficient
+          // to install credentials for one of its child instances.
+          const caller = auth.caller!.id;
+          if (record.user_id !== caller)
+            return endpointError(403, "forbidden", "Only the parent thread owner can submit values");
+          if (!pending) return endpointError(404, "variable_request_not_found", "Variable request not found");
+          if (pending.childThreadId)
+            return endpointError(409, "variable_request_completed", "Variable request was already completed");
+          const { values } = parse(scopedValues, await readJson(req, 48_000, true));
+          this.#runtime ??= this.#createRuntime(catalog, packageId);
+          const runtime = this.#runtime;
+          const accepted = await this.ctx.blockConcurrencyWhile(async () => {
+            try {
+              if (await this.ctx.storage.getAlarm() === null) await this.#armRecovery();
+              // Authorization, child and queue, and the one-use receipt share
+              // one SQLite transaction. No package code is run.
+              const outcome = this.#store.completeScopedBootstrap(threadId, requestId!, caller, values,
+                (parent, request, launch) => this.#namespace.run(parseQualifiedName(parent.agent_id)[0] ?? packageId,
+                  () => runtime.completeScopedChild(parent, request, launch, values)));
+              if (outcome.status === "accepted")
+                runtime.threadFor(outcome.parent).data.children = outcome.parent.children;
+              return outcome;
+            } catch {
+              // Don't expose request values in diagnostics or reset the object
+              // by rejecting blockConcurrencyWhile after a rolled-back write.
+              return { status: "failed" } as const;
+            }
+          });
+          switch (accepted.status) {
+            case "unavailable": return endpointError(404, "variable_request_not_found", "Variable request not found");
+            case "invalid": return endpointError(400, "invalid_variable_names", "Submit exactly the requested variable names");
+            case "unsupported": return endpointError(409, "variable_request_unsupported", "Deferred launch is not supported for this request");
+            case "stale": return endpointError(409, "variable_request_changed", "Deferred launch is currently unavailable");
+            case "completed": return endpointError(409, "variable_request_completed", "Variable request was already completed");
+            case "failed": return endpointError(500, "variable_request_failed", "Deferred launch could not be accepted");
+            case "accepted":
+              if (!ingress?.deferFixtureScopedKick?.(this.env)) this.#kick();
+              return Response.json({ childThreadId: accepted.childThreadId }, { status: 202, headers });
+          }
+        }
+        this.#runtime ??= this.#createRuntime(catalog, packageId);
+        const live = this.#runtime.threadFor(record);
+        if (!found)
+          return await this.#namespace.run(parseQualifiedName(record.agent_id)[0] ?? packageId,
+            () => clientMessageResponse(req, parsed.path, live, this.#store, () => this.#kick(),
+              message => publishMessage(this.ctx, threadId, message)));
+        // Keep the canonical thread/store and concurrent execution untouched.
+        // Endpoint methods still see at-rest context even during an active turn.
+        const atRest = new Proxy(live, {
+          get: (target, key, receiver) =>
+            key === "execution" || key === "activePrompt" || key === "activeSide" ? null :
+              key === "activeEnvDefaults" ? {} : Reflect.get(target, key, receiver),
+        });
+        const response = await this.#namespace.run(found.packageId, async () =>
+          invokeEndpoint(await found.handler(), req, atRest as unknown as ThreadState, found.params, auth));
+        // Handlers can enqueue work or schedule effects between turns.
+        this.#kick();
+        return response;
+      } catch (error) {
+        if ((isMessageRoute || variables) && error instanceof HttpError)
+          return endpointError(error.status === 413 ? 400 : error.status, error.code, error.message);
+        return endpointError(500, "endpoint_failed", "Thread endpoint failed");
+      }
+    }
+
+    override async fetch(req: Request) {
+      const url = new URL(req.url);
+      // This route is reachable only over the private Durable Object binding.
+      // The public Worker constructs the request after evaluating authorization.
+      if (ingress?.testClientApi && url.pathname === upgradePath) {
+        const thread = url.searchParams.get("thread") ?? "";
+        const record = this.#store.load(thread);
+        if (!record) return endpointError(404, "thread_not_found", "Thread not found");
+        if (this.#store.deletionRoot(thread)) return endpointError(503, "thread_deleting", "Thread is being deleted");
+        if (!wantsUpgrade(req)) return endpointError(400, "websocket_required", "WebSocket upgrade is required");
+        return upgradeStream(this.ctx, req, thread, record.status);
+      }
+      return handle(async () => {
+        const path = new URL(req.url).pathname;
+        const raw = await readJson(req);
+        if (path === "/threads/create") {
+          const value = parse(create, raw);
+          return this.ctx.blockConcurrencyWhile(() => handle(async () => {
+            const { catalog, project } = await this.#getProject(value.package);
+            const qualified = value.package + "/" + value.agent;
+            if (!project.entryAgents.has(value.agent)) throw new HttpError(404, "not_an_entry_agent");
+            const existing = this.#store.get<string | null>("", "root", null);
+            if (existing) {
+              const root = this.#store.load(existing);
+              const createdWith = this.#store.get<string>("", "root_agent", root?.agent_id ?? "");
+              if (!root || (createdWith !== qualified && createdWith !== value.agent)) throw new HttpError(409, "thread_conflict");
+              return json({ thread: existing, package: project.packageId, version: project.version });
+            }
+            this.#store.put("", "package", project.packageId + "@" + project.version);
+            this.#store.put("", "package_versions", catalog.versions());
+            this.#runtime ??= this.#createRuntime(catalog, value.package);
+            const thread = await this.#runtime.createThread({ agentId: qualified });
+            this.#store.put("", "root_agent", qualified);
+            this.#store.put("", "root", thread.threadId);
+            this.#kick();
+            return json({ thread: thread.threadId, package: project.packageId, version: project.version }, 201);
+          }));
+        }
+        const value = parse(path === "/threads/message" ? inbound : access, raw);
+        const record = this.#store.load(value.thread);
+        if (!record) throw new HttpError(404, "thread_not_found");
+        if (path === "/threads/status") return json({ status: record.status, messages: this.#store.loadMessages(value.thread),
+          children: record.children, terminated: record.terminated });
+        if (path === "/threads/message") {
+          if (!("content" in value)) throw new HttpError(400, "invalid_payload");
+          return this.ctx.blockConcurrencyWhile(() => handle(async () => {
+            if (this.#store.load(value.thread)?.terminated) throw new HttpError(409, "thread_terminated");
+            // Persist an alarm before accepting work. The queue is consumed at
+            // the engine's next standard step boundary, including active turns.
+            const wake = await this.ctx.storage.getAlarm();
+            if (wake === null) await this.ctx.storage.setAlarm(Date.now() + 1);
+            const queued = this.#store.loadQueue(value.thread);
+            const messageId = crypto.randomUUID();
+            queued.push({ kind: "message", id: messageId, side: "a", role: "user", silent: false,
+              content: value.content as string, createdAt: Date.now() * 1000, metadata: {}, attachments: [] });
+            this.#store.saveQueue(value.thread, queued);
+            this.#kick();
+            return json({ accepted: true, messageId }, 202);
+          }));
+        }
+        if (path === "/threads/terminate") {
+          const full = this.#store.get<string>("", "package", "");
+          if (!full) throw new HttpError(404, "thread_not_found");
+          const packageId = full.slice(0, full.lastIndexOf("@"));
+          const { catalog } = await this.#getProject(packageId);
+          this.#runtime ??= this.#createRuntime(catalog, packageId);
+          await this.#runtime.threadFor(record).terminate();
+          return json({ terminated: true });
+        }
+        throw new HttpError(404, "not_found");
+      });
+    }
+  }
+
+  return { StandardTree, worker: {
+    async fetch(req: Request, env: StandardEnv) {
+      const url = new URL(req.url);
+      const trees = env.STANDARD_TREES as unknown as DurableObjectNamespace<StandardTree>;
+      if (ingress?.testClientApi && url.pathname === apiPrefix + "/auth/websocket-ticket" && req.method === "POST") {
+        try {
+          const caller = endpointCaller(await ingress.authenticate(req, env));
+          if (!caller) return endpointError(401, "unauthenticated", "Authentication is required");
+          const path = await ticketPath(req, apiPrefix);
+          const credentials = await trees.getByName(ticketsKey).issueStreamTicket(path, caller);
+          return Response.json(credentials, { headers: { "Cache-Control": "no-store" } });
+        } catch (error) {
+          if (error instanceof HttpError) return endpointError(400, error.code, error.message);
+          return endpointError(500, "ticket_failed", "Stream ticket failed");
+        }
+      }
+      if (ingress?.testClientApi && ingress.managedTenant &&
+          (url.pathname === apiPrefix + "/agents" || url.pathname === prefix)) {
+        try {
+          const caller = endpointCaller(await ingress.authenticate(req, env));
+          if (!caller) return endpointError(401, "unauthenticated", "Authentication is required");
+          const tenant = parse(id, await ingress.managedTenant(caller, env));
+          if (url.pathname === apiPrefix + "/agents" && req.method === "GET") {
+            const catalog = await catalogForMetadata();
+            const primary = url.searchParams.get("primary") === "true";
+            const agents = [...catalog.installed.values()].flatMap(project => [...project.entryAgents].map(name =>
+              describeAgent(publicAgentId(project.packageId + "/" + name), project.registry.agents.get(name)!)));
+            return Response.json({ agents: agents.filter(agent => !primary || agent.primary) });
+          }
+          if (url.pathname === prefix && req.method === "POST") {
+            const value = parse(clientCreateThread, await readJson(req, 48000, true));
+            const [qualified, agent] = parseQualifiedName(value.agent_id);
+            const packageId = qualified ?? GLOBAL_SCOPE;
+            const catalog = await catalogForMetadata();
+            if (!catalog.installed.get(packageId)?.entryAgents.has(agent) || value.agent_id !== publicAgentId(packageId + "/" + agent))
+              return endpointError(404, "agent_not_found", "Agent not found");
+            const stored = await trees.getByName(managedName(tenant, packageId))
+              .createManagedThread(packageId, agent, caller.id, value.tags ?? [], value.env ?? {});
+            return Response.json(stored);
+          }
+          if (url.pathname === prefix && req.method === "GET") {
+            const { limit, offset, agent } = threadPagination(url.searchParams);
+            const owner = await ingress.managedAdmin?.(caller, env) ? null : caller.id;
+            const groups = await Promise.all(scopeIds.map(pkg =>
+              trees.getByName(managedName(tenant, pkg)).listManagedThreads(owner, agent)));
+            const all = groups.flat().sort((a, b) => b.last_activity_at - a.last_activity_at || a.id.localeCompare(b.id));
+            const threads = all.slice(offset, offset + limit);
+            return Response.json({ threads, total: all.length, hasMore: offset + threads.length < all.length });
+          }
+          return endpointError(404, "route_not_found", "Thread client route not found");
+        } catch (error) {
+          if (error instanceof HttpError) return endpointError(400, error.code, error.message);
+          return endpointError(500, "thread_failed", "Thread request failed");
+        }
+      }
+      const parsed = ingress && parseEndpointPath(url, prefix);
+      if (ingress && parsed) {
+        if (parsed.error) return parsed.error;
+        const { thread } = parsed;
+        if (!z.uuid().safeParse(thread).success)
+          return endpointError(404, "thread_not_found", "Thread not found");
+        try {
+          const manage = ingress.testClientApi && ingress.managedTenant && parsed.path.length === 0 &&
+            !url.pathname.endsWith("/") && (req.method === "GET" || req.method === "PATCH" || req.method === "DELETE");
+          const stream = ingress.testClientApi && parsed.path.length === 1 && parsed.path[0] === "stream";
+          let caller: ThreadUser | null;
+          if (stream && url.searchParams.has("ticket")) {
+            if (!wantsUpgrade(req)) return endpointError(400, "websocket_required", "WebSocket upgrade is required");
+            const tickets = url.searchParams.getAll("ticket");
+            caller = tickets.length === 1 ? await trees.getByName(ticketsKey).redeemStreamTicket(tickets[0]!, url.pathname) : null;
+          } else {
+            caller = endpointCaller(await ingress.authenticate(req, env));
+          }
+          if (ingress.testClientApi && (manage || stream || isClientStop(parsed.path) || isClientVariables(parsed.path) || hasClientMessageRoute(parsed.path)) && !caller)
+            return endpointError(401, "unauthenticated", "Authentication is required");
+          let stub: DurableObjectStub<StandardTree> | undefined;
+          let threadAccess = false;
+          if (ingress.testClientApi && ingress.managedTenant && caller) {
+            const tenant = parse(id, await ingress.managedTenant(caller, env));
+            const matches = await Promise.all(scopeIds.map(async pkg => {
+              const shard = trees.getByName(managedName(tenant, pkg));
+              const row = await shard.managedOwner(thread);
+              return row ? { shard, owner: row.owner } : null;
+            }));
+            const match = matches.find(row => row !== null);
+            if (match) {
+              stub = match.shard;
+              threadAccess = match.owner === caller.id || Boolean(await ingress.managedAdmin?.(caller, env));
+            }
+          }
+          if (manage && stub) {
+            if (!threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
+            return await stub.managedThreadResponse(req, thread, ingress.failFixtureDeletionAfterFence?.(req) ?? false);
+          }
+          if (!stub) {
+            const location = await ingress.locate(req, env, thread);
+            if (!location) return endpointError(404, "thread_not_found", "Thread not found");
+            const { tenant, tree } = base.parse(location);
+            threadAccess = caller !== null && await ingress.canAccess(caller, { tenant, tree }, thread, env);
+            stub = trees.getByName(JSON.stringify([tenant, tree]));
+          }
+          if (stream) {
+            if (!threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
+            const dest = new URL(upgradePath, "https://standard.internal");
+            for (const key of ["depth", "includeSilent", "reasoning"]) {
+              if (url.searchParams.has(key)) dest.searchParams.set(key, url.searchParams.get(key)!);
+            }
+            dest.searchParams.set("thread", thread);
+            return await stub.fetch(dest, wantsUpgrade(req) ? { headers: { Upgrade: "websocket" } } : {});
+          }
+          return await stub.invokePackedEndpoint(req, thread, { caller, threadAccess });
+        } catch {
+          return endpointError(500, "endpoint_failed", "Thread endpoint failed");
+        }
+      }
+      return handle(async () => {
+        if (req.method !== "POST") throw new HttpError(405, "method_not_allowed");
+        if (!paths.has(new URL(req.url).pathname)) throw new HttpError(404, "not_found");
+        const raw = await readJson(req, 48000, true);
+        const { tenant, tree } = parse(base, raw);
+        const stub = env.STANDARD_TREES.get(env.STANDARD_TREES.idFromName(JSON.stringify([tenant, tree])));
+        return stub.fetch(req.url, { method: "POST", body: JSON.stringify(raw) });
+      });
+    },
+  } satisfies ExportedHandler<StandardEnv> };
+}

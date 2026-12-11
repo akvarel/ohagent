@@ -1,0 +1,90 @@
+import { discoveredLocal } from "./.generated-local";
+import { discoveredPacks } from "./.generated-packs";
+import { packValidationFixture } from "./pack-validation-fixture";
+import { standardHost } from "./host";
+import { fixturePack } from "./fixture-pack";
+
+import { secondaryFixture } from "./secondary-fixture";
+
+let failedFirstWrite = false;
+let failedScopedQueue = false;
+
+const host = standardHost(new Map([
+  ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
+]),
+  (_env, key) => key === "OPENAI_API_KEY" ? "synthetic-no-network" : undefined,
+  // Synthetic routing and identities ONLY. Never expose this fixture or
+  // use the test location header as an authorization decision in an app.
+  {
+    testClientApi: true,
+    pauseFixtureHandlerClaim(message, env) {
+      if ((env as { FIXTURE_PAUSE_HANDLER_CLAIM?: string }).FIXTURE_PAUSE_HANDLER_CLAIM === "yes" &&
+          message.content === "handler-pre-claim-fixture") return new Promise<void>(() => {});
+    },
+    beforeFixtureMessageWrite(messages) {
+      if (!failedFirstWrite && messages.at(-1)?.content === "queue-message-write-failure-fixture") {
+        failedFirstWrite = true;
+        throw Error("Injected message write failure");
+      }
+    },
+    beforeFixtureHandoffCommit(content) {
+      if (content === "Handoff: rollback") throw Error("Injected handoff transaction failure");
+    },
+    beforeFixtureQueueCommit(content) {
+      if (!failedScopedQueue && content === "scoped-task-rollback-fixture") {
+        failedScopedQueue = true;
+        throw Error("Injected scoped bootstrap queue write failure");
+      }
+      if (content === "transfer-queue-rollback" || content === "transfer-init-queue-rollback") throw Error("Injected cross-thread queue write failure");
+      if (content.endsWith("\n\nfixture return rollback")) throw Error("Injected return queue write failure");
+    },
+    pauseFixtureHandoffAfterCommit(content, env) {
+      if ((env as { FIXTURE_PAUSE_HANDOFF?: string }).FIXTURE_PAUSE_HANDOFF === "yes" &&
+          content === "Handoff: accepted") return new Promise<void>(() => {});
+    },
+    pauseFixtureChildMessageAfterCommit(content, env) {
+      if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes" &&
+          (content === "transfer-parked" || content === "transfer-init-parked")) return new Promise<void>(() => {});
+    },
+    pauseFixtureChildResultAfterCommit(content, env) {
+      if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes" &&
+          content.endsWith("\n\nfixture return parked")) return new Promise<void>(() => {});
+    },
+    deferFixtureScopedKick(env) {
+      return (env as { FIXTURE_DEFER_SCOPED_KICK?: string }).FIXTURE_DEFER_SCOPED_KICK === "yes";
+    },
+    fixtureRecoveryAlarmMs(env) {
+      if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes") return 3000;
+    },
+    failFixtureDeletionAfterFence: req => req.headers.get("x-fixture-delete-failure") === "after-fence",
+    managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
+    managedAdmin: caller => caller.id === "admin",
+    async locate(req) {
+      const tree = req.headers.get("x-fixture-tree");
+      return tree ? { tenant: req.headers.get("x-fixture-tenant") ?? "tenant-1", tree } : null;
+    },
+    async authenticate(req) {
+      const token = req.headers.get("authorization");
+      const identities = new Map([
+        ["Bearer fixture-owner", "owner"], ["Bearer fixture-visitor", "visitor"],
+        ["Bearer fixture-admin", "admin"], ["Bearer fixture-other", "other-tenant"],
+      ]);
+      const subject = identities.get(token ?? "");
+      if (!subject) return null;
+      // Test that endpointCaller copies identity fields, not external secrets.
+      const user = { id: subject, username: subject,
+        role: "fixture", credential: "must-not-reach-endpoints" };
+      return user;
+    },
+    canAccess: (caller, location) => caller.id === "owner" && location.tenant === "tenant-1",
+  }, discoveredLocal);
+export const StandardTree = host.StandardTree;
+export default {
+  fetch(req: Request, env: Parameters<typeof host.worker.fetch>[1]) {
+    const prefix = "/__fixture/validate-pack/";
+    const path = new URL(req.url).pathname;
+    if (req.method === "GET" && path.startsWith(prefix))
+      return packValidationFixture(path.slice(prefix.length));
+    return host.worker.fetch(req, env);
+  },
+};

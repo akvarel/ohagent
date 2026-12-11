@@ -1,0 +1,13 @@
+{
+  "name": "ohagent-standard-fixture",
+  "main": "src/standard/fixture-worker.ts",
+  "compatibility_date": "2026-11-30",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "rules": [{ "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": true }],
+  "durable_objects": {
+    "bindings": [{ "name": "STANDARD_TREES", "class_name": "StandardTree" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["StandardTree"] }]
+}

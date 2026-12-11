@@ -1,0 +1,351 @@
+import { defineThreadEndpoint } from "@standardagents/spec";
+import type { CodeExecutionOptions } from "@standardagents/spec";
+
+// Fixed synthetic programs only. Requests cannot supply code or options.
+const exportCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
+  value: ["export default 42"],
+  callable: ["export default function total(a: number, b: number) { return a + b; }", { execute: { args: [20, 22] } }],
+  named: ["export const product = (a: number, b: number) => a * b;", { execute: { fn: "product", args: [6, 7] } }],
+  promise: ["export default Promise.resolve(42)"],
+  async: ["export default async () => 42"],
+  thenable: [`
+    const base: number = await Promise.resolve(40);
+    let reads = 0;
+    export default () => ({
+      get then() {
+        ++reads;
+        return (resolve: (value: unknown) => void) => resolve({
+          then(inner: (value: number) => void) { inner(base + reads + 1); },
+        });
+      }
+    });
+  `],
+  "named-undefined": ["export const optional: undefined = undefined;", { execute: { fn: "optional" } }],
+  null: ["export default null;"],
+  missing: ["export const other = 42;", { execute: { fn: "missing" } }],
+  "not-callable": ["export default 42;", { execute: { args: [1] } }],
+  "sync-error": ["export default () => { throw new RangeError('sync export fixture'); };"],
+  "async-error": ["export default async () => { throw new RangeError('async export fixture'); };"],
+  "rejected-thenable": ["export default { get then() { throw new TypeError('then getter fixture'); } };"],
+};
+
+const moduleCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
+  "nested-modules": [`
+    import { bump, label } from "./math.ts";
+    const dynamic = await import("./math.ts");
+    export default { count: [bump(), dynamic.bump()], entry: import.meta.url, module: label };
+  `, {
+    filename: "src/main.ts",
+    modules: {
+      "./src/math.ts": `import { initial } from "../constants.ts";
+        let count: number = initial;
+        export const bump = () => ++count;
+        export const label = import.meta.url;`,
+      "./constants.ts": "export const initial: number = 0;",
+    },
+  }],
+  "bare-exports": [`
+    import label, { ns, "data-size" as size, "class" as category } from "@fixture/labels";
+    import * as labels from "@fixture/labels";
+    export default { label: label(), ns, size, category, extensible: Object.isExtensible(labels) };
+  `, { language: "javascript", imports: { "@fixture/labels": { default: () => "ready", ns: "sample",
+    "data-size": 42, "class": "demo" } } }],
+  "missing-static-module": ['import "missing-package"; export default 1;'],
+  "missing-dynamic-module": ['export default async () => (await import("./missing.ts")).value;'],
+  "missing-named-export": ['import { missing } from "fixture"; export default missing;',
+    { imports: { fixture: { available: 1 } } }],
+  "url-module": ['export default async () => (await import("https://fixture.invalid/module.js")).value;'],
+  "configured-url-module": ['export default async () => (await import("https://fixture.invalid/module.js")).value;',
+    { imports: { "https://fixture.invalid/module.js": { value: 42 } } }],
+  "configured-relative-import": ['export default async () => (await import("./missing.ts")).value;',
+    { imports: { "./missing.ts": { value: 42 } } }],
+};
+
+const syntaxCases: Record<string, readonly [string, CodeExecutionOptions]> = {
+  "syntax-js-entry": ["const prefix = 1;\nexport const value = ;",
+    { filename: "src/main.js", language: "javascript" }],
+  "syntax-ts-entry": ["const prefix: number = 1;\nexport const value: number = ;",
+    { filename: "src/main.ts" }],
+  "syntax-js-relative": ['import "./bad.js"; export default 1;',
+    { filename: "src/main.js", language: "javascript", modules: { "./src/bad.js": "export const value = ;" } }],
+  "syntax-js-dynamic": ['export default async () => await import("./bad.js");',
+    { filename: "src/main.js", language: "javascript", modules: { "./src/bad.js": "export const value = ;" } }],
+  "syntax-ts-relative": ['import "./bad.ts"; export default 1;',
+    { filename: "src/main.ts", modules: { "./src/bad.ts": "export const value: number = ;" } }],
+  "syntax-after-ts-erasure": ["const total: number = 1;\nconst total: number = 2;\nexport default total;",
+    { filename: "src/duplicate.ts" }],
+  "syntax-thrown-entry": ["throw new SyntaxError('executing entry'); export default 1;",
+    { filename: "src/main.js", language: "javascript" }],
+  "syntax-thrown-export": ["export default async () => { throw new SyntaxError('executing export'); };",
+    { filename: "src/main.js", language: "javascript" }],
+  "syntax-unused-module": ["export default 42;",
+    { filename: "src/main.js", language: "javascript", modules: { "./src/unused.js": "export const value = ;" } }],
+};
+
+const allocation = "new Uint8Array(512 * 1024).byteLength";
+const memoryCases: Record<string, readonly [string, number]> = {
+  "memory-under": [`export default ${allocation};`, 2 * 1024 * 1024],
+  "memory-entry": [`export default ${allocation};`, 256 * 1024],
+  "memory-sync-export": [`export default () => ${allocation};`, 256 * 1024],
+  "memory-async-export": [`export default async () => { await Promise.resolve(); return ${allocation}; };`, 256 * 1024],
+  "memory-zero": ["export default 42", 0],
+  "memory-tiny": ["export default 42", 1],
+  "memory-small": ["export default 42", 32 * 1024],
+  "memory-negative": ["export default 42", -1],
+  "memory-fractional": ["export default 42", 1.5],
+  "memory-nonfinite": ["export default 42", Number.NaN],
+};
+
+const optionCases = {
+  "unknown": { typo: true },
+  "deadline": { timeoutMs: 1 },
+  "unknown-nested": { execute: { fn: "default", values: [] } },
+  "non-enumerable": Object.defineProperty({}, "other", { value: true }),
+  "symbol": { [Symbol("fixture")]: true },
+  "null": null,
+  "array": [],
+  "execute-null": { execute: null },
+  "execute-args": { execute: { args: "not-an-array" } },
+  "execute-fn": { execute: { fn: 3 } },
+  "filename": { filename: 3 },
+  "memory-type": { memoryLimitBytes: "1048576" },
+  "language": { language: "python" },
+  "report": { report: 3 },
+  "module-source": { modules: { "./fixture.js": 7 } },
+  "import-namespace": { imports: { fixture: ["not-a-namespace"] } },
+  "valid": { execute: { fn: "default", args: [] } },
+} satisfies Record<string, unknown>;
+
+export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
+  const scenario = params.scenario ?? "";
+  if (Object.hasOwn(exportCases, scenario)) {
+    const [source, options] = exportCases[scenario]!;
+    const outcome = await state.runCode(source, options);
+    return Response.json({ ...outcome, hasResult: Object.hasOwn(outcome, "result") });
+  }
+  if (Object.hasOwn(moduleCases, scenario)) {
+    const [source, options] = moduleCases[scenario]!;
+    return Response.json(await state.runCode(source, options));
+  }
+  if (Object.hasOwn(syntaxCases, scenario)) {
+    const [source, options] = syntaxCases[scenario]!;
+    return Response.json(await state.runCode(source, options));
+  }
+  if (Object.hasOwn(memoryCases, scenario)) {
+    const [source, memoryLimitBytes] = memoryCases[scenario]!;
+    const run = state.runCode(source, { language: "javascript", memoryLimitBytes });
+    const outcome = await run;
+    return Response.json({ ...outcome, running: run.running });
+  }
+  if (scenario.startsWith("memory-input-")) {
+    const [, , path, budget] = scenario.split("-");
+    const bytes = 512 * 1024;
+    const label = "x".repeat(bytes);
+    const memoryLimitBytes = budget === "high" ? 2 * 1024 * 1024 : 256 * 1024;
+    let started = 0;
+    const markStarted = () => { started++; };
+    const options: CodeExecutionOptions = { language: "javascript", memoryLimitBytes, globals: { markStarted } };
+    let source: string;
+    if (path === "global") {
+      options.globals = { markStarted, label };
+      source = "markStarted(); export default label.length;";
+    } else if (path === "import") {
+      options.imports = { fixture: { label } };
+      source = 'import { label } from "fixture"; markStarted(); export default label.length;';
+    } else if (path === "args" || path === "decode") {
+      const input = path === "decode" ? new Uint16Array(16 * 1024) : label;
+      options.execute = { args: [{ prefix: 7 }, input] };
+      source = "export default (first, text) => { markStarted(); return first.prefix + text.length; };";
+    } else if (path === "invalid") {
+      class NonTransferable {}
+      options.execute = { args: [{ prefix: 7 }, new NonTransferable()] };
+      source = "export default () => { markStarted(); return 42; };";
+    } else {
+      return Response.json(null, { status: 404 });
+    }
+    const run = state.runCode(source, options);
+    const outcome = await run;
+    return Response.json({ ...outcome, started, running: run.running });
+  }
+  if (scenario.startsWith("memory-output-")) {
+    const [, , path, budget] = scenario.split("-");
+    const memoryLimitBytes = budget === "high" ? 2 * 1024 * 1024 : 256 * 1024;
+    let constructed = 0;
+    const markReady = () => { constructed++; };
+    const prepareValue = "const value = new Uint16Array(32 * 1024); value.fill(7); markReady();";
+    const source = path === "value"
+      ? prepareValue + "export default value;"
+      : path === "sync"
+      ? "export default () => {" + prepareValue + "return value;};"
+      : path === "async"
+      ? "export default async () => { await Promise.resolve();" + prepareValue + "return value;};"
+      : path === "unsupported"
+      ? "export default () => { class LocalClass {} const value = new LocalClass(); markReady(); return value; };"
+      : null;
+    if (source === null) return Response.json(null, { status: 404 });
+    const run = state.runCode(source, { language: "javascript", memoryLimitBytes, globals: { markReady } });
+    const outcome = await run;
+    const { result, ...meta } = outcome;
+    const clone = result instanceof Uint16Array ? [result.length, result[0], result.at(-1)] : null;
+    return Response.json({ ...meta, clone, hasResult: Object.hasOwn(outcome, "result"), constructed, running: run.running });
+  }
+  if (scenario.startsWith("option-")) {
+    const key = scenario.slice("option-".length) as keyof typeof optionCases;
+    if (!Object.hasOwn(optionCases, key)) return Response.json(null, { status: 404 });
+    let started = 0;
+    const requirements = { globals: { markStarted: () => { started++; } } };
+    const options = optionCases[key];
+    // Preserve non-enumerable and symbol keys from the fixed malformed inputs.
+    const input = options === null || Array.isArray(options) ? options
+      : Object.defineProperties(requirements, Object.getOwnPropertyDescriptors(options));
+    const run = state.runCode("markStarted(); export default 42;", input as CodeExecutionOptions);
+    const outcome = await run;
+    return Response.json({ outcome, started, running: run.running });
+  }
+  if (scenario === "isolate") {
+    const source = `
+      import { ambient, step } from "./counter.js";
+      import { labelPrefix } from "fixture-static";
+      const duringEntry = Object.getOwnPropertyNames(globalThis).sort();
+      const names = ["fetch", "setTimeout", "console", "process", "require", "fixtureLabel"];
+      const outside = names.every(name => !(name in globalThis));
+      const hadPrior = Object.hasOwn(Object.prototype, "fixtureProbe") ||
+        Object.hasOwn(Array.prototype, "fixtureProbe") || Object.hasOwn(globalThis, "fixtureProbe");
+      Object.prototype.fixtureProbe = Array.prototype.fixtureProbe = globalThis.fixtureProbe = true;
+      const label = fixtureLabel();
+      const { labelSuffix } = await import("fixture-dynamic");
+      const imported = labelPrefix + labelSuffix;
+      console.info("fixture console", label);
+      export default () => {
+        delete globalThis.fixtureProbe;
+        const afterEntry = Object.getOwnPropertyNames(globalThis).sort();
+        return { label, imported, outside, hadPrior, counter: step(),
+          entryAmbientStable: JSON.stringify(duringEntry) === JSON.stringify(afterEntry),
+          dependencyAmbientStable: JSON.stringify(ambient) === JSON.stringify(afterEntry) };
+      };
+    `;
+    const run = (label: string) => state.runCode(source, { language: "javascript",
+      globals: { fixtureLabel: () => label },
+      imports: { "fixture-static": { labelPrefix: "fixed-" }, "fixture-dynamic": { labelSuffix: label } },
+      modules: { "./counter.js": `let count = 0;
+        export const ambient = Object.getOwnPropertyNames(globalThis).sort();
+        export const step = () => ++count;` },
+    });
+    const first = await run("first");
+    const [second, third] = await Promise.all([run("second"), run("third")]);
+    const hostClean = ![Object.prototype, Array.prototype, globalThis].some(target => Object.hasOwn(target, "fixtureProbe"));
+    return Response.json({ first, second, third, hostClean });
+  }
+  if (scenario === "bridge-error") {
+    const outcome = await state.runCode(`
+      import { missing } from "fixture";
+      export default async () => {
+        try { await missing(); } catch (error) {
+          return { message: error.message, hostStack: String(error.stack).includes("synthetic-host-frame") };
+        }
+      };
+    `, { imports: { fixture: { async missing() {
+      const error = Error("bridge lookup failed");
+      error.stack = "synthetic-host-frame";
+      throw error;
+    } } } });
+    return Response.json(outcome);
+  }
+  if (scenario === "late-bridge") {
+    let release!: (value: { value: number }) => void;
+    const hostPromise = new Promise<{ value: number }>(resolve => { release = resolve; });
+    const outcome = await state.runCode(`
+      import { slow } from "fixture";
+      export default () => { void slow(); return 42; };
+    `, { imports: { fixture: { slow: () => hostPromise } } });
+    release({ value: 42 });
+    await hostPromise;
+    return Response.json(outcome);
+  }
+  if (scenario === "cancel") {
+    let entered!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    let resumed = false;
+    const sink: unknown[] = [];
+    const execution = state.runCode(`
+      import { wait, resumed } from "fixture";
+      report({ phase: "start", ambientReport: typeof globalThis.report });
+      report({ phase: "waiting" });
+      await wait();
+      resumed();
+      report({ phase: "resumed" });
+      export default 42;
+    `, { report: value => { sink.push(value); }, imports: { fixture: {
+      wait() { entered(); return waiting; },
+      resumed() { resumed = true; },
+    } } });
+    const parked = await Promise.race([ready.then(() => true), execution.then(() => false)]);
+    // Give the guest pump a host turn in which to park before signaling it.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const before = { running: execution.running, reports: [...execution.reports] };
+    const started = Date.now();
+    execution.terminate("fixture canceled at await");
+    execution.terminate("must not replace reason");
+    const outcome = await execution;
+    const elapsedMs = Date.now() - started;
+    execution.terminate("must not change settled result");
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return Response.json({ parked, before, outcome, elapsedMs, resumed, sink,
+      after: { running: execution.running, reports: [...execution.reports] } });
+  }
+  if (scenario === "bridged-timer") {
+    const outcome = await state.runCode(`
+      const timers = [typeof setTimeout, typeof globalThis.setTimeout];
+      const elapsed: number = await delay(2700);
+      export default { elapsed, timers };
+    `, { globals: { delay: (ms: number) => new Promise<number>(resolve => {
+      const start = Date.now();
+      setTimeout(() => resolve(Date.now() - start), ms);
+    }) } });
+    return Response.json(outcome);
+  }
+  if (scenario === "cancel-immediately") {
+    const execution = state.runCode("export default 42");
+    execution.terminate();
+    return Response.json(await execution);
+  }
+  if (scenario !== "clone") return Response.json({ error: "Unknown fixture scenario" }, { status: 404 });
+
+  const args = { list: ["original"], set: new Set(["host"]) };
+  const hostAnswer = { list: [10], map: new Map([["size", 42]]), date: new Date("2026-01-02T00:00:00Z"),
+    bytes: new Uint8Array([5, 6]), large: 9007199254740993n };
+  let argumentWasCloned = false;
+  let unbound = false;
+  async function bridge(this: unknown, value: string[]) {
+    unbound = this === undefined;
+    argumentWasCloned = value[0] === "guest";
+    value.push("host append");
+    return hostAnswer;
+  }
+  const outcome = await state.runCode(`
+    import { bridge } from "fixture";
+    export default async (input: { list: string[]; set: Set<string> }) => {
+      input.list[0] = "guest";
+      input.set.add("guest");
+      const received = await bridge(input.list);
+      received.list[0] = 20;
+      received.bytes[0] = 9;
+      return { input, received };
+    };
+  `, { imports: { fixture: { bridge } }, execute: { args: [args] } });
+  if (outcome.status !== "success") return Response.json(outcome);
+  const { input, received } = outcome.result as { input: typeof args; received: typeof hostAnswer };
+  return Response.json({
+    status: outcome.status, argumentWasCloned, unbound, argsUntouched: args.list[0] === "original" &&
+      args.set.size === 1, returnUntouched: hostAnswer.list[0] === 10 && hostAnswer.bytes[0] === 5,
+    items: input.list, set: input.set instanceof Set ? [...input.set] : null,
+    map: received.map instanceof Map ? received.map.get("size") : null,
+    date: received.date instanceof Date ? received.date.toISOString() : null,
+    bytes: received.bytes instanceof Uint8Array ? [...received.bytes] : null,
+    bigint: typeof received.large === "bigint" ? String(received.large) : null,
+    returnItems: received.list,
+  });
+});

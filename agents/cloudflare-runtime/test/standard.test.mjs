@@ -1,0 +1,3073 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+
+const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
+let mf, dir, num = 0;
+async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff, deferScopedKick = false) {
+  const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
+  assert(wasm, "Wasm must be statically bundled");
+  return new Miniflare({
+    ...convertV4MiniflareOptions({
+      name: "standard", modulesRoot: bundle, modules: [
+        { type: "ESModule", path: join(bundle, "fixture-worker.js") },
+        { type: "CompiledWasm", path: join(bundle, wasm) },
+      ],
+      compatibilityDate: "2026-11-30", compatibilityFlags: ["nodejs_compat"],
+      durableObjects: { STANDARD_TREES: { className: "StandardTree", useSQLite: true } },
+      bindings: { STANDARD_STORAGE_KEY: "ab".repeat(32),
+        FIXTURE_PAUSE_HANDLER_CLAIM: pauseHandlerClaim ? "yes" : "no",
+        FIXTURE_PAUSE_HANDOFF: pauseHandoff ? "yes" : "no",
+        FIXTURE_SHORT_WATCHDOG: shortWatchdog ? "yes" : "no",
+        FIXTURE_DEFER_SCOPED_KICK: deferScopedKick ? "yes" : "no" },
+    }),
+    resourcePersistencePath: root,
+    unsafeInspectDurableObjects: shortWatchdog,
+  });
+}
+before(async () => { dir = await mkdtemp(join(tmpdir(), "ohagent-standard-")); mf = await start(dir); });
+after(async () => { await mf?.dispose(); await rm(dir, { recursive: true, force: true }); });
+
+async function post(path, value) {
+  const response = await mf.dispatchFetch("http://runtime" + path, { method: "POST", body: JSON.stringify(value) });
+  return { status: response.status, body: await response.json() };
+}
+
+async function make(agent = "probe") {
+  const params = { tenant: "tenant-1", tree: "tree-" + ++num, package: "ohagent-standard-fixture", agent };
+  const result = await post("/threads/create", params);
+  assert.equal(result.status, 201, JSON.stringify(result));
+  return { tenant: params.tenant, tree: params.tree, thread: result.body.thread };
+}
+
+async function turn(id, content, expected) {
+  assert.equal((await post("/threads/message", { ...id, content })).status, 202);
+  return waitFor(id, expected);
+}
+async function waitFor(id, predicate, { timeout = 4000, interval = 20 } = {}) {
+  const until = Date.now() + timeout;
+  let latest;
+  do {
+    const result = await post("/threads/status", id);
+    assert.equal(result.status, 200);
+    latest = result.body;
+    if (predicate(latest)) return latest;
+    await sleep(interval);
+  } while (Date.now() < until);
+  assert.fail(JSON.stringify(latest));
+}
+const hasText = (needle) => body => body.messages.some(m => typeof m.content === "string" && m.content.includes(needle));
+
+test("packed install validates declared tool dependencies and disclosed parent hooks in workerd", async () => {
+  async function check(scenario) {
+    const response = await mf.dispatchFetch("http://runtime/__fixture/validate-pack/" + scenario);
+    return { status: response.status, body: await response.json() };
+  }
+  assert.deepEqual(await check("valid"), { status: 200, body: { accepted: true } });
+  for (const [scenario, message] of [
+    ["missing-tool", /not_installed/],
+    ["foreign-tool", /secondary\/record/],
+    ["foreign-prompt", /secondary\/probe_prompt/],
+    ["foreign-private-agent", /secondary\/private_probe/],
+    ["invalid-uses", /uses/],
+    ["invalid-use-name", /uses/],
+    ["missing-parent-hook", /foreign_before_system/],
+    ["invalid-parent-hook-type", /Invalid required parent hook 'foreign_system'/],
+    ["invalid-parent-hook-body", /Invalid required parent hook 'foreign_system'/],
+    ["user-parent-hook", /foreign_system.*user-scoped/],
+    ["manifest-mismatch", /package\.json/],
+    ["local-endpoint-collision", /Conflicting packed thread routes/],
+  ]) {
+    const excluded = await check(scenario);
+    assert.equal(excluded.status, 422, scenario);
+    assert.equal(excluded.body.accepted, false);
+    assert.match(excluded.body.error, message, scenario);
+  }
+});
+
+test("loads a packed agent and executes model and ordered tools in workerd", async () => {
+  const id = await make();
+  const actual = await turn(id, "record", hasText("fixture-ok"));
+  assert(hasText("recorded")(actual));
+  assert.equal((await post("/threads/status", { ...id, tenant: "tenant-2" })).status, 404);
+});
+
+test("workerd snapshots persisted history once after system hooks and keeps later messages for the next request", async () => {
+  const id = await make("snapshot_probe");
+  const replies = body => body.messages.filter(message => message.role === "assistant" &&
+    message.content?.startsWith('{"fixture":"snapshot"'));
+  const first = await turn(id, "first input", body => replies(body).length === 1 && body.status.state === "idle");
+  const trace = ["system", "filter", "prefilter", "provider"];
+  const { steps, provider } = JSON.parse(replies(first)[0].content);
+  assert.deepEqual(steps, trace);
+  assert.deepEqual(provider, [
+    { role: "system", content: "fixture system / rendered" },
+    { role: "user", content: "first input" },
+    { role: "user", content: "snapshot:prefiltered" },
+  ]);
+  const before = first.messages.find(message => message.content === "snapshot:before");
+  const after = first.messages.find(message => message.content === "snapshot:after");
+  assert.equal(before?.silent, true);
+  assert.equal(after?.silent, true);
+  assert.equal(before.metadata.nested.marker, "original", "a filter edits its view, not stored metadata");
+
+  await mf.dispose();
+  mf = await start(dir);
+  const second = await turn(id, "second input", body => replies(body).length === 2 && body.status.state === "idle");
+  const resumed = JSON.parse(replies(second)[1].content);
+  assert.deepEqual(resumed.steps, [...trace, ...trace]);
+  assert.deepEqual(resumed.provider.map(message => message.content), [
+    "fixture system / rendered", "first input", "snapshot:prefiltered", "snapshot:after", "second input",
+  ]);
+  assert.equal(second.messages.find(message => message.id === before.id)?.metadata.nested.marker, "original");
+  assert.equal(second.messages.find(message => message.id === after.id)?.content, "snapshot:after");
+});
+
+test("workerd projects each prompt side with only its own tool history across restart", async () => {
+  const id = await make("perspectives_probe");
+  const user = content => ({ role: "user", content });
+  const assistant = content => ({ role: "assistant", content });
+  const system = side => ({ role: "system", content: "fixture side " + side });
+  function ownCall(side, round, includeTool = true) {
+    return { ...assistant(`${side} fixture progress ${round}`),
+      reasoning: `${side} fixture reasoning ${round}`,
+      reasoningDetails: [{ type: "encrypted", data: `${side} fixture reasoning detail ${round}` }],
+      ...(includeTool ? { toolCalls: [{ id: `${side}-fixture-call-${round}`, name: `perspective_${side}_tool`, arguments: { round } }] } : {}) };
+  }
+  const ownResult = (side, round) => ({
+    role: "tool", toolCallId: `${side}-fixture-call-${round}`, toolName: `perspective_${side}_tool`,
+    content: `${side} fixture result ${round}`,
+  });
+  const requests = async () => {
+    const { status, body } = await endpoint(id, "/test/perspectives", { token: "fixture-owner" });
+    assert.equal(status, 200);
+    return body;
+  };
+  const settled = round => body => body.status.state === "idle" && hasText("b fixture answer " + round)(body);
+
+  const first = await turn(id, "fixture start", settled(1));
+  assert.equal(first.status.reason, "max_session_turns");
+  const aFirst = [system("a"), user("fixture start")];
+  const bFirst = [system("b"), assistant("fixture start"), user("a fixture progress 1"), user("a fixture answer 1")];
+  const initial = [
+    aFirst, [...aFirst, ownCall("a", 1), ownResult("a", 1)],
+    bFirst, [...bFirst, ownCall("b", 1), ownResult("b", 1)],
+  ];
+  assert.deepEqual(await requests(), initial);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await post("/threads/status", id);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.body.messages, first.messages);
+  const resumed = await turn(id, "fixture next", settled(2));
+  assert.equal(resumed.status.reason, "max_session_turns");
+  const aNext = [...aFirst, ownCall("a", 1, false), assistant("a fixture answer 1"),
+    user("b fixture progress 1"), user("b fixture answer 1"), user("fixture next")];
+  const bNext = [...initial[3], assistant("b fixture answer 1"), assistant("fixture next"),
+    user("a fixture progress 2"), user("a fixture answer 2")];
+  assert.deepEqual(await requests(), [
+    ...initial,
+    aNext, [...aNext, ownCall("a", 2), ownResult("a", 2)],
+    bNext, [...bNext, ownCall("b", 2), ownResult("b", 2)],
+  ]);
+});
+
+test("workerd assembles a filtered, side-scoped history for nested prompts", async () => {
+  const id = await make("perspectives_probe");
+  const settled = round => body => body.status.state === "idle" && hasText("b fixture answer " + round)(body);
+  await turn(id, "fixture start", settled(1));
+  await mf.dispose();
+  mf = await start(dir);
+
+  async function nested(input, round, requestCount) {
+    await turn(id, input, settled(round));
+    const { status, body } = await endpoint(id, "/test/subprompt", { token: "fixture-owner" });
+    assert.equal(status, 200);
+    assert.equal(body.length, requestCount);
+    return body.at(-1);
+  }
+  const withTools = await nested("fixture nested with tools", 3, 1);
+  assert.deepEqual(withTools[0], { role: "system", content: "nested history fixture / rendered" });
+  assert.deepEqual(withTools.at(-1), { role: "user", content: "nested task" });
+  assert(withTools.some(m => m.role === "assistant" && m.content === "nested prefiltered answer"));
+  assert(withTools.some(m => m.role === "user" && m.content === "b fixture progress 1"));
+  const callIndex = withTools.findIndex(m => m.toolCalls?.some(call => call.id === "a-fixture-call-1"));
+  assert(callIndex > 0);
+  assert.deepEqual(withTools[callIndex + 1], {
+    role: "tool", toolCallId: "a-fixture-call-1", toolName: "perspective_a_tool", content: "a fixture result 1",
+  });
+  assert.deepEqual(withTools.filter(m => m.role === "tool").map(m => m.toolCallId), ["a-fixture-call-1"]);
+  assert.deepEqual(withTools.flatMap(m => m.toolCalls ?? []).map(call => call.id), ["a-fixture-call-1"]);
+  assert(withTools.every(m => !m.reasoning && !m.reasoningDetails &&
+    !["fixture start", "nested late input", "b fixture result 1"].includes(m.content)));
+
+  const withoutTools = await nested("fixture nested without tools", 4, 2);
+  assert(withoutTools.some(m => m.role === "user" && m.content === "nested late input"));
+  assert(withoutTools.some(m => m.role === "assistant" && m.content === "nested prefiltered answer"));
+  assert(withoutTools.every(m => m.role !== "tool" && !m.toolCalls));
+  const reopened = (await post("/threads/status", id)).body;
+  assert(reopened.messages.some(m => m.content === "fixture start"));
+  assert(reopened.messages.some(m => m.content === "a fixture answer 1"));
+  assert(!reopened.messages.some(m => m.content === "nested prefiltered answer"));
+});
+
+test("focused history keeps the current tool exchange, not older turns", async () => {
+  const id = await make("focused_history_probe");
+  for (const [round, input] of [[1, "fixture start"], [2, "fixture next"]]) {
+    const actual = await turn(id, input, body => body.status.state === "idle" &&
+      body.messages.some(m => m.content === input));
+    const reply = actual.messages.find(m => m.content === "a fixture answer " + round);
+    assert(reply, JSON.stringify(actual.messages.map(m => [m.role, m.content])));
+    assert.deepEqual(actual.messages.filter(m => m.role === "tool").map(m => m.tool_call_id),
+      Array.from({ length: round }, (_, i) => "a-fixture-call-" + (i + 1)));
+  }
+  const { status, body } = await endpoint(id, "/test/perspectives", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.deepEqual(body.map(request => request.map(({ role, content }) => [role, content])), [
+    [["system", "fixture side a"], ["user", "fixture start"]],
+    [["system", "fixture side a"], ["user", "fixture start"], ["assistant", "a fixture progress 1"], ["tool", "a fixture result 1"]],
+    [["system", "fixture side a"], ["user", "fixture next"]],
+    [["system", "fixture side a"], ["user", "fixture next"], ["assistant", "a fixture progress 2"], ["tool", "a fixture result 2"]],
+  ]);
+});
+
+test("actually evaluates TypeScript through ThreadState.runCode in the Wasm sandbox", async () => {
+  const id = await make();
+  const actual = await turn(id, "arithmetic", hasText("fixture-ok"));
+  const tool = actual.messages.find(m => m.role === "tool");
+  assert(tool, JSON.stringify(actual));
+  const result = JSON.parse(tool.content);
+  assert.equal(result.status, "success", JSON.stringify(result));
+  assert.equal(result.value ?? result.result, 42, JSON.stringify(result));
+});
+
+test("QuickJS rejects malformed runCode options before evaluating guest source", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/option-" + name, { token: "fixture-owner" });
+  for (const [scenario, message] of [
+    ["unknown", /typo/], ["deadline", /timeoutMs/], ["unknown-nested", /execute.*values/],
+    ["non-enumerable", /other/], ["symbol", /symbol/i],
+    ["null", /options.*object/], ["array", /options.*object/],
+    ["execute-null", /execute.*object/], ["execute-args", /execute.*args.*array/], ["execute-fn", /execute.*fn/],
+    ["filename", /filename/], ["memory-type", /memoryLimitBytes/],
+    ["language", /language/], ["report", /report/], ["module-source", /modules/], ["import-namespace", /imports/],
+  ]) {
+    const { status, body } = await run(scenario);
+    assert.equal(status, 200, scenario);
+    assert.equal(body.outcome.status, "error", JSON.stringify({ scenario, body }));
+    assert.equal(body.outcome.error.name, "TypeError", scenario);
+    assert.match(body.outcome.error.message, message, scenario);
+    assert.equal(body.started, 0, scenario);
+    assert.equal(body.running, false, scenario);
+    assert(!Object.hasOwn(body.outcome, "result"), scenario);
+    assert.deepEqual(body.outcome.reports, []);
+    assert.deepEqual(body.outcome.logs, []);
+  }
+  const valid = await run("valid");
+  assert.equal(valid.status, 200);
+  assert.equal(valid.body.outcome.status, "success");
+  assert.equal(valid.body.outcome.result, 42);
+  assert.equal(valid.body.started, 1);
+  assert.equal(valid.body.running, false);
+});
+
+test("QuickJS resolves named, callable and thenable exports in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  for (const scenario of ["value", "callable", "named", "promise", "async", "thenable", "named-undefined", "null"]) {
+    const { status, body } = await run(scenario);
+    assert.equal(status, 200, scenario);
+    assert.equal(body.status, "success", JSON.stringify({ scenario, body }));
+    assert.equal(body.hasResult, true, scenario);
+    assert.equal(body.result, scenario === "named-undefined" ? undefined : scenario === "null" ? null : 42, scenario);
+    assert.equal(body.error, undefined, scenario);
+    assert.deepEqual(body.reports, []);
+    assert.deepEqual(body.logs, []);
+  }
+});
+
+test("QuickJS separates missing exports from execution errors in workerd", async () => {
+  const id = await make("handler_probe");
+  for (const [scenario, expected, message] of [
+    ["missing", "link_error", /does not export 'missing'/],
+    ["not-callable", "error", /not a function/],
+    ["sync-error", "error", /sync export fixture/],
+    ["async-error", "error", /async export fixture/],
+    ["rejected-thenable", "error", /then getter fixture/],
+  ]) {
+    const { status, body } = await endpoint(id, "/test/code/" + scenario, { token: "fixture-owner" });
+    assert.equal(status, 200, scenario);
+    assert.equal(body.status, expected, JSON.stringify({ scenario, body }));
+    assert.equal(body.hasResult, false, scenario);
+    assert.match(body.error.message, message, scenario);
+  }
+});
+
+test("QuickJS clones arguments, host bridge values and export results in workerd", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/clone", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.deepEqual(body, { status: "success", argumentWasCloned: true, unbound: true,
+    argsUntouched: true, returnUntouched: true, items: ["guest"], set: ["host", "guest"], map: 42,
+    date: "2026-01-02T00:00:00.000Z", bytes: [9, 6], bigint: "9007199254740993", returnItems: [20] });
+  const rejected = await endpoint(id, "/test/code/bridge-error", { token: "fixture-owner" });
+  assert.equal(rejected.status, 200);
+  assert.equal(rejected.body.status, "success");
+  assert.deepEqual(rejected.body.result, { message: "bridge lookup failed", hostStack: false });
+  const late = await endpoint(id, "/test/code/late-bridge", { token: "fixture-owner" });
+  assert.equal(late.status, 200);
+  assert.equal(late.body.status, "success");
+  assert.equal(late.body.result, 42);
+});
+
+test("QuickJS keeps module-only bindings off the ambient global and uses fresh guest state", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/isolate", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.hostClean, true);
+  for (const label of ["first", "second", "third"]) {
+    const outcome = body[label];
+    assert.equal(outcome.status, "success", JSON.stringify(outcome));
+    assert.deepEqual(outcome.result, {
+      label, imported: "fixed-" + label, outside: true, hadPrior: false, counter: 1,
+      entryAmbientStable: true, dependencyAmbientStable: true,
+    });
+    assert.deepEqual(outcome.logs.map(row => [row.level, row.args]), [["info", ["fixture console", label]]]);
+  }
+});
+
+test("QuickJS resolves modules relative to the synthetic filename in workerd", async () => {
+  const id = await make("handler_probe");
+  for (let i = 0; i < 2; i++) {
+    const { status, body } = await endpoint(id, "/test/code/nested-modules", { token: "fixture-owner" });
+    assert.equal(status, 200);
+    assert.equal(body.status, "success", JSON.stringify(body));
+    assert.deepEqual(body.result, { count: [1, 2], entry: "sandbox:src/main.ts", module: "sandbox:./src/math.ts" });
+  }
+});
+
+test("QuickJS links standard bare module namespaces and reports unresolved imports in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  const bridged = await run("bare-exports");
+  assert.equal(bridged.status, 200);
+  assert.equal(bridged.body.status, "success", JSON.stringify(bridged.body));
+  assert.deepEqual(bridged.body.result, { label: "ready", ns: "sample", size: 42, category: "demo", extensible: false });
+  for (const [scenario, specifier] of [
+    ["missing-static-module", "missing-package"],
+    ["missing-dynamic-module", "./missing.ts"],
+    ["missing-named-export", "fixture"],
+    ["url-module", "https://fixture.invalid/module.js"],
+    ["configured-url-module", "https://fixture.invalid/module.js"],
+    ["configured-relative-import", "./missing.ts"],
+  ]) {
+    const { status, body } = await run(scenario);
+    assert.equal(status, 200, scenario);
+    assert.equal(body.status, "link_error", JSON.stringify({ scenario, body }));
+    assert.equal(body.error.specifier, specifier, scenario);
+    assert.equal(body.result, undefined, scenario);
+  }
+});
+
+test("QuickJS reports syntax errors against the original entry or dependency in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  for (const [scenario, filename, line, column, specifier] of [
+    ["syntax-js-entry", "src/main.js", 2, 22, undefined],
+    ["syntax-ts-entry", "src/main.ts", 2, 30, undefined],
+    ["syntax-js-relative", "./src/bad.js", 1, 22, "./src/bad.js"],
+    ["syntax-js-dynamic", "./src/bad.js", 1, 22, "./src/bad.js"],
+    ["syntax-ts-relative", "./src/bad.ts", 1, 30, "./src/bad.ts"],
+    ["syntax-after-ts-erasure", "src/duplicate.ts", undefined, undefined, undefined],
+  ]) {
+    const { status, body } = await run(scenario);
+    assert.equal(status, 200, scenario);
+    assert.equal(body.status, "link_error", JSON.stringify({ scenario, body }));
+    assert.equal(body.error.name, "SyntaxError", scenario);
+    assert.equal(body.error.filename, filename, scenario);
+    assert.equal(body.error.line, line, scenario);
+    assert.equal(body.error.column, column, scenario);
+    assert.equal(body.error.specifier, specifier, scenario);
+    assert(!Object.hasOwn(body, "result"), scenario);
+    assert.equal(body.error.stack, undefined, scenario);
+  }
+  for (const where of ["entry", "export"]) {
+    const { status, body } = await run("syntax-thrown-" + where);
+    assert.equal(status, 200, where);
+    assert.equal(body.status, "error", JSON.stringify(body));
+    assert.equal(body.error.name, "SyntaxError");
+    assert.equal(body.error.message, "executing " + where);
+  }
+  assert.equal((await run("syntax-unused-module")).body.result, 42);
+});
+
+test("QuickJS enforces guest heap budgets at entry and exported functions in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async scenario => {
+    const { status, body } = await endpoint(id, "/test/code/memory-" + scenario, { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ scenario, body }));
+    assert.equal(body.running, false, scenario);
+    return body;
+  };
+  const healthy = await run("under");
+  assert.equal(healthy.status, "success", JSON.stringify(healthy));
+  assert.equal(healthy.result, 512 * 1024);
+  for (const [scenario, limit] of [["entry", 262144], ["sync-export", 262144], ["async-export", 262144],
+    ["zero", 0], ["tiny", 1], ["small", 32768]]) {
+    const body = await run(scenario);
+    assert.equal(body.status, "memory", JSON.stringify({ scenario, body }));
+    assert.match(body.error.message, new RegExp(`limit ${limit} bytes$`), scenario);
+    assert(!Object.hasOwn(body, "result"), scenario);
+    assert(!Object.hasOwn(body, "memoryUsedBytes"), scenario);
+  }
+  for (const scenario of ["negative", "fractional", "nonfinite"]) {
+    const invalid = await run(scenario);
+    assert.equal(invalid.status, "error", JSON.stringify({ scenario, invalid }));
+    assert.equal(invalid.error.name, "RangeError", scenario);
+  }
+  assert.equal((await run("under")).result, 512 * 1024);
+});
+
+test("QuickJS enforces guest heap budgets while importing input values in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async (path, budget) => {
+    const { status, body } = await endpoint(id, "/test/code/memory-input-" + path + "-" + budget,
+      { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ path, budget, body }));
+    assert.equal(body.running, false, path);
+    return body;
+  };
+  for (const [path, expected] of [["global", 512 * 1024], ["import", 512 * 1024], ["args", 512 * 1024 + 7]]) {
+    const healthy = await run(path, "high");
+    assert.equal(healthy.status, "success", JSON.stringify({ path, healthy }));
+    assert.equal(healthy.result, expected, path);
+    assert.equal(healthy.started, 1, path);
+    const limited = await run(path, "low");
+    assert.equal(limited.status, "memory", JSON.stringify({ path, limited }));
+    assert.equal(limited.error.name, "InternalError", path);
+    assert.match(limited.error.message, /limit 262144 bytes$/, path);
+    assert.equal(limited.started, 0, path);
+    assert(!Object.hasOwn(limited, "result"), path);
+  }
+  // The compact array encoding fits as a transport string, but parsing
+  // and mapping it need more guest heap.
+  assert.equal((await run("decode", "high")).result, 16 * 1024 + 7);
+  const decoding = await run("decode", "low");
+  assert.equal(decoding.status, "memory", JSON.stringify(decoding));
+  assert.match(decoding.error.message, /limit 262144 bytes$/);
+  assert.equal(decoding.started, 0);
+  assert(!Object.hasOwn(decoding, "result"));
+  const invalid = await run("invalid", "high");
+  assert.equal(invalid.status, "error", JSON.stringify(invalid));
+  assert.equal(invalid.error.name, "SerializationError");
+  assert.equal(invalid.started, 0);
+  assert(!Object.hasOwn(invalid, "result"));
+  assert.equal((await run("args", "high")).result, 512 * 1024 + 7);
+});
+
+test("QuickJS separates export serialization heap exhaustion from clone errors in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async (path, budget) => {
+    const { status, body } = await endpoint(id, "/test/code/memory-output-" + path + "-" + budget,
+      { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ path, budget, body }));
+    assert.equal(body.running, false, path);
+    assert.equal(body.constructed, 1, path);
+    return body;
+  };
+  for (const path of ["value", "sync", "async"]) {
+    const healthy = await run(path, "high");
+    assert.equal(healthy.status, "success", JSON.stringify({ path, healthy }));
+    assert.equal(healthy.hasResult, true, path);
+    assert.deepEqual(healthy.clone, [32 * 1024, 7, 7], path);
+    const limited = await run(path, "low");
+    assert.equal(limited.status, "memory", JSON.stringify({ path, limited }));
+    assert.equal(limited.error.name, "InternalError", path);
+    assert.match(limited.error.message, /limit 262144 bytes$/, path);
+    assert.equal(limited.hasResult, false, path);
+    assert.equal(limited.clone, null, path);
+  }
+  const invalid = await run("unsupported", "low");
+  assert.equal(invalid.status, "error", JSON.stringify(invalid));
+  assert.equal(invalid.error.name, "SerializationError");
+  assert.equal(invalid.hasResult, false);
+  assert.deepEqual((await run("async", "high")).clone, [32 * 1024, 7, 7]);
+});
+
+test("QuickJS cancels a yielded guest and ignores late host completion in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  const { status, body } = await run("cancel");
+  assert.equal(status, 200);
+  assert.equal(body.parked, true, JSON.stringify(body));
+  assert.deepEqual(body.before, { running: true, reports: [
+    { phase: "start", ambientReport: "undefined" }, { phase: "waiting" },
+  ] });
+  assert.equal(body.outcome.status, "terminated");
+  assert.equal(body.outcome.error.message, "fixture canceled at await");
+  assert(body.elapsedMs >= 0 && body.elapsedMs <= 50, JSON.stringify(body));
+  assert.equal(body.resumed, false);
+  assert.deepEqual(body.after, { running: false, reports: body.before.reports });
+  assert.deepEqual(body.outcome.reports, body.before.reports);
+  assert.deepEqual(body.sink, body.before.reports);
+  const immediate = await run("cancel-immediately");
+  assert.equal(immediate.status, 200);
+  assert.equal(immediate.body.status, "terminated");
+  assert.equal(immediate.body.error.message, "terminated by caller");
+  const healthy = await run("value");
+  assert.equal(healthy.status, 200);
+  assert.equal(healthy.body.result, 42);
+});
+
+test("QuickJS allows a bridged timer without a hidden wall-clock deadline in workerd", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/bridged-timer", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.status, "success", JSON.stringify(body));
+  assert.deepEqual(body.result.timers, ["undefined", "undefined"]);
+  assert(body.result.elapsed >= 2500, JSON.stringify(body));
+});
+
+test("resumes a handler-backed thread after workerd restart", async () => {
+  const id = await make("handler_probe");
+  await turn(id, "one", hasText("handler:one"));
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(id, "two", hasText("handler:two"));
+  assert(hasText("handler:one")(resumed));
+});
+
+test("thread KV and attachment bytes survive a workerd restart", async () => {
+  const id = await make();
+  await turn(id, "record", hasText("fixture-ok"));
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(id, "recall", hasText("durable attachment"));
+  assert(hasText('"value":42')(resumed));
+});
+
+test("a Durable Object alarm fires a scheduled effect in an idle thread", async () => {
+  const id = await make();
+  await turn(id, "schedule", hasText("fixture-ok"));
+  await waitFor(id, hasText("effect-fired"));
+});
+
+test("an alarm-started pump renews its fallback and recovers unclaimed work after restart", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make("handler_probe");
+  const name = JSON.stringify([id.tenant, id.tree]);
+  const tree = (await mf.getDurableObjectNamespace("STANDARD_TREES", "standard")).getByName(name);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const queued = await endpoint(id, "/test/arm-alarm-queue", { token: "fixture-owner", method: "POST" });
+  assert.equal(queued.status, 200);
+  assert.match(queued.body.effectId, /^[0-9a-f-]{36}$/);
+
+  // The endpoint schedules a future effect, then its own idle pump only arms
+  // the earlier effect alarm. No client work wakes the object from here.
+  const scheduled = (await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='effects'", id.thread))
+    .flatMap(row => JSON.parse(row.payload));
+  assert.deepEqual(scheduled.map(e => e.id), [queued.body.effectId]);
+  let effectAlarm;
+  const beforeDue = Math.ceil(scheduled[0].scheduledAt / 1000) - 5;
+  do {
+    effectAlarm = await tree.fixtureAlarmTime();
+    if (effectAlarm === Math.ceil(scheduled[0].scheduledAt / 1000)) break;
+    await sleep(12);
+  } while (Date.now() < beforeDue);
+  assert.equal(effectAlarm, Math.ceil(scheduled[0].scheduledAt / 1000), "idle pump armed the effect deadline");
+
+  const marker = "handler:before-interruption";
+  const active = await waitFor(id, s => s.status.state === "running" && hasText(marker)(s));
+  const first = active.messages.find(m => m.content === "handler-crash-fixture");
+  assert(first?.metadata?.handler_delivered, "the first input has a durable handler claim");
+  assert.equal(active.messages.filter(m => m.content === "fixture:alarm-effect-fired").length, 1);
+  const fallback = await tree.fixtureAlarmTime();
+  assert(fallback > effectAlarm, "the effect alarm started a pump with a watchdog");
+  let nextAlarm;
+  do {
+    await sleep(55);
+    nextAlarm = await tree.fixtureAlarmTime();
+  } while (!(nextAlarm > fallback) && Date.now() < fallback + 1700);
+  assert(nextAlarm > fallback, "the alarm-started pump did not block the successor alarm");
+  const paused = (await post("/threads/status", id)).body;
+  assert.equal(paused.status.since, active.status.since, "the watchdog did not start a parallel flow");
+  const entries = (await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", id.thread))
+    .flatMap(row => JSON.parse(row.payload));
+  assert.deepEqual(entries.map(q => q.content), ["after alarm interruption"]);
+
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const done = await waitFor(id, s => s.status.state === "idle" && hasText("handler:after alarm interruption")(s),
+    { timeout: 6500, interval: 80 });
+  const resumed = done.messages.find(m => m.id === first.id);
+  assert.equal(resumed.metadata.handler_outcome, "interrupted");
+  assert.equal(done.messages.filter(m => m.content === "fixture:alarm-effect-fired").length, 1);
+  assert.equal(done.messages.filter(m => m.content === marker).length, 1);
+  assert.deepEqual(done.messages.filter(m => m.content === "after alarm interruption").map(m => m.id), [entries[0].id]);
+  assert.equal(done.messages.filter(m => m.content === "handler:after alarm interruption").length, 1);
+  assert(!hasText("handler:handler-crash-fixture")(done));
+
+  const reopened = (await mf.getDurableObjectNamespace("STANDARD_TREES", "standard")).getByName(name);
+  const end = Date.now() + 1800;
+  let settledAlarm;
+  do {
+    settledAlarm = await reopened.fixtureAlarmTime();
+    if (settledAlarm === null) break;
+    await sleep(20);
+  } while (Date.now() < end);
+  assert.equal(settledAlarm, null, "an idle tree does not renew the watchdog");
+});
+
+test("QuickJS interrupts a synchronous guest loop without losing the Worker", async () => {
+  const id = await make();
+  const actual = await turn(id, "loop-probe", hasText("fixture-ok"));
+  const tool = actual.messages.find(m => m.role === "tool");
+  assert(tool, JSON.stringify(actual));
+  assert.equal(JSON.parse(tool.content).status, "terminated");
+  assert.equal((await post("/threads/status", id)).status, 200);
+});
+
+test("spawns an internal child while rejecting it as an external entry point", async () => {
+  const rejected = await post("/threads/create", {
+    tenant: "tenant-1", tree: "rejected", package: "ohagent-standard-fixture", agent: "child_probe",
+  });
+  assert.equal(rejected.status, 404);
+  const id = await make();
+  const actual = await turn(id, "spawn-child", body => body.children.some(c => c.threadName === "fixture-child"));
+  const child = actual.children.find(c => c.threadName === "fixture-child");
+  const view = await post("/threads/status", { ...id, thread: child.reference });
+  assert.equal(view.status, 200);
+  assert.equal((await post("/threads/terminate", id)).body.terminated, true);
+  assert((await post("/threads/status", { ...id, thread: child.reference })).body.terminated);
+});
+
+test("cross-thread attachments are independent local copies on create, message, completion and failure in workerd", async () => {
+  const parent = await make("transfer_parent");
+  const auth = { token: "fixture-owner" };
+  async function file(id, path, origin, stage, bytes) {
+    const result = await endpoint(id, "/test/transfer?path=" + encodeURIComponent(path), auth);
+    assert.equal(result.status, 200, JSON.stringify({ id, path, result }));
+    assert.deepEqual(result.body, { name: "transfer.bin", size: 3, mimeType: "application/octet-stream",
+      metadata: { origin, stage }, bytes });
+  }
+  function localAttachment(message) {
+    assert(message, "expected delivery message");
+    assert.equal(message.attachments?.length, 1, JSON.stringify(message));
+    const [attachment] = message.attachments;
+    assert.equal(attachment.name, "transfer.bin");
+    assert.equal(attachment.size, 3);
+    assert.equal(attachment.mimeType, "application/octet-stream");
+    assert.match(attachment.path, /^\/attachments\/[^/]+\/transfer\.bin$/);
+    return attachment.path;
+  }
+  const first = await turn(parent, "transfer-start", hasText("fixture complete"));
+  await file(parent, "/transfer.bin", "parent", 1, [0, 255, 1]);
+  const [entry] = first.children;
+  assert(entry, JSON.stringify(first));
+  const child = { ...parent, thread: entry.reference };
+  const firstChild = await waitFor(child, hasText("transfer-success"));
+  const firstInput = firstChild.messages.find(m => m.role === "user" && m.content === "transfer-success");
+  const initial = localAttachment(firstInput);
+  const completed = first.messages.find(m => m.silent && m.content.includes("has returned the following result"));
+  const reply1 = localAttachment(completed);
+  assert.equal(completed.metadata.subagent_id, child.thread);
+  await file(child, initial, "parent", 1, [0, 255, 1]);
+  await file(parent, reply1, "child", 9, [253, 0, 9]);
+
+  const second = await turn(parent, "transfer-next", hasText("fixture failed"));
+  assert.deepEqual(second.children.map(c => c.reference), [child.thread]);
+  const secondChild = await waitFor(child, hasText("transfer-failure"));
+  const secondInput = secondChild.messages.find(m => m.role === "user" && m.content === "transfer-failure");
+  const later = localAttachment(secondInput);
+  const failed = second.messages.find(m => m.silent && m.content.includes("has reported a failure"));
+  const reply2 = localAttachment(failed);
+  assert.equal(failed.metadata.subagent_id, child.thread);
+  assert.equal(new Set([initial, later, reply1, reply2]).size, 4);
+  await file(parent, "/transfer.bin", "parent", 2, [0, 255, 2]);
+  await file(child, "/transfer.bin", "child", 8, [253, 0, 8]);
+  for (const id of [parent, child]) {
+    assert.equal((await endpoint(id, "/test/transfer", { ...auth, method: "DELETE" })).status, 200);
+  }
+
+  await mf.dispose();
+  mf = await start(dir);
+  for (const id of [parent, child]) {
+    assert.equal((await endpoint(id, "/test/transfer?path=%2Ftransfer.bin", auth)).status, 404);
+  }
+  await file(child, initial, "parent", 1, [0, 255, 1]);
+  await file(child, later, "parent", 2, [0, 255, 2]);
+  await file(parent, reply1, "child", 9, [253, 0, 9]);
+  await file(parent, reply2, "child", 8, [253, 0, 8]);
+  for (const [id, foreignPath] of [[parent, initial], [child, reply1]]) {
+    assert.equal((await endpoint(id, "/test/transfer?path=" + encodeURIComponent(foreignPath), auth)).status, 404);
+  }
+  const reopened = await post("/threads/status", parent);
+  assert.equal(reopened.status, 200);
+  for (const [saved, path] of [[completed, reply1], [failed, reply2]]) {
+    assert.equal(localAttachment(reopened.body.messages.find(m => m.id === saved.id)), path);
+  }
+  const reopenedChild = await post("/threads/status", child);
+  assert.equal(reopenedChild.status, 200);
+  for (const [saved, path] of [[firstInput, initial], [secondInput, later]]) {
+    assert.equal(localAttachment(reopenedChild.body.messages.find(m => m.id === saved.id)), path);
+  }
+});
+
+test("initial child copies roll back with missing files or a failed queue write in workerd", async () => {
+  const cases = [];
+  for (const command of ["transfer-init-rollback-request", "transfer-init-missing-request"]) {
+    const parent = await make("transfer_parent");
+    const result = await turn(parent, command, body => body.status.state === "idle" &&
+      body.messages.some(m => m.role === "assistant" && m.content.startsWith("transfer-dispatch:")));
+    const [entry] = result.children;
+    assert.equal(result.children.length, 1, "preserve the created child and its hook effects");
+    cases.push({ parent, child: { ...parent, thread: entry.reference }, result });
+  }
+  const owner = { token: "fixture-owner" };
+  async function checkUnaccepted({ child, result }) {
+    const dirs = await endpoint(child, "/test/transfer?list=1", owner);
+    assert.deepEqual(dirs, { status: 200, body: [] }, "failed initial delivery left an orphan destination copy");
+    assert.equal(result.messages.find(m => m.content.startsWith("transfer-dispatch:"))?.content, "transfer-dispatch:error");
+    const status = (await post("/threads/status", child)).body;
+    assert.equal(status.status.state, "idle");
+    assert.deepEqual(status.messages, []);
+  }
+  for (const pair of cases) await checkUnaccepted(pair);
+  await mf.dispose();
+  mf = await start(dir);
+  for (const pair of cases) {
+    await checkUnaccepted(pair);
+    await turn(pair.parent, "transfer-next", hasText("fixture failed"));
+    const received = await waitFor(pair.child, hasText("fixture written"));
+    assert.deepEqual(received.messages.filter(m => m.role === "user").map(m => m.content), ["transfer-failure"]);
+  }
+});
+
+test("workerd recovers the first mapped child message and its same file before dispatch", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const conn = connect(await upgrade(parent, "", owner));
+  let child, accepted, attachment;
+  try {
+    assert.equal((await post("/threads/message", { ...parent, content: "transfer-init-park-request" })).status, 202);
+    const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_child_message_commit");
+    accepted = paused.data.messageId;
+    child = { ...parent, thread: paused.data.childId };
+    const pending = (await post("/threads/status", child)).body;
+    assert.deepEqual(pending.messages, [], "the first child input has not yet been dispatched");
+    assert.equal(pending.status.state, "idle");
+    const name = JSON.stringify([parent.tenant, parent.tree]);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child.thread);
+    const queue = JSON.parse(row.payload);
+    assert.deepEqual(queue.map(q => [q.id, q.content, q.metadata.forwarded_from]),
+      [[accepted, "transfer-init-parked", parent.thread]]);
+    [attachment] = queue[0].attachments;
+    assert.match(attachment.path, /^\/attachments\/[^/]+\/transfer\.bin$/);
+    assert.equal((await db.exec("SELECT path FROM sa_file_parts WHERE id=? AND path=?", child.thread, attachment.path)).length, 1);
+  } finally { conn.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const recovered = await waitFor(child, body => body.status.state === "idle" &&
+    hasText("fixture written")(body), { timeout: 7500, interval: 60 });
+  assert.deepEqual(recovered.messages.filter(m => m.role === "user").map(m => [m.id, m.attachments]),
+    [[accepted, [attachment]]]);
+  assert.equal(recovered.messages.filter(m => m.role === "tool" && m.name === "transfer_complete").length, 1);
+  const file = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(attachment.path), owner);
+  assert.equal(file.status, 200);
+  assert.deepEqual(file.body.bytes, [0, 255, 1]);
+  const resumed = await waitFor(parent, body => body.status.state === "idle" && hasText("fixture complete")(body));
+  assert.deepEqual(resumed.children.map(c => c.reference), [child.thread], "do not replay creation");
+  assert.equal(resumed.messages.find(m => m.content === "transfer-init-park-request")?.metadata.handler_outcome, "interrupted");
+  assert(!hasText("transfer-dispatch:success")(resumed));
+});
+
+test("initial attachment-only and blocking JSON inputs reach the new child in workerd", async () => {
+  for (const [command, content] of [
+    ["transfer-init-files-only", ""],
+    ["transfer-init-blocking", JSON.stringify({ task: "transfer-success", files: ["/transfer.bin"] })],
+  ]) {
+    const parent = await make("transfer_parent");
+    const result = await turn(parent, command, hasText("transfer-dispatch:success"));
+    assert.equal(result.children.length, 1);
+    const child = { ...parent, thread: result.children[0].reference };
+    const received = await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
+    const input = received.messages.filter(m => m.role === "user");
+    assert.deepEqual(input.map(m => m.content), [content], command);
+    assert.equal(input[0].metadata.forwarded_from, parent.thread);
+    const [attachment] = input[0].attachments;
+    const file = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(attachment.path), { token: "fixture-owner" });
+    assert.equal(file.status, 200);
+    assert.deepEqual(file.body.bytes, [0, 255, 1]);
+  }
+});
+
+test("blocking child continuation keeps identity and commits only complete inputs in workerd", async () => {
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const initial = await turn(parent, "transfer-init-blocking-mapped", hasText("transfer-dispatch:success"));
+  const [entry] = initial.children;
+  assert.equal(entry.relationship, "transfer_blocking_mapped");
+  assert.equal(entry.threadName, "Mapped attachment fixture");
+  assert.deepEqual(entry.initialArguments, {
+    task: "transfer-success", files: ["/transfer.bin"], display: "Mapped attachment fixture",
+  });
+  const child = { ...parent, thread: entry.reference };
+  const childBefore = (await post("/threads/status", child)).body;
+  const before = childBefore.messages.filter(m => m.role === "user");
+  assert.deepEqual(before.map(m => m.content), ["transfer-success"]);
+  const paths = async () => (await endpoint(child, "/test/transfer?list=1", owner)).body;
+  const dirs = await paths();
+  assert.equal(dirs.length, 1);
+  const responses = body => body.messages.filter(m => m.role === "assistant" && m.content?.startsWith("transfer-continuation:"));
+  for (const [i, command] of ["transfer-continue-rollback", "transfer-continue-missing"].entries()) {
+    const rejected = await turn(parent, command, body => body.status.state === "idle" && responses(body).length === i + 1);
+    assert.deepEqual(await paths(), dirs, "a rejected continuation must not leave new destination files");
+    assert.equal(responses(rejected).length, i + 1);
+    assert.match(responses(rejected).at(-1).content, /^transfer-continuation:error:/);
+    assert.deepEqual((await post("/threads/status", child)).body.messages.filter(m => m.role === "user"), before);
+  }
+
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await paths(), dirs);
+  for (const [i, [command, expected, content, attached]] of [
+    ["transfer-continue-next", "fixture continued", "transfer-continuation-new", true],
+    ["transfer-continue-files-only", "fixture complete", "", true],
+    ["transfer-continue-args-only", "fixture continued", '{"note":"transfer-continuation-new"}', false],
+  ].entries()) {
+    const parentState = await turn(parent, command, body => body.status.state === "idle" && responses(body).length === i + 3);
+    assert.equal(responses(parentState).at(-1).content, "transfer-continuation:success:" + expected);
+    assert.deepEqual(parentState.children.map(c => [c.reference, c.threadName, c.initialArguments]),
+      [[entry.reference, entry.threadName, entry.initialArguments]]);
+    assert(!parentState.messages.some(m => m.silent && m.content.includes("has returned the following result")));
+    const after = (await post("/threads/status", child)).body;
+    const inputs = after.messages.filter(m => m.role === "user");
+    assert.equal(inputs.length, i + 2);
+    assert.equal(inputs[0].id, before[0].id);
+    assert.equal(inputs.at(-1).content, content);
+    assert.equal(inputs.at(-1).metadata.forwarded_from, parent.thread);
+    assert.equal(inputs.at(-1).attachments?.length ?? 0, Number(attached));
+    if (attached) {
+      const path = inputs.at(-1).attachments[0].path;
+      assert.match(path, /^\/attachments\/[^/]+\/transfer\.bin$/);
+      assert.notEqual(path, before[0].attachments[0].path);
+      const file = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(path), owner);
+      assert.equal(file.status, 200);
+      assert.deepEqual(file.body.bytes, [0, 255, 2]);
+    }
+  }
+  assert.equal((await paths()).length, 3);
+});
+
+test("workerd recovers a blocking continuation after commit without rerunning the waiting parent", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const parent = await make("transfer_parent");
+  const initial = await turn(parent, "transfer-init-blocking-mapped", hasText("transfer-dispatch:success"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  const owner = { token: "fixture-owner" };
+  const conn = connect(await upgrade(parent, "", owner));
+  let accepted, attachment;
+  try {
+    assert.equal((await post("/threads/message", { ...parent, content: "transfer-continue-park" })).status, 202);
+    const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_child_message_commit");
+    accepted = paused.data.messageId;
+    assert.equal(paused.data.childId, child.thread);
+    assert(!(await post("/threads/status", child)).body.messages.some(m => m.id === accepted));
+    const name = JSON.stringify([parent.tenant, parent.tree]);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child.thread);
+    const queue = JSON.parse(row.payload);
+    assert.deepEqual(queue.map(q => [q.id, q.content, q.metadata.forwarded_from]),
+      [[accepted, "transfer-parked", parent.thread]]);
+    [attachment] = queue[0].attachments;
+    assert.match(attachment.path, /^\/attachments\/[^/]+\/transfer\.bin$/);
+  } finally { conn.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const recovered = await waitFor(child, body => body.status.state === "idle" &&
+    body.messages.some(m => m.id === accepted), { timeout: 7500, interval: 60 });
+  assert.deepEqual(recovered.messages.filter(m => m.content === "transfer-parked").map(m => [m.id, m.attachments]),
+    [[accepted, [attachment]]]);
+  assert.equal(recovered.messages.filter(m => m.role === "tool" && m.name === "transfer_complete").length, 2);
+  const file = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(attachment.path), owner);
+  assert.equal(file.status, 200);
+  assert.deepEqual(file.body.bytes, [0, 255, 2]);
+  const reopened = await waitFor(parent, body =>
+    body.messages.find(m => m.content === "transfer-continue-park")?.metadata.handler_outcome === "interrupted");
+  assert.equal(reopened.status.reason, "execution_lost");
+  assert.deepEqual(reopened.children.map(c => c.reference), [child.thread]);
+  assert(!hasText("transfer-continuation:success")(reopened));
+
+  const next = await turn(parent, "transfer-continue-next", hasText("transfer-continuation:success:fixture continued"));
+  assert.deepEqual(next.children.map(c => c.reference), [child.thread]);
+  assert.deepEqual((await post("/threads/status", child)).body.messages.filter(m => m.role === "user").map(m => m.content),
+    ["transfer-success", "transfer-parked", "transfer-continuation-new"]);
+});
+
+async function gatedBlockingContinuation() {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const initial = await turn(parent, "transfer-init-blocking-mapped", hasText("transfer-dispatch:success"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  async function gate(phase, method) {
+    const result = await endpoint(child, "/test/transfer-gate?gate=" + phase, { ...owner, method });
+    assert.equal(result.status, 200);
+    return result.body.started;
+  }
+  async function waitGate(phase) {
+    const until = Date.now() + 2500;
+    while (!await gate(phase)) {
+      if (Date.now() >= until) assert.fail("Gate not entered: " + phase);
+      await sleep(20);
+    }
+  }
+  assert.equal((await post("/threads/message", { ...parent, content: "transfer-continue-busy" })).status, 202);
+  await waitGate("prior");
+  const name = JSON.stringify([parent.tenant, parent.tree]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  let input;
+  const until = Date.now() + 2500;
+  while (!input && Date.now() < until) {
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child.thread);
+    input = JSON.parse(row?.payload ?? "[]").find(q => q.content === "transfer-work-continued");
+    if (!input) await sleep(20);
+  }
+  assert(input, "continuation was accepted durably while the first child run was busy");
+  assert.equal(input.metadata.forwarded_from, parent.thread);
+  assert.equal(input.attachments.length, 1);
+  assert(!(await post("/threads/status", child)).body.messages.some(m => m.id === input.id));
+  return { parent, child, input, gate, waitGate };
+}
+
+test("blocking continuation waits for its own input after an already-running child closes in workerd", { timeout: 25000 }, async () => {
+  const { parent, child, input, gate, waitGate } = await gatedBlockingContinuation();
+  await gate("prior", "POST");
+  await waitGate("continued");
+  try {
+    const waiting = (await post("/threads/status", parent)).body;
+    assert.equal(waiting.status.state, "running");
+    assert(!hasText("transfer-continuation:")(waiting), "the previous session must not resolve the waiting call");
+  } finally { await gate("continued", "POST"); }
+
+  const result = await waitFor(parent, body => body.status.state === "idle" &&
+    hasText("transfer-continuation:success:fixture new busy result")(body));
+  assert.deepEqual(result.children.map(c => c.reference), [child.thread]);
+  const settledChild = (await post("/threads/status", child)).body;
+  assert.deepEqual(settledChild.messages.filter(m => m.content === input.content).map(m => [m.id, m.attachments]),
+    [[input.id, input.attachments]]);
+  assert.equal(settledChild.messages.filter(m => m.role === "tool" && m.name === "transfer_complete").length, 3);
+  const local = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(input.attachments[0].path),
+    { token: "fixture-owner" });
+  assert.equal(local.status, 200);
+  assert.deepEqual(local.body.bytes, [0, 255, 2]);
+});
+
+test("stopping the waiting parent does not delete the accepted busy-child input in workerd", { timeout: 25000 }, async () => {
+  const { parent, child, input, gate, waitGate } = await gatedBlockingContinuation();
+  try {
+    assert.equal((await endpoint(parent, "/stop", { token: "fixture-owner", method: "POST" })).status, 200);
+    const stopped = await waitFor(parent, body => body.status.reason === "aborted_by_user");
+    assert.equal(stopped.messages.find(m => m.content === "transfer-continue-busy")?.metadata.handler_outcome, "aborted");
+    assert(!hasText("transfer-continuation:")(stopped));
+  } finally { await gate("prior", "POST"); }
+
+  await waitGate("continued");
+  await gate("continued", "POST");
+  const delivered = await waitFor(child, body => body.status.state === "idle" &&
+    body.messages.some(m => m.id === input.id));
+  assert.deepEqual(delivered.messages.filter(m => m.content === input.content).map(m => [m.id, m.attachments]),
+    [[input.id, input.attachments]]);
+  assert(!hasText("transfer-continuation:")((await post("/threads/status", parent)).body));
+  const next = await turn(parent, "transfer-continue-next", hasText("transfer-continuation:success:fixture continued"));
+  assert.deepEqual(next.children.map(c => c.reference), [child.thread]);
+});
+
+test("terminating a busy child releases its blocked parent without borrowing a previous result in workerd", { timeout: 25000 }, async () => {
+  const { parent, child, input } = await gatedBlockingContinuation();
+  assert.equal((await post("/threads/terminate", child)).status, 200);
+  const closed = await waitFor(parent, body => body.status.state === "idle" &&
+    hasText("transfer-continuation:error:Child thread no longer available")(body));
+  assert(!hasText("transfer-continuation:success")(closed));
+  const target = (await post("/threads/status", child)).body;
+  assert(target.terminated);
+  assert(!target.messages.some(m => m.id === input.id));
+});
+
+test("later subagent attachment copies roll back with a failed queue write in workerd", async () => {
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const expectedError = count => body => body.status.state === "idle" &&
+    body.messages.filter(m => m.role === "assistant" && m.content === "transfer-dispatch:error").length === count;
+  const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  const directories = async () => {
+    const result = await endpoint(child, "/test/transfer?list=1", owner);
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+  const before = await directories();
+  assert.equal(before.length, 1, JSON.stringify(before));
+
+  await turn(parent, "transfer-rollback-request", expectedError(1));
+  assert.deepEqual(await directories(), before, "the failed queue commit left an orphan destination copy");
+  await turn(parent, "transfer-missing-request", expectedError(2));
+  assert.deepEqual(await directories(), before, "missing second attachment must roll back the first copy");
+  assert(!(await post("/threads/status", child)).body.messages.some(m =>
+    ["transfer-queue-rollback", "transfer-missing-copy"].includes(m.content)));
+
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await directories(), before, "rolled-back copies must not reappear after restart");
+  const saved = await post("/threads/status", child);
+  assert.deepEqual(saved.body.messages.filter(m => m.role === "user").map(m => m.content), ["transfer-success"]);
+
+  await turn(parent, "transfer-next", hasText("fixture failed"));
+  const next = await waitFor(child, hasText("transfer-failure"));
+  const messages = next.messages.filter(m => m.role === "user");
+  assert.deepEqual(messages.map(m => m.content), ["transfer-success", "transfer-failure"]);
+  assert.equal(messages[1].attachments.length, 1);
+  assert.equal(messages[1].metadata.subagent_id, child.thread);
+  const localPath = messages[1].attachments[0].path;
+  assert.equal((await directories()).length, 2);
+  assert.equal((await endpoint(parent, "/test/transfer", { ...owner, method: "DELETE" })).status, 200);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(localPath), owner);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.body.bytes, [0, 255, 2]);
+  const history = (await post("/threads/status", child)).body.messages.filter(m => m.role === "user");
+  assert.deepEqual(history.map(m => m.id), messages.map(m => m.id));
+  assert.equal(history[1].attachments[0].path, localPath);
+});
+
+test("workerd recovers a committed later child message and its same file before dispatch", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
+  const conn = connect(await upgrade(parent, "", owner));
+  let accepted, attachment;
+  try {
+    assert.equal((await post("/threads/message", { ...parent, content: "transfer-park-request" })).status, 202);
+    const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_child_message_commit");
+    accepted = paused.data.messageId;
+    assert.equal(paused.data.childId, child.thread);
+    assert(!(await post("/threads/status", child)).body.messages.some(m => m.id === accepted));
+    const name = JSON.stringify([parent.tenant, parent.tree]);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child.thread);
+    const queue = JSON.parse(row.payload);
+    assert.deepEqual(queue.map(q => [q.id, q.content]), [[accepted, "transfer-parked"]]);
+    [attachment] = queue[0].attachments;
+    assert.match(attachment.path, /^\/attachments\/[^/]+\/transfer\.bin$/);
+    assert.equal((await db.exec("SELECT path FROM sa_file_parts WHERE id=? AND path=?", child.thread, attachment.path)).length, 1);
+  } finally { conn.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const recovered = await waitFor(child, body => body.status.state === "idle" &&
+    body.messages.some(m => m.id === accepted), { timeout: 7500, interval: 60 });
+  const delivered = recovered.messages.filter(m => m.content === "transfer-parked");
+  assert.deepEqual(delivered.map(m => [m.id, m.attachments]), [[accepted, [attachment]]]);
+  assert.equal(recovered.messages.filter(m => m.role === "tool" && m.name === "transfer_complete").length, 2);
+  const file = await endpoint(child, "/test/transfer?path=" + encodeURIComponent(attachment.path), owner);
+  assert.equal(file.status, 200);
+  assert.deepEqual(file.body.bytes, [0, 255, 2]);
+  const interrupted = await post("/threads/status", parent);
+  assert.equal(interrupted.body.messages.find(m => m.content === "transfer-park-request")?.metadata.handler_outcome, "interrupted");
+  assert.equal(interrupted.body.messages.filter(m => m.content === "transfer-dispatch:success").length, 1,
+    "only initial send succeeded; do not replay the interrupted parent handler");
+});
+
+test("child return files and the parent notification roll back together in workerd", async () => {
+  const parent = await make("transfer_parent");
+  const owner = { token: "fixture-owner" };
+  const directories = async () => {
+    const result = await endpoint(parent, "/test/transfer?list=1", owner);
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+  const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+  const child = { ...parent, thread: initial.children[0].reference };
+  const before = await directories();
+  assert.equal(before.length, 1, JSON.stringify(before));
+  for (const command of ["transfer-return-rollback", "transfer-return-missing"]) {
+    assert.equal((await post("/threads/message", { ...parent, content: command })).status, 202);
+    await waitFor(child, body => body.status.state === "failed" && hasText(command)(body));
+    assert.deepEqual(await directories(), before, "a rejected notification left a partial return copy");
+  }
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await directories(), before);
+  const reopened = await post("/threads/status", parent);
+  assert.deepEqual(reopened.body.messages.filter(m => m.silent).map(m => m.id), initial.messages.filter(m => m.silent).map(m => m.id));
+  const recovered = await turn(parent, "transfer-next", hasText("fixture failed"));
+  const reply = recovered.messages.find(m => m.silent && m.content.includes("fixture failed"));
+  assert.equal(reply.metadata.subagent_id, child.thread);
+  assert.equal(reply.attachments.length, 1);
+  assert.equal((await directories()).length, 2);
+  assert.equal((await endpoint(child, "/test/transfer", { ...owner, method: "DELETE" })).status, 200);
+  const local = reply.attachments[0].path;
+  await mf.dispose();
+  mf = await start(dir);
+  const again = (await post("/threads/status", parent)).body.messages.find(m => m.id === reply.id);
+  assert.deepEqual(again.attachments, reply.attachments);
+  const file = await endpoint(parent, "/test/transfer?path=" + encodeURIComponent(local), owner);
+  assert.equal(file.status, 200);
+  assert.deepEqual(file.body.bytes, [253, 0, 8]);
+});
+
+for (const [mode, finalState, reason, terminalTool] of [
+  ["stop", "idle", "session_stop", "transfer_complete"],
+  ["fail", "failed", "session_fail", "transfer_fail"],
+]) {
+  test(`workerd recovers a committed return and file after session ${mode}`, { timeout: 25000 }, async () => {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const parent = await make("transfer_parent");
+    const owner = { token: "fixture-owner" };
+    const initial = await turn(parent, "transfer-start", hasText("fixture complete"));
+    const child = { ...parent, thread: initial.children[0].reference };
+    await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
+    const conn = connect(await upgrade(parent, "", owner));
+    let accepted, attachment, terminalToolId, settled;
+    try {
+      assert.equal((await post("/threads/message", { ...parent, content: mode === "fail" ? "transfer-return-parked-fail" : "transfer-return-parked" })).status, 202);
+      const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_child_result_commit");
+      accepted = paused.data.messageId;
+      assert.equal(paused.data.childId, child.thread);
+      assert(!(await post("/threads/status", parent)).body.messages.some(m => m.id === accepted));
+      const childState = (await post("/threads/status", child)).body;
+      assert.equal(childState.status.state, finalState);
+      assert.equal(childState.status.reason, reason);
+      settled = childState.status;
+      assert.equal((await endpoint(child, "/stop", { ...owner, method: "POST" })).status, 200);
+      terminalToolId = childState.messages.filter(m => m.role === "tool" && m.name === terminalTool).at(-1)?.id;
+      assert(terminalToolId);
+      const name = JSON.stringify([parent.tenant, parent.tree]);
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", parent.thread);
+      const queue = JSON.parse(row.payload);
+      assert.deepEqual(queue.map(q => [q.id, q.silent, q.metadata.subagent_id]), [[accepted, true, child.thread]]);
+      [attachment] = queue[0].attachments;
+      assert.equal((await db.exec("SELECT path FROM sa_file_parts WHERE id=? AND path=?", parent.thread, attachment.path)).length, 1);
+    } finally { conn.ws.close(1000); }
+
+    await mf.dispose();
+    mf = await start(dir);
+    const done = await waitFor(parent, body => body.status.state === "idle" &&
+      body.messages.some(m => m.id === accepted), { timeout: 7500, interval: 60 });
+    assert.deepEqual(done.messages.filter(m => m.content?.endsWith("\n\nfixture return parked"))
+      .map(m => [m.id, m.silent, m.attachments]), [[accepted, true, [attachment]]]);
+    const childState = (await post("/threads/status", child)).body;
+    assert.deepEqual(childState.status, settled, "a committed terminal result must not become an execution loss");
+    assert.equal(childState.terminated, null);
+    const toolResults = childState.messages.filter(m => m.role === "tool" && m.name === terminalTool);
+    assert.equal(toolResults.length, mode === "fail" ? 1 : 2);
+    assert.equal(toolResults.at(-1).id, terminalToolId);
+    const file = await endpoint(parent, "/test/transfer?path=" + encodeURIComponent(attachment.path), owner);
+    assert.equal(file.status, 200);
+    assert.deepEqual(file.body.bytes, [253, 0, mode === "fail" ? 8 : 9]);
+    if (mode === "stop") {
+      await turn(parent, "transfer-next", hasText("fixture failed"));
+      const next = await waitFor(child, body => body.status.state === "failed" && body.status.reason === "session_fail");
+      assert.equal(next.terminated, null, "terminal session is not thread termination");
+      assert.notDeepEqual(next.status, settled, "a later execution owns its own terminal state");
+      assert.equal(next.messages.filter(m => m.role === "tool" && m.name === "transfer_fail").length, 1);
+    }
+  });
+}
+
+test("explicit child completion does not copy files or queue a parent wake", async () => {
+  const parent = await make("transfer_parent");
+  const initial = await turn(parent, "transfer-explicit-start", body => body.children.length === 1 &&
+    hasText("transfer-dispatch:success")(body));
+  const child = { ...parent, thread: initial.children[0].reference };
+  await waitFor(child, body => body.status.state === "idle" && hasText("fixture written")(body));
+  const snapshot = (await post("/threads/status", parent)).body;
+  assert.equal(snapshot.children[0].parentCommunication, "explicit");
+  assert(!snapshot.messages.some(m => m.silent && m.metadata?.subagent_id === child.thread));
+  const copies = await endpoint(parent, "/test/transfer?list=1", { token: "fixture-owner" });
+  assert.equal(copies.status, 200);
+  assert.deepEqual(copies.body, []);
+});
+
+test("accepted handler messages retain their IDs and are delivered once, in persisted order", async () => {
+  const id = await make("handler_probe");
+  const one = await post("/threads/message", { ...id, content: "ordered one" });
+  const two = await post("/threads/message", { ...id, content: "ordered two" });
+  assert.equal(one.status, 202);
+  assert.equal(two.status, 202);
+  const done = await waitFor(id, hasText("handler:ordered two"));
+  const messages = done.messages.filter(m => m.role === "user");
+  assert.deepEqual(messages.map(m => m.id), [one.body.messageId, two.body.messageId]);
+  assert.deepEqual(done.messages.filter(m => m.role === "assistant").map(m => m.content),
+    ["handler:ordered one", "handler:ordered two"]);
+});
+
+test("a failed message write retries the accepted queue entry without an in-memory phantom", async () => {
+  const id = await make("handler_probe");
+  const content = "queue-message-write-failure-fixture";
+  const accepted = await post("/threads/message", { ...id, content });
+  assert.equal(accepted.status, 202);
+  const completed = await waitFor(id, hasText("handler:" + content));
+  assert.deepEqual(completed.messages.filter(m => m.role === "user").map(m => m.id), [accepted.body.messageId]);
+  assert.equal(completed.messages.filter(m => m.content === "handler:" + content).length, 1);
+  assert.deepEqual(completed.messages.filter(m => m.content?.startsWith("queue-fixture-commits:"))
+    .map(m => m.content), ["queue-fixture-commits:1"], "a handler must see a durably created message after its create hook");
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(id, "after retry", hasText("handler:after retry"));
+  assert.equal(resumed.messages.filter(m => m.id === accepted.body.messageId).length, 1);
+  assert.equal(resumed.messages.filter(m => m.content === "handler:" + content).length, 1);
+});
+
+test("foreign entry agent resolves its own colliding model, prompt and private tool", async () => {
+  const parent = await make();
+  const actual = await turn(parent, "spawn-foreign", body => body.children.some(c => c.threadName === "foreign-child"));
+  const child = actual.children.find(c => c.threadName === "foreign-child");
+  const ref = { ...parent, thread: child.reference };
+  const childState = await waitFor(ref, hasText("secondary-ok"));
+  assert(hasText("recorded-in-secondary")(childState));
+  assert.equal((await post("/threads/status", { ...ref, tenant: "another" })).status, 404);
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(ref, "continue after restart", body =>
+    body.messages.filter(m => m.content === "secondary-ok").length === 2);
+  assert.equal(resumed.messages.filter(m => m.content === "recorded-in-secondary").length, 2);
+});
+
+test("qualified lookups expose foreign entry agents, not private agents, prompts or tools", async () => {
+  const parent = await make();
+  const result = await turn(parent, "check-scope", hasText("fixture-ok"));
+  const scope = result.messages.find(m => m.role === "tool" && m.name === "scope_probe");
+  assert(scope, JSON.stringify(result));
+  assert.deepEqual(JSON.parse(scope.content), { hidden: 4, visible: "probe", foreignTool: "error" });
+});
+
+
+test("cross-package handoff uses a unique tool alias and keeps the original thread", async () => {
+  const parent = await make();
+  const handoff = await turn(parent, "handoff-foreign", hasText("Handed off to probe"));
+  const call = handoff.messages.find(m => m.role === "tool");
+  assert.match(call.name, /^packed_probe_[a-f0-9]{16}$/);
+  const resumed = await turn(parent, "continue after handoff", hasText("secondary-ok"));
+  assert(hasText("recorded-in-secondary")(resumed));
+  const createdAgain = await post("/threads/create", {
+    tenant: parent.tenant, tree: parent.tree, package: "ohagent-standard-fixture", agent: "probe",
+  });
+  assert.equal(createdAgain.body.thread, parent.thread);
+});
+
+test("direct handoff activates namespaced parent hooks before ownership changes", async () => {
+  const parent = await make("handoff_only");
+  const isSnapshot = message => message.content?.startsWith('{"fixture":"handoff"');
+  const first = await turn(parent, "inspect only", body => body.status.state === "idle" && body.messages.some(isSnapshot));
+  const result = JSON.parse(first.messages.find(isSnapshot).content);
+  assert.deepEqual(result, { fixture: "handoff", system: "handoff system / foreign-before / parent-base / foreign-hook-verified",
+    tools: [result.tools[0], "record"], thread: parent.thread });
+  assert.match(result.tools[0], /^packed_probe_[a-f0-9]{16}$/);
+  assert.equal(first.children.length, 0);
+
+  await mf.dispose();
+  mf = await start(dir);
+  await turn(parent, "transfer now", body => body.status.state === "idle" && hasText("Handed off to probe")(body));
+  const resumed = await turn(parent, "continue after ownership transfer", hasText("secondary-ok"));
+  assert(hasText("recorded-in-secondary")(resumed));
+  assert.equal(resumed.children.length, 0);
+
+  const mismatch = await make("handoff_wrong_surface");
+  const other = await endpoint(mismatch, "/messages", { token: "fixture-owner", method: "POST",
+    data: { content: "inspect on side B", role: "assistant" } });
+  assert.equal(other.status, 202, JSON.stringify(other));
+  const blocked = await waitFor(mismatch, body => body.status.state === "idle" && body.messages.some(isSnapshot));
+  const opposite = JSON.parse(blocked.messages.find(isSnapshot).content);
+  assert.deepEqual(opposite, { fixture: "handoff", system: "handoff system / parent-base", tools: ["record"], thread: mismatch.thread });
+});
+
+test("handoff delivers validated text and same-thread attachments on both orientations", async () => {
+  const receive = message => message.content?.startsWith('{"fixture":"handoff-target"');
+  const observed = state => state.messages.some(receive) && state.status.state === "idle";
+  const owner = { token: "fixture-owner", method: "POST" };
+  const id = await make("handoff_only");
+  assert.equal((await endpoint(id, "/test/subprompt", owner)).status, 200);
+  const a = await turn(id, "transfer with files", observed);
+  const target = JSON.parse(a.messages.find(receive).content);
+  assert.equal(target.thread, id.thread);
+  assert.equal(target.agent, "@fixtures/secondary/probe");
+  assert.equal(a.children.length, 0);
+  assert(!a.messages.some(m => m.role === "tool" && m.name === "record"), "later calls from the old owner's batch do not run");
+  assert.deepEqual(target.input, { role: "user", content: [
+    { type: "text", text: "Handoff: accepted" },
+    { type: "image", data: "AgD/", mediaType: "image/png" },
+    { type: "text", text: "[file: receipt.pdf]" },
+    { type: "image", data: "AP8D", mediaType: "image/png" },
+  ] });
+  assert(target.history.includes("user"), "the original conversation remains in context");
+  const input = a.messages.find(m => m.content === "Handoff: accepted");
+  assert.equal(input.role, "user");
+  assert.deepEqual(input.attachments.map(x => x.path), ["/two.png", "/docs/receipt.pdf", "/one.png"]);
+  assert(a.messages.findIndex(m => m.content === "Handed off to probe.") < a.messages.indexOf(input));
+  await mf.dispose();
+  mf = await start(dir);
+  const restarted = (await post("/threads/status", id)).body;
+  assert.deepEqual(restarted.messages.filter(m => m.metadata?.handoff_input), [input]);
+
+  const fileOnly = await make("handoff_only");
+  assert.equal((await endpoint(fileOnly, "/test/subprompt", owner)).status, 200);
+  const fileResult = await turn(fileOnly, "transfer attachment only", observed);
+  assert.deepEqual(JSON.parse(fileResult.messages.find(receive).content).input,
+    { role: "user", content: [{ type: "image", data: "AP8D", mediaType: "image/png" }] });
+
+  const other = await make("handoff_reverse");
+  const accepted = await endpoint(other, "/messages", { ...owner, data: { role: "assistant", content: "transfer reverse" } });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const b = await waitFor(other, observed);
+  const opposite = b.messages.find(receive);
+  assert.equal(opposite.role, "user", "target is on side B");
+  const reverse = JSON.parse(opposite.content);
+  assert.equal(reverse.thread, other.thread);
+  assert.equal(reverse.agent, "@fixtures/secondary/probe_b");
+  assert.deepEqual(reverse.input, { role: "user", content: "Handoff: reverse" });
+  assert.equal(b.messages.find(m => m.content === "Handoff: reverse").role, "assistant");
+});
+
+test("nested same-thread handoff transfers validated input and fences every source prompt", async () => {
+  const receive = message => message.content?.startsWith('{"fixture":"handoff-target"');
+  const auth = { token: "fixture-owner" };
+  const id = await make("handoff_nested");
+  const other = await make("handoff_nested");
+  assert.equal((await endpoint(id, "/test/subprompt", { ...auth, method: "POST" })).status, 200);
+  assert.equal((await endpoint(other, "/test/subprompt?foreign", { ...auth, method: "POST" })).status, 200);
+  const completed = command => body => body.status.state === "idle" && hasText(command)(body);
+  const success = await turn(id, "nested transfer files", completed("nested transfer files"));
+  const target = JSON.parse(success.messages.find(receive)?.content ?? "null");
+  assert(target, JSON.stringify(success.messages));
+  assert.equal(target.thread, id.thread);
+  assert.equal(target.agent, "@fixtures/secondary/probe");
+  assert.equal(success.children.length, 0);
+  assert.deepEqual(target.input, { role: "user", content: [
+    { type: "text", text: "Handoff: nested" },
+    { type: "image", data: "AgD/", mediaType: "image/png" },
+    { type: "text", text: "[file: receipt.pdf]" },
+    { type: "image", data: "AP8D", mediaType: "image/png" },
+  ] });
+  assert(!success.messages.some(m => m.role === "tool" && m.name === "record"));
+  const inputs = success.messages.filter(m => m.metadata?.handoff_input);
+  assert.equal(inputs.length, 1);
+  assert.deepEqual(inputs[0].attachments.map(x => x.path), ["/two.png", "/docs/receipt.pdf", "/one.png"]);
+  const trace = await endpoint(id, "/test/nested-handoff", auth);
+  assert.equal(trace.status, 200, JSON.stringify(trace));
+  assert.deepEqual(trace.body, { agent: "@fixtures/secondary/probe", calls: ["root", "relay", "leaf"], staleTool: false });
+
+  const rejected = await make("handoff_nested");
+  assert.equal((await endpoint(rejected, "/test/subprompt", { ...auth, method: "POST" })).status, 200);
+  const failure = await turn(rejected, "nested transfer foreign", completed("nested transfer foreign"));
+  assert(failure.messages.some(m => m.role === "tool" && m.content?.includes("not a thread file")));
+  assert(!failure.messages.some(m => m.metadata?.handoff_input || receive(m)));
+  const failureTrace = await endpoint(rejected, "/test/nested-handoff", auth);
+  assert.deepEqual(failureTrace.body, { agent: "ohagent-standard-fixture/handoff_nested",
+    calls: ["root", "relay", "leaf", "leaf", "relay", "root"], staleTool: false });
+
+  await mf.dispose();
+  mf = await start(dir);
+  const restarted = (await post("/threads/status", id)).body;
+  assert.deepEqual(restarted.messages.filter(m => m.metadata?.handoff_input), inputs);
+  assert.deepEqual((await endpoint(id, "/test/nested-handoff", auth)).body, trace.body);
+  assert.deepEqual((await endpoint(rejected, "/test/nested-handoff", auth)).body, failureTrace.body);
+});
+
+test("workerd recovers a committed handoff before the source result and target dispatch", { timeout: 25000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, true);
+  const id = await make("handoff_only");
+  const owner = { token: "fixture-owner" };
+  assert.equal((await endpoint(id, "/test/subprompt", { ...owner, method: "POST" })).status, 200);
+  const conn = connect(await upgrade(id, "", owner));
+  const content = "transfer with files";
+  let mid, callMessage;
+  const targetReply = m => m.content?.startsWith('{"fixture":"handoff-target"');
+  try {
+    assert.equal((await post("/threads/message", { ...id, content })).status, 202);
+    const paused = await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_after_handoff_commit");
+    mid = paused.data.messageId;
+    const persisted = (await post("/threads/status", id)).body;
+    assert.equal(persisted.status.state, "running");
+    assert(persisted.messages.every(m => !m.metadata?.handoff_input && !targetReply(m)));
+    callMessage = persisted.messages.find(m => m.tool_calls);
+    const calls = JSON.parse(callMessage.tool_calls);
+    const sourceCall = calls[0];
+    assert.match(sourceCall.function.name, /^packed_probe_[a-f0-9]{16}$/);
+    assert.deepEqual(calls.map(call => call.function.name), [sourceCall.function.name, "record"]);
+    assert.equal(persisted.messages.some(m => m.role === "tool"), false);
+
+    const name = JSON.stringify([id.tenant, id.tree]);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const rows = new Map((await db.exec(
+      "SELECT kind,payload FROM sa_documents WHERE id=? AND kind IN ('thread','queue')", id.thread,
+    )).map(row => [row.kind, JSON.parse(row.payload)]));
+    assert.equal(rows.get("thread").agent_id, "@fixtures/secondary/probe");
+    assert.deepEqual(rows.get("thread").arguments, {
+      question: "Handoff: accepted", paths: ["/two.png", "/docs/receipt.pdf", "/one.png"],
+    });
+    assert.deepEqual(rows.get("queue").map(q => [q.id, q.side, q.content]), [[mid, "a", "Handoff: accepted"]]);
+    // A long-running turn must keep a wake even after the first watchdog
+    // alarm is consumed. Storage inspection and status reads do not kick it.
+    const tree = (await mf.getDurableObjectNamespace("STANDARD_TREES", "standard")).getByName(name);
+    const first = await tree.fixtureAlarmTime();
+    assert(Number.isSafeInteger(first), "first fallback alarm is scheduled");
+    let renewed;
+    do {
+      await sleep(50);
+      renewed = await tree.fixtureAlarmTime();
+    } while (!(renewed > first) && Date.now() < first + 2000);
+    assert(renewed > first, "alarm re-armed while the source turn was still paused");
+    const stillPaused = (await post("/threads/status", id)).body;
+    assert.equal(stillPaused.status.since, persisted.status.since, "watchdog does not start a second execution");
+    assert.deepEqual(stillPaused.messages, persisted.messages);
+  } finally { conn.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  // Only observe the non-kicking status route. The renewed alarm must wake
+  // the new process without a new client or endpoint turn.
+  const recovered = await waitFor(id, state => state.status.state === "idle" && state.messages.some(targetReply),
+    { timeout: 6500, interval: 80 });
+  assert.deepEqual(recovered.children, []);
+  const persistedInput = recovered.messages.filter(m => m.metadata?.handoff_input);
+  assert.deepEqual(persistedInput.map(m => [m.id, m.role, m.content]), [[mid, "user", "Handoff: accepted"]]);
+  assert.deepEqual(recovered.messages.filter(m => m.tool_calls).map(m => m.id), [callMessage.id]);
+  assert.equal(recovered.messages.filter(m => m.role === "tool").length, 0,
+    "do not replay the old calls or fabricate a missing source result");
+  const target = recovered.messages.filter(targetReply);
+  assert.equal(target.length, 1);
+  assert.deepEqual(JSON.parse(target[0].content).input, { role: "user", content: [
+    { type: "text", text: "Handoff: accepted" },
+    { type: "image", data: "AgD/", mediaType: "image/png" },
+    { type: "text", text: "[file: receipt.pdf]" },
+    { type: "image", data: "AP8D", mediaType: "image/png" },
+  ] });
+  assert.equal(JSON.parse(target[0].content).agent, "@fixtures/secondary/probe");
+  assert.equal(JSON.parse(target[0].content).thread, id.thread);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const again = await turn(id, "ordinary input after recovery", s =>
+    s.status.state === "idle" && hasText("secondary-ok")(s));
+  assert.deepEqual(again.messages.filter(m => m.metadata?.handoff_input), persistedInput);
+  assert.deepEqual(again.messages.filter(targetReply), target);
+  assert.deepEqual(again.messages.filter(m => m.role === "tool" && m.name === "record").map(m => m.content),
+    ["recorded-in-secondary"]);
+});
+
+test("rejected handoff inputs leave ownership and the input queue unchanged", async () => {
+  const id = await make("handoff_only");
+  const foreign = await make("handoff_only");
+  const auth = { token: "fixture-owner", method: "POST" };
+  assert.equal((await endpoint(id, "/test/subprompt", auth)).status, 200);
+  assert.equal((await endpoint(foreign, "/test/subprompt?foreign", auth)).status, 200);
+  const cases = [
+    ["transfer invalid schema", /Invalid arguments: question/],
+    ["transfer foreign file", /not a thread file/],
+    ["transfer directory", /not a thread file/],
+    ["transfer remote URL", /invalid path/],
+    ["transfer rollback", /Injected handoff transaction failure/],
+  ];
+  for (const [command, error] of cases) {
+    const done = await turn(id, command, body => body.status.state === "idle" &&
+      body.messages.some(m => m.role === "user" && m.content === command));
+    assert.match(done.messages.filter(m => m.role === "tool").at(-1)?.content ?? "", error);
+    assert.equal(done.messages.filter(m => m.metadata?.handoff_input).length, 0);
+    assert.equal(done.messages.some(m => m.content?.startsWith("Handed off to ")), false);
+  }
+  await mf.dispose();
+  mf = await start(dir);
+  const back = await turn(id, "still source", body => body.status.state === "idle" &&
+    body.messages.at(-1)?.content?.startsWith('{"fixture":"handoff"'));
+  assert.equal(JSON.parse(back.messages.at(-1).content).thread, id.thread);
+});
+
+async function endpoint(id, path, { token, method = "GET", data, headers = {} } = {}) {
+  const request = await mf.dispatchFetch("http://runtime/standard/threads/" +
+    (id.thread ? id.thread + path : path), {
+    method,
+    headers: {
+      "x-fixture-tree": id.tree,
+      "x-fixture-tenant": id.tenant,
+      ...(token ? { authorization: "Bearer " + token } : {}),
+      ...headers,
+    },
+    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+  });
+  return { status: request.status, body: await request.json() };
+}
+
+test("packed endpoint auth resolves public callers and gates authenticated handlers", async () => {
+  const id = await make("handler_probe");
+  const anonymous = await endpoint(id, "/", { token: "wrong", headers: { "x-caller": "owner" } });
+  assert.equal(anonymous.status, 200);
+  assert.deepEqual(anonymous.body, { id: id.thread, auth: { caller: null, threadAccess: false }, execution: null });
+  const denied = await endpoint(id, "/", { token: "fixture-visitor" });
+  assert.deepEqual(denied.body.auth, { caller: { id: "visitor", username: "visitor", role: "fixture" }, threadAccess: false });
+  const allowed = await endpoint(id, "/", { token: "fixture-owner" });
+  assert.equal(allowed.body.auth.threadAccess, true);
+  assert.equal(allowed.body.auth.caller.id, "owner");
+  assert.equal(allowed.body.auth.caller.credential, undefined);
+  assert.equal((await endpoint(id, "/files/current")).status, 401);
+  assert.equal((await endpoint(id, "/files/current", { token: "fixture-visitor" })).status, 403);
+  const deniedWrite = await endpoint(id, "/admin/sync", { token: "fixture-visitor", method: "POST", data: { forbidden: true } });
+  assert.equal(deniedWrite.status, 403);
+  assert.deepEqual((await endpoint(id, "/admin/payload", { token: "fixture-owner" })).body, { payload: null });
+  const own = await endpoint(id, "/files/current", { token: "fixture-owner" });
+  assert.equal(own.status, 200);
+  assert.equal(own.body.route, "static");
+  const otherTenant = await endpoint({ ...id, tenant: "tenant-2" }, "/", { token: "fixture-owner" });
+  assert.equal(otherTenant.status, 404);
+  assert.equal(otherTenant.body.error.code, "thread_not_found");
+});
+
+test("packed endpoint precedence, method suffixes, parameters, and standard errors", async () => {
+  const id = await make();
+  const auth = { token: "fixture-owner" };
+  assert.deepEqual((await endpoint(id, "/files/%67reen", auth)).body, { route: "dynamic", value: "green" });
+  assert.deepEqual((await endpoint(id, "/files/green/blue", auth)).body, { route: "catch-all", value: "green/blue" });
+  assert.deepEqual((await endpoint(id, "/files/", auth)).body, { route: "catch-all", value: "" });
+  assert.equal((await endpoint(id, "/files/a%2Fb", auth)).status, 404);
+  assert.equal((await endpoint(id, "/files/%ZZ", auth)).status, 404);
+  const miss = await endpoint(id, "/admin/sync", auth); // wrong method
+  assert.equal(miss.status, 404);
+  assert.deepEqual(Object.keys(miss.body.error).sort(), ["code", "message"]);
+  const noId = await endpoint({ tenant: id.tenant, tree: id.tree }, "", auth);
+  assert.equal(noId.status, 400);
+  assert.equal(noId.body.error.code, "missing_thread_id");
+  const controller = await endpoint(id, "/controller", { ...auth, method: "PATCH" });
+  assert.deepEqual(controller.body, { caller: { id: "owner", username: "owner", role: "fixture" }, env: {} });
+  const foreign = await endpoint(id, "/foreign", auth);
+  assert.deepEqual(foreign.body, { model: "secondary-model", thread: id.thread });
+});
+
+test("packed handlers receive the original request and at-rest state during an active turn", async () => {
+  const id = await make("handler_probe");
+  assert.equal((await post("/threads/message", { ...id, content: "active-endpoint-probe" })).status, 202);
+  await waitFor(id, state => state.status.state === "running");
+  const result = await endpoint(id, "/admin/sync?case=in-flight", {
+    token: "fixture-owner", method: "POST", data: { value: 17 },
+  });
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.equal(result.body.started, true);
+  assert.equal(result.body.atRest, true);
+  assert.equal(result.body.code.status, "success");
+  assert.equal(result.body.code.value ?? result.body.code.result, 42);
+  assert.equal(result.body.query, "?case=in-flight");
+  assert.deepEqual(result.body.body, { value: 17 });
+  await waitFor(id, hasText("handler:active-endpoint-probe"));
+  await mf.dispose();
+  mf = await start(dir);
+  const restored = await endpoint(id, "/admin/payload", { token: "fixture-owner" });
+  assert.deepEqual(restored.body, { payload: { value: 17 } });
+});
+
+test("client HTTP slice authorizes and reads filtered message pages in chronological order", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  await turn(id, "ordinary", hasText("handler:ordinary"));
+  await turn(id, "silent-reply", hasText("handler:silent-reply"));
+  assert.equal((await endpoint(id, "/messages")).status, 401);
+  assert.equal((await endpoint(id, "/messages", { token: "fixture-visitor" })).status, 403);
+  const recent = await endpoint(id, "/messages?limit=2", owner);
+  assert.equal(recent.status, 200);
+  assert.equal(recent.body.total, 3);
+  assert.equal(recent.body.hasMore, true);
+  assert.deepEqual(recent.body.messages.map(m => m.content), ["handler:ordinary", "silent-reply"]);
+  const all = await endpoint(id, "/messages?includeSilent=true&order=asc", owner);
+  assert.equal(all.body.total, 4);
+  assert.equal(all.body.hasMore, false);
+  assert.equal(all.body.messages.at(-1).silent, true);
+  assert.equal(all.body.messages[0].attachments, null);
+  const oldest = await endpoint(id, "/messages?offset=2&limit=2", owner);
+  assert.deepEqual(oldest.body.messages.map(m => m.content), ["ordinary"]);
+  assert.equal(oldest.body.hasMore, false);
+  assert.equal((await endpoint(id, "/messages?offset=-1", owner)).status, 400);
+});
+
+test("client HTTP slice durably accepts files and messages, keeps IDs, and sends safe MIME headers", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = { ...owner, method: "POST" };
+  const valid = { name: "test %.html", data: btoa("fixture html"), mimeType: "text/html; charset=utf-8" };
+  const malformed = await endpoint(id, "/messages", { ...submit, data: { role: "user", attachments: [
+    valid, { name: "bad.txt", mimeType: "text/plain", data: "%%%" },
+  ] } });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.error.code, "invalid_attachment_data");
+  assert.equal((await endpoint(id, "/messages", owner)).body.total, 0);
+  assert.equal((await endpoint(id, "/messages", { ...submit, data: { role: "user", content: "  " } })).status, 400);
+  const accepted = await endpoint(id, "/messages", { ...submit, data: { role: "system", attachments: [valid] } });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  assert.equal(accepted.body.status, "queued");
+  await waitFor(id, state => state.messages.some(m => m.id === accepted.body.messageId));
+  await mf.dispose();
+  mf = await start(dir);
+  const page = await endpoint(id, "/messages", owner);
+  const persisted = page.body.messages.find(m => m.id === accepted.body.messageId);
+  assert.equal(persisted.role, "system");
+  assert.equal(persisted.attachments[0].name, valid.name);
+  const url = "http://runtime/standard/threads/" + id.thread + "/fs" + persisted.attachments[0].path.split("/").map(encodeURIComponent).join("/");
+  const headers = { authorization: "Bearer fixture-owner", "x-fixture-tree": id.tree };
+  const file = await mf.dispatchFetch(url, { headers });
+  assert.equal(file.status, 200);
+  assert.equal(file.headers.get("content-type"), valid.mimeType);
+  assert.equal(file.headers.get("content-disposition"), "attachment");
+  assert.equal(file.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(await file.text(), "fixture html");
+  const foreign = await mf.dispatchFetch(url, { headers: { ...headers, authorization: "Bearer fixture-visitor" } });
+  assert.equal(foreign.status, 403);
+  await foreign.body.cancel();
+  assert.equal((await endpoint(id, "/fs/missing", owner)).status, 404);
+  assert.equal((await endpoint(id, "/messages/" + persisted.id, { ...owner, method: "DELETE" })).status, 200);
+  assert.equal((await endpoint(id, "/messages/" + persisted.id, { ...owner, method: "DELETE" })).status, 404);
+  assert.equal((await post("/threads/terminate", id)).status, 200);
+  assert.equal((await endpoint(id, "/messages", { ...submit, data: { role: "user", content: "late" } })).status, 423);
+  assert.equal((await endpoint(id, "/messages", owner)).status, 200);
+});
+
+test("client HTTP deletion cascades from an assistant tool call to its results", async () => {
+  const id = await make();
+  await turn(id, "record", hasText("fixture-ok"));
+  const owner = { token: "fixture-owner" };
+  const page = await endpoint(id, "/messages?depth=5&includeSilent=true", owner);
+  const ownerMessage = page.body.messages.find(m => m.role === "assistant" && m.tool_calls);
+  assert(ownerMessage, JSON.stringify(page.body));
+  assert(page.body.messages.some(m => m.role === "tool"));
+  assert.equal((await endpoint(id, "/messages/" + ownerMessage.id, { ...owner, method: "DELETE" })).status, 200);
+  const after = await endpoint(id, "/messages?depth=5&includeSilent=true", owner);
+  assert(!after.body.messages.some(m => m.id === ownerMessage.id || m.role === "tool"));
+});
+
+async function streamTicket(pathname, token = "fixture-owner") {
+  return mf.dispatchFetch("http://runtime/standard/auth/websocket-ticket", {
+    method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ pathname }),
+  });
+}
+
+function streamPath(id) { return "/standard/threads/" + id.thread + "/stream"; }
+
+async function upgrade(id, query = "", options = {}) {
+  const { token, upgradeHeader = "websocket" } = options;
+  return mf.dispatchFetch("http://runtime" + streamPath(id) + query, {
+    headers: {
+      "x-fixture-tree": id.tree, "x-fixture-tenant": id.tenant,
+      ...(token ? { authorization: "Bearer " + token } : {}),
+      ...(upgradeHeader ? { upgrade: upgradeHeader } : {}),
+    },
+  });
+}
+
+function connect(response) {
+  assert.equal(response.status, 101);
+  const ws = response.webSocket;
+  const frames = [];
+  ws.addEventListener("message", event => {
+    frames.push(event.data === "stream_pong" ? event.data : JSON.parse(event.data));
+  });
+  ws.accept();
+  return { ws, frames };
+}
+
+async function frameUntil(connection, test) {
+  const stop = Date.now() + 3500;
+  while (Date.now() < stop) {
+    const found = connection.frames.find(test);
+    if (found) return found;
+    await sleep(12);
+  }
+  assert.fail(JSON.stringify(connection.frames));
+}
+
+test("stream tickets are exact-path, authenticated, single-use and durable", async () => {
+  const id = await make("handler_probe"), wrongThread = await make("handler_probe");
+  for (const path of ["/elsewhere", "/standard//threads", "/standard/./test", "/standard/%2E", "/standard/%2f", streamPath(id) + "?x=1", streamPath(id) + "/", streamPath(id) + "#x"]) {
+    const bad = await streamTicket(path);
+    assert.equal(bad.status, 400, path);
+    assert.equal((await bad.json()).error.code, "invalid_ticket_path");
+  }
+  const rejected = await streamTicket(streamPath(id), "wrong");
+  assert.equal(rejected.status, 401);
+  assert.equal((await rejected.json()).error.code, "unauthenticated");
+  const issued = await streamTicket(streamPath(id));
+  assert.equal(issued.status, 200);
+  assert.equal(issued.headers.get("cache-control"), "no-store");
+  const { ticket, expires_in } = await issued.json();
+  assert(expires_in > 0 && expires_in <= 60);
+  assert.equal((await endpoint(id, "/messages", { token: ticket })).status, 401);
+
+  const query = "?ticket=" + ticket;
+  const wrong = await upgrade(wrongThread, query);
+  assert.equal(wrong.status, 401);
+  assert.equal((await wrong.json()).error.code, "unauthenticated");
+  const notUpgrade = await upgrade(id, query, { upgradeHeader: null });
+  assert.equal(notUpgrade.status, 400);
+  assert.equal((await notUpgrade.json()).error.code, "websocket_required");
+
+  await mf.dispose();
+  mf = await start(dir);
+  const concurrent = await Promise.all([upgrade(id, query), upgrade(id, query)]);
+  assert.deepEqual(concurrent.map(r => r.status).sort(), [101, 401]);
+  const conn = connect(concurrent.find(r => r.status === 101));
+  try {
+    await frameUntil(conn, f => f.type === "thread_status");
+    assert.equal(conn.frames[0].status.state, "idle");
+  } finally { conn.ws.close(1000); }
+  const refused = await upgrade(id, query, { token: "fixture-owner" });
+  assert.equal(refused.status, 401, "a supplied invalid ticket cannot fall back to bearer authentication");
+  const denied = await upgrade(id, "", { token: "fixture-visitor" });
+  assert.equal(denied.status, 403);
+  const otherTenant = await upgrade({ ...id, tenant: "tenant-2" }, "", { token: "fixture-owner" });
+  assert.equal(otherTenant.status, 403);
+});
+
+test("stream emits first status, pending, settled, events and filtered message data with private heartbeat", async () => {
+  const id = await make("handler_probe");
+  const c1 = connect(await upgrade(id, "", { token: "fixture-owner" }));
+  const c2 = connect(await upgrade(id, "?includeSilent=true&depth=1", { token: "fixture-owner" }));
+  try {
+    await frameUntil(c1, f => f.type === "thread_status");
+    await frameUntil(c2, f => f.type === "thread_status");
+    assert.equal(c1.frames[0].type, "thread_status");
+    c1.ws.send("stream_ping");
+    assert.equal(await frameUntil(c1, f => f === "stream_pong"), "stream_pong");
+    assert(!c2.frames.includes("stream_pong"));
+    const accepted = await endpoint(id, "/messages", {
+      token: "fixture-owner", method: "POST", data: { role: "user", content: "silent-reply" },
+    });
+    const mid = accepted.body.messageId;
+    assert.equal(accepted.status, 202);
+    await frameUntil(c1, f => f.type === "event" && f.eventType === "mirror");
+    const silent = await frameUntil(c2, f => f.type === "message_data" && f.data.content === "handler:silent-reply");
+    assert.equal(silent.data.silent, true);
+    for (const c of [c1, c2]) {
+      const completed = await frameUntil(c, f => f.type === "message_data" && f.message_id === mid && f.data.status === "completed");
+      const pending = c.frames.findIndex(f => f.type === "message_data" && f.message_id === mid && f.data.status === "pending");
+      assert(pending >= 0 && pending < c.frames.indexOf(completed));
+      assert.equal(c.frames[pending].data.id, mid);
+      assert.equal(c.frames[pending].data.attachments, null);
+      const event = await frameUntil(c, f => f.type === "event" && f.eventType === "mirror");
+      assert.deepEqual(event.data, { fixture: true });
+      assert(event.timestamp > 1000000000000 && event.timestamp < 10000000000000);
+      assert(c.frames.some(f => f.type === "thread_status" && f.status.state === "running"));
+      const persisted = await endpoint(id, "/messages", { token: "fixture-owner" });
+      const updated = await frameUntil(c, f => f.type === "message_data" && f.message_id === mid && f.data.metadata.handler_delivered);
+      assert.deepEqual(updated.data, persisted.body.messages.find(m => m.id === mid));
+    }
+    assert(!c1.frames.some(f => f.type === "message_data" && f.data.silent));
+  } finally { c1.ws.close(1000); c2.ws.close(1000); }
+});
+
+test("ordered tool failures stay in the turn with committed and redacted results", async () => {
+  const id = await make("tool_order_probe");
+  const owner = { token: "fixture-owner" };
+  const connection = connect(await upgrade(id, "", owner));
+  const expected = [
+    { id: "fixture-failure", name: "tool_order_throw", status: "error", content: "handled fixture exception: [redacted:TOOL_FIXTURE_SECRET]" },
+    { id: "fixture-success", name: "tool_order_follow", status: "success", content: "handled fixture result: [redacted:TOOL_FIXTURE_SECRET]" },
+  ];
+  let results;
+  try {
+    const final = await turn(id, "run both tools", body =>
+      hasText("fixture finished after both tools")(body) && body.status.state === "idle");
+    results = final.messages.filter(row => row.role === "tool");
+    const calls = JSON.parse(final.messages.find(row => row.tool_calls)?.tool_calls);
+    assert.deepEqual(calls.map(call => call.id), expected.map(tool => tool.id));
+    assert.deepEqual(results.map(row => ({ id: row.tool_call_id, name: row.name, status: row.tool_status, content: row.content })), expected);
+    await frameUntil(connection, frame => frame.type === "message_data" && frame.data.content === "fixture finished after both tools");
+    const done = connection.frames.filter(frame => frame.type === "event" && frame.eventType === "tool_call_done");
+    assert.deepEqual(done.map(frame => frame.data), expected.map(({ id, name, status }) => ({ id, name, status })));
+    done.forEach((frame, i) => {
+      const committed = connection.frames.find(candidate => candidate.type === "message_data" && candidate.message_id === results[i].id);
+      assert.equal(committed?.data.content, expected[i].content);
+      assert(connection.frames.indexOf(committed) < connection.frames.indexOf(frame));
+    });
+    assert(!connection.frames.some(frame => frame.type === "thread_status" && frame.status.state === "failed"));
+  } finally { connection.ws.close(1000); }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(id, "/messages", owner);
+  for (const result of results) {
+    const saved = reopened.body.messages.find(row => row.id === result.id);
+    assert.equal(saved?.tool_call_id, result.tool_call_id);
+    assert.equal(saved?.content, result.content);
+  }
+  const inspection = await endpoint(id, "/test/tool-order", owner);
+  assert.equal(inspection.status, 200);
+  assert.deepEqual(inspection.body, {
+    trace: ["provider:calls",
+      "start:fixture-failure", "execute:fixture-failure", "before:fixture-failure", "failure:fixture-failure", "done:fixture-failure:error",
+      "start:fixture-success", "execute:fixture-success", "before:fixture-success", "success:fixture-success", "done:fixture-success:success",
+      "provider:results"],
+    provider: expected.map(({ id, name, content }) => ({ role: "tool", toolCallId: id, toolName: name, content })),
+  });
+});
+
+test("nested runtime functions use their prompt's lifecycle hooks and redact provider results in workerd", async () => {
+  const id = await make("tool_order_probe");
+  const owner = { token: "fixture-owner" };
+  const connection = connect(await upgrade(id, "", owner));
+  try {
+    const state = await turn(id, "run nested tools", body =>
+      hasText("fixture finished nested tools")(body) && body.status.state === "idle");
+    const rows = state.messages.filter(row => row.role === "tool");
+    assert.deepEqual(rows.map(row => row.tool_call_id), ["fixture-nested"], "only the parent result is persisted");
+    const inspection = await endpoint(id, "/test/tool-order", owner);
+    assert.equal(inspection.status, 200);
+    assert.deepEqual(inspection.body.trace, [
+      "parent:provider:call", "start:fixture-nested", "nested:provider:calls",
+      "nested:start:fixture-failure", "execute:fixture-failure", "nested:failure:fixture-failure", "nested:done:fixture-failure:error",
+      "nested:start:fixture-success", "execute:fixture-success", "nested:success:fixture-success", "nested:done:fixture-success:success",
+      "nested:provider:results", "before:fixture-nested", "success:fixture-nested", "done:fixture-nested:success", "parent:provider:results",
+    ]);
+    const expected = [
+      { role: "tool", toolCallId: "fixture-failure", toolName: "tool_order_throw",
+        content: "Error: nested handled fixture exception: [redacted:TOOL_FIXTURE_SECRET]" },
+      { role: "tool", toolCallId: "fixture-success", toolName: "tool_order_nested_follow",
+        content: "nested handled fixture result: [redacted:TOOL_FIXTURE_SECRET]" },
+    ];
+    assert.deepEqual(inspection.body.provider, expected);
+    assert.match(rows[0].content, /nested handled fixture exception:/);
+    assert.match(rows[0].content, /nested handled fixture result:/);
+    await frameUntil(connection, frame => frame.type === "message_data" && frame.data.content === "fixture finished nested tools");
+    const events = connection.frames.filter(frame => frame.type === "event" &&
+      ["tool_call_started", "tool_call_done"].includes(frame.eventType) &&
+      ["fixture-failure", "fixture-success"].includes(frame.data?.id));
+    assert.deepEqual(events.map(frame => [frame.eventType, frame.data.id, frame.data.name, frame.data.status]), [
+      ["tool_call_started", "fixture-failure", "tool_order_throw", undefined],
+      ["tool_call_done", "fixture-failure", "tool_order_throw", "error"],
+      ["tool_call_started", "fixture-success", "tool_order_nested_follow", undefined],
+      ["tool_call_done", "fixture-success", "tool_order_nested_follow", "success"],
+    ]);
+    assert(!JSON.stringify(connection.frames).includes("synthetic-"));
+  } finally { connection.ws.close(1000); }
+});
+
+test("opposite silent inputs during tools keep the current exchange contiguous only in provider context", async () => {
+  const id = await make("tool_order_probe");
+  const owner = { token: "fixture-owner" };
+  const earlier = await turn(id, "fixture earlier", body =>
+    body.status.state === "idle" && hasText("fixture finished after both tools")(body));
+  await mf.dispose();
+  mf = await start(dir);
+
+  const actual = await turn(id, "fixture interleave", body => body.status.state === "idle" &&
+    (hasText("fixture finished interleaved tools")(body) || hasText("fixture lost tool pairs")(body)));
+  const current = actual.messages.slice(earlier.messages.length);
+  assert.deepEqual(current.map(row => [row.role, row.tool_call_id ?? row.content]), [
+    ["user", "fixture interleave"], ["assistant", null],
+    ["user", "fixture silent first"], ["tool", "fixture-failure"],
+    ["user", "fixture silent second"], ["tool", "fixture-success"], ["assistant", "fixture finished interleaved tools"],
+  ]);
+  assert(current.filter(row => row.content?.startsWith("fixture silent ")).every(row => row.silent));
+  const inspection = await endpoint(id, "/test/tool-order", owner);
+  assert.equal(inspection.status, 200);
+  assert.deepEqual(inspection.body.projection.map(row => [row.role, row.toolCallId ?? row.content]), [
+    ["system", "Fixture tool order"], ["user", "fixture earlier"], ["assistant", "fixture finished after both tools"],
+    ["user", "fixture interleave"], ["assistant", ""],
+    ["tool", "fixture-failure"], ["tool", "fixture-success"],
+    ["user", "fixture silent first"], ["user", "fixture silent second"],
+  ]);
+  assert.deepEqual(inspection.body.projection[4].toolCalls.map(call => call.id), ["fixture-failure", "fixture-success"]);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await post("/threads/status", id);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.body.messages, actual.messages, "provider projection does not rewrite SQLite history");
+});
+
+test("provider projection respects a filtered tool result without leaving its call unmatched", async () => {
+  const id = await make("tool_order_probe");
+  const actual = await turn(id, "fixture filter result", body => body.status.state === "idle" &&
+    hasText("fixture finished with one visible result")(body));
+  assert.deepEqual(actual.messages.filter(row => row.role === "tool").map(row => row.tool_call_id),
+    ["fixture-failure", "fixture-success"], "the filter must not change stored results");
+  const recorded = actual.messages.find(row => row.tool_calls);
+  assert.deepEqual(JSON.parse(recorded.tool_calls).map(call => call.id), ["fixture-failure", "fixture-success"]);
+  const { status, body } = await endpoint(id, "/test/tool-order", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.deepEqual(body.projection.map(row => row.role), ["system", "user", "assistant", "tool"]);
+  assert.deepEqual(body.projection[2].toolCalls.map(call => call.id), ["fixture-failure"]);
+  assert.equal(body.projection[3].toolCallId, "fixture-failure");
+});
+
+test("model deltas stream before persistence and reconnect preserves final reasoning through HTTP", async () => {
+  const id = await make();
+  const owner = { token: "fixture-owner" };
+  const visible = connect(await upgrade(id, "", owner));
+  const reasoning = connect(await upgrade(id, "?reasoning=true", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...owner, method: "POST", data: { role: "user", content: "stream-reply-fixture" },
+    })).status, 202);
+    const first = await frameUntil(visible, f => f.type === "message_chunk" && f.chunk === "visible ");
+    const draftId = first.message_id;
+    const pending = visible.frames.find(f => f.type === "message_data" && f.message_id === draftId);
+    assert.equal(pending.data.status, "pending");
+    assert.equal(pending.data.reasoning_content, null);
+    assert.equal(first.depth, 0);
+    const before = await endpoint(id, "/messages", owner);
+    assert(!before.body.messages.some(m => m.id === draftId), "the first chunk arrived before persistence");
+    assert.equal((await endpoint(id, "/test/continue-stream", { ...owner, method: "POST" })).status, 200);
+    for (const c of [visible, reasoning]) {
+      const completed = await frameUntil(c, f => f.type === "message_data" && f.message_id === draftId && f.data.status === "completed");
+      assert.deepEqual(c.frames.filter(f => f.type === "message_chunk" && f.message_id === draftId).map(f => f.chunk),
+        ["visible ", "answer"]);
+      assert.equal(completed.data.content, "visible answer");
+      assert.equal(completed.data.reasoning_content, "check done");
+      assert.deepEqual(JSON.parse(completed.data.reasoning_details),
+        [{ type: "encrypted", id: "fixture-detail", data: "fixture-opaque" }]);
+      assert.equal(completed.data.created_at, pending.data.created_at);
+    }
+    assert(!visible.frames.some(f => f.type === "reasoning_chunk"));
+    assert.deepEqual(reasoning.frames.filter(f => f.type === "reasoning_chunk" && f.message_id === draftId).map(f => f.chunk),
+      ["check ", "done"]);
+    const completed = visible.frames.find(f => f.type === "message_data" && f.message_id === draftId && f.data.status === "completed");
+    assert.deepEqual(completed.data, reasoning.frames.find(f => f.type === "message_data" && f.message_id === draftId && f.data.status === "completed").data);
+    const reconnected = connect(await upgrade(id, "?reasoning=1", owner));
+    try {
+      await frameUntil(reconnected, f => f.type === "thread_status");
+      reconnected.ws.send("stream_ping");
+      await frameUntil(reconnected, f => f === "stream_pong");
+      assert(!reconnected.frames.some(f => f.message_id === draftId), "updates are not replayed");
+      const history = await endpoint(id, "/messages", owner);
+      assert.deepEqual(history.body.messages.find(m => m.id === draftId), completed.data);
+    } finally { reconnected.ws.close(1000); }
+  } finally { visible.ws.close(1000); reasoning.ws.close(1000); }
+});
+
+test("a partially streamed failure ends the same draft without replay", async () => {
+  const id = await make();
+  const owner = { token: "fixture-owner" };
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...owner, method: "POST", data: { role: "user", content: "stream-error-fixture" },
+    })).status, 202);
+    const first = await frameUntil(c, f => f.type === "message_chunk");
+    const failed = await frameUntil(c, f => f.type === "message_data" && f.message_id === first.message_id && f.data.status === "failed");
+    assert.equal(failed.data.content, "visible ");
+    await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+    const history = await endpoint(id, "/messages", owner);
+    assert.deepEqual(history.body.messages.filter(m => m.role === "assistant"), [failed.data]);
+  } finally { c.ws.close(1000); }
+});
+
+test("tool choice none rejects unsolicited runtime calls from streaming and nested providers", async () => {
+  const owner = { token: "fixture-owner" };
+  const expected = { wrote: false, requests: [{ toolChoice: "none", tools: ["tool_choice_record"] }], fallback: false };
+  const allowed = await make("tool_choice_closed");
+  const good = await turn(allowed, "plain response", body => body.status.state === "idle" &&
+    hasText("fixture choice plain response")(body));
+  assert.equal(good.messages.at(-1).status, "completed");
+  assert.deepEqual((await endpoint(allowed, "/test/tool-choice", owner)).body, expected);
+
+  const id = await make("tool_choice_closed");
+  const c = connect(await upgrade(id, "", owner));
+  let failed;
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...owner, method: "POST", data: { role: "user", content: "propose tool" },
+    })).status, 202);
+    const chunk = await frameUntil(c, f => f.type === "message_chunk");
+    const terminal = await frameUntil(c, f => f.type === "message_data" && f.message_id === chunk.message_id && f.data.status === "failed");
+    failed = terminal.data;
+    assert.equal(failed.content, "fixture choice partial text");
+    assert.equal(failed.tool_calls, null);
+    await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+    assert(!JSON.stringify(c.frames).includes("fixture-forbidden-call"));
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, expected);
+  } finally { c.ws.close(1000); }
+
+  for (const command of ["nested choice", "nested native report"]) {
+    const nested = await make("tool_choice_parent");
+    const done = await turn(nested, command, body => body.status.state === "idle" && hasText("fixture choice parent finished")(body));
+    const results = done.messages.filter(m => m.role === "tool");
+    assert.deepEqual(results.map(m => [m.tool_call_id, m.tool_status]), [["fixture-choice-nested", "error"]]);
+    assert.match(results[0].content, /Provider returned tool calls despite toolChoice 'none'/);
+    assert.deepEqual((await endpoint(nested, "/test/tool-choice", owner)).body, expected);
+  }
+
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(id, "/messages", owner);
+  assert.deepEqual(reopened.body.messages.filter(m => m.role === "assistant"), [failed]);
+  assert(!reopened.body.messages.some(m => m.role === "tool"));
+  assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, expected);
+});
+
+test("tool choice required retries a clean omission without publishing it, then dispatches one call", async () => {
+  const owner = { token: "fixture-owner" };
+  const id = await make("tool_choice_mandatory");
+  const c = connect(await upgrade(id, "?reasoning=true", owner));
+  let accepted;
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...owner, method: "POST", data: { role: "user", content: "required recover" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_data" && f.data.tool_call_id === "fixture-required-call");
+    const result = await waitFor(id, body => body.status.state === "idle" &&
+      body.messages.some(m => m.tool_call_id === "fixture-required-call"));
+    const answers = result.messages.filter(m => m.role === "assistant");
+    assert.equal(answers.length, 1);
+    accepted = answers[0];
+    assert.equal(accepted.content, "fixture accepted required");
+    assert.equal(accepted.reasoning_content, null);
+    assert.deepEqual(JSON.parse(accepted.tool_calls).map(call => call.id), ["fixture-required-call"]);
+    assert.deepEqual(result.messages.filter(m => m.role === "tool").map(m => [m.tool_call_id, m.tool_status]),
+      [["fixture-required-call", "success"]]);
+    assert.deepEqual(c.frames.filter(f => f.type === "message_data" && f.data.role === "assistant")
+      .map(f => [f.message_id, f.data.status]), [[accepted.id, "completed"]]);
+    assert(!JSON.stringify(c.frames).includes("fixture discarded"));
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, {
+      wrote: true, fallback: false, requests: Array.from({ length: 2 },
+        () => ({ toolChoice: "required", tools: ["tool_choice_record"] })),
+    });
+  } finally { c.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(id, "/messages", owner);
+  assert.deepEqual(reopened.body.messages.filter(m => m.role === "assistant"), [accepted]);
+  assert.equal(reopened.body.messages.filter(m => m.tool_call_id === "fixture-required-call").length, 1);
+});
+
+test("tool choice required fails closed after one retry or ambiguous results", async () => {
+  const owner = { token: "fixture-owner" };
+  for (const [command, attempts] of [["required missing", 2], ["required native", 1],
+    ["required search", 1], ["required label", 1], ["required incomplete", 1]]) {
+    const id = await make("tool_choice_mandatory");
+    const c = connect(await upgrade(id, "?reasoning=true", owner));
+    try {
+      assert.equal((await endpoint(id, "/messages", {
+        ...owner, method: "POST", data: { role: "user", content: command },
+      })).status, 202);
+      await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+      const history = await endpoint(id, "/messages", owner);
+      assert.deepEqual(history.body.messages.map(m => m.role), ["user"], command);
+      assert(!c.frames.some(f => f.type === "message_chunk" || f.type === "reasoning_chunk" ||
+        (f.type === "message_data" && ["assistant", "tool"].includes(f.data.role))), command);
+      assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, {
+        wrote: false, fallback: false, requests: Array.from({ length: attempts },
+          () => ({ toolChoice: "required", tools: ["tool_choice_record"] })),
+      }, command);
+    } finally { c.ws.close(1000); }
+  }
+  for (const [command, attempts] of [["nested required missing", 2], ["nested required native", 1]]) {
+    const id = await make("tool_choice_parent");
+    const done = await turn(id, command, body => body.status.state === "idle" &&
+      hasText("fixture choice parent finished")(body));
+    const results = done.messages.filter(m => m.role === "tool");
+    assert.deepEqual(results.map(m => [m.tool_call_id, m.tool_status]), [["fixture-choice-nested", "error"]]);
+    assert.match(results[0].content, /Provider did not return a runtime tool call for toolChoice 'required'/);
+    assert(!JSON.stringify(done.messages).includes("fixture discarded"));
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, {
+      wrote: false, fallback: false, requests: Array.from({ length: attempts },
+        () => ({ toolChoice: "required", tools: ["tool_choice_record"] })),
+    });
+  }
+});
+
+test("standard stop checks access, aborts an active provider, and does not terminate the thread", async () => {
+  const id = await make();
+  const owner = { token: "fixture-owner" };
+  const submit = { ...owner, method: "POST" };
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/stop", { method: "POST" })).status, 401);
+    assert.equal((await endpoint(id, "/stop", { token: "fixture-visitor", method: "POST" })).status, 403);
+    assert.equal((await endpoint(id, "/stop", { ...submit, data: {} })).status, 400);
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "stream-stop-fixture" },
+    })).status, 202);
+    const started = await frameUntil(c, f => f.type === "message_chunk" && f.chunk === "visible ");
+    assert.deepEqual((await endpoint(id, "/local-scope", owner)).body, { own: "local-record", foreign: "error" });
+    const stopped = await endpoint(id, "/stop", submit);
+    assert.deepEqual(stopped, { status: 200, body: { status: "stopped" } });
+    const final = await frameUntil(c, f => f.type === "thread_status" && f.status.reason === "aborted_by_user");
+    assert.equal(final.status.state, "idle");
+    const interrupted = await frameUntil(c, f => f.type === "message_data" && f.message_id === started.message_id && f.data.status === "failed");
+    assert.equal(interrupted.data.content, "visible ");
+    assert.equal((await post("/threads/status", id)).body.terminated, null);
+    const before = await endpoint(id, "/messages", owner);
+    const frameCount = c.frames.length;
+    assert.equal((await endpoint(id, "/stop", submit)).status, 200);
+    c.ws.send("stream_ping");
+    await frameUntil(c, f => f === "stream_pong");
+    assert.deepEqual(c.frames.slice(frameCount), ["stream_pong"], "idempotent stop does not publish an idle update");
+    const after = await endpoint(id, "/messages", owner);
+    assert.deepEqual(after, before);
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "new turn after stop" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "fixture-ok");
+    assert(!c.frames.some(f => f.type === "thread_status" && f.status.state === "failed"));
+  } finally { c.ws.close(1000); }
+});
+
+test("standard stop signals a cooperative handler and preserves the next accepted message", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = { ...owner, method: "POST" };
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "handler-stop-fixture" },
+    })).status, 202);
+    const expires = Date.now() + 3000;
+    while (!(await endpoint(id, "/test/waiting", owner)).body.waiting) {
+      if (Date.now() > expires) assert.fail("handler had not reached the cancellation point");
+      await sleep(12);
+    }
+    const queued = await endpoint(id, "/messages", { ...submit, data: { role: "user", content: "second" } });
+    assert.equal(queued.status, 202);
+    assert.equal((await endpoint(id, "/stop", submit)).status, 200);
+    const settled = await frameUntil(c, f => f.type === "thread_status" && f.status.reason === "aborted_by_user");
+    assert.equal(settled.status.state, "idle");
+    await frameUntil(c, f => f.type === "message_data" && f.message_id === queued.body.messageId && f.data.status === "completed");
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "handler:second");
+    assert(!c.frames.some(f => f.type === "message_data" && f.data.content === "handler:handler-stop-fixture"));
+  } finally { c.ws.close(1000); }
+});
+
+test("standard HTTP Stop reaches a waiting QuickJS guest without closing its thread", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = { ...owner, method: "POST" };
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "handler-guest-stop-fixture" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "guest:waiting");
+    assert.deepEqual(await endpoint(id, "/stop", submit), { status: 200, body: { status: "stopped" } });
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "guest:terminated:Thread terminated");
+    const final = await frameUntil(c, f => f.type === "thread_status" && f.status.reason === "aborted_by_user");
+    assert.equal(final.status.state, "idle");
+    assert.equal((await post("/threads/status", id)).body.terminated, null);
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "after guest stop" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "handler:after guest stop");
+  } finally { c.ws.close(1000); }
+});
+
+test("a throwing handler fails only that delivery, keeps prior writes and never retries automatically", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = content => endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+  const conn = connect(await upgrade(id, "", owner));
+  try {
+    const first = await submit("handler-throw-fixture");
+    assert.equal(first.status, 202);
+    await frameUntil(conn, f => f.type === "message_data" && f.data.content === "handler:before-throw");
+    const next = await submit("after handler failure");
+    assert.equal(next.status, 202);
+    assert.equal((await endpoint(id, "/test/continue-handler", { ...owner, method: "POST" })).status, 200);
+    const failed = await frameUntil(conn, f => f.type === "message_data" && f.message_id === first.body.messageId &&
+      f.data.metadata?.handler_outcome === "failed");
+    assert.equal(failed.data.status, "completed", "the failed turn must not discard the persisted inbound message");
+    const reply = await frameUntil(conn, f => f.type === "message_data" && f.data.content === "handler:after handler failure");
+    assert(conn.frames.indexOf(failed) < conn.frames.indexOf(reply));
+    assert(!conn.frames.some(f => f.type === "thread_status" && f.status.state === "failed"));
+  } finally { conn.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(id, "after restart", hasText("handler:after restart"));
+  assert.equal(resumed.terminated, null);
+  assert.equal(resumed.messages.find(m => m.content === "handler-throw-fixture").metadata?.handler_outcome, "failed");
+  assert.equal(resumed.messages.filter(m => m.content === "handler:before-throw").length, 1);
+});
+
+test("workerd restart marks an interrupted handler and delivers its queued successor without a replay", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = content => endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+  const first = await submit("handler-crash-fixture");
+  assert.equal(first.status, 202);
+  await waitFor(id, hasText("handler:before-interruption"));
+  const next = await submit("after interruption");
+  assert.equal(next.status, 202);
+  await mf.dispose();
+  mf = await start(dir);
+  const started = (await post("/threads/status", id)).body;
+  assert.equal(started.status.state, "running", "workerd was reset before the original handler settled");
+  assert(!hasText("handler:after interruption")(started));
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200); // wake the tree
+  const resumed = await waitFor(id, hasText("handler:after interruption"));
+  assert.equal(resumed.terminated, null);
+  const interrupted = resumed.messages.find(m => m.id === first.body.messageId);
+  assert.equal(interrupted.metadata.handler_outcome, "interrupted");
+  assert.equal(resumed.messages.filter(m => m.content === "handler:before-interruption").length, 1);
+  assert.equal(resumed.messages.filter(m => m.id === next.body.messageId).length, 1);
+  assert.equal(resumed.messages.filter(m => m.content === "handler:after interruption").length, 1);
+});
+
+test("named queueTool enforces declared dependencies and runs registry tools without a prompt", async () => {
+  const id = await make("handler_probe");
+  const done = await turn(id, "queue-tool-fixture", body =>
+    body.messages.filter(m => m.role === "tool").length >= 2 && body.status.state === "idle");
+  const caller = done.messages.find(m => m.content?.startsWith("queue-caller:"));
+  assert(caller);
+  const dependency = JSON.parse(caller.content.slice("queue-caller:".length));
+  assert.equal(dependency.rejected, true);
+  assert.match(dependency.empty, /uses/);
+  const results = done.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => [m.name, m.tool_status]), [
+    ["ohagent-standard-fixture/queue_target", "success"], ["queue_target", "error"],
+  ]);
+  assert.equal(results[0].content, "queued:allowed");
+  assert.match(results[1].content, /label/);
+  const drafts = done.messages.filter(m => m.metadata?.queued_tool);
+  assert.equal(drafts.length, 2, "rejected requests do not create a durable tool call");
+  for (const [i, draft] of drafts.entries()) {
+    assert.equal(JSON.parse(draft.tool_calls)[0].id, results[i].tool_call_id);
+  }
+});
+
+test("a tool queued by a foreign endpoint retains its originating package after workerd restart", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const submit = await endpoint(id, "/messages", {
+    ...owner, method: "POST", data: { role: "user", content: "handler-crash-fixture" },
+  });
+  assert.equal(submit.status, 202);
+  await waitFor(id, hasText("handler:before-interruption"));
+  const queued = await endpoint(id, "/foreign/queue", { ...owner, method: "POST" });
+  assert.deepEqual(queued, { status: 200, body: { queued: true } });
+  assert(!(await post("/threads/status", id)).body.messages.some(m => m.metadata?.queued_tool));
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const recovered = await waitFor(id, body => body.messages.filter(m => m.role === "tool").length === 2);
+  const results = recovered.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => [m.name, m.tool_status, m.content]), [
+    ["record", "success", "recorded-in-secondary"],
+    ["ohagent-standard-fixture/record", "error", "Unknown tool 'ohagent-standard-fixture/record'"],
+  ]);
+});
+
+test("workerd records an interrupted queued tool once and executes its untouched successors", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const started = await turn(id, "queue-tool-crash-fixture", hasText("queue-tool:before-interruption"));
+  const calls = started.messages.filter(m => m.metadata?.queued_tool);
+  assert.equal(calls.length, 1);
+  const originalCallId = JSON.parse(calls[0].tool_calls)[0].id;
+  assert(!started.messages.some(m => m.role === "tool"), "the first invocation must still be in flight");
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200); // wake without injecting work
+  const recovered = await waitFor(id, body => body.messages.filter(m => m.role === "tool").length === 3);
+  const results = recovered.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => [m.tool_status, m.content]), [
+    ["error", "Queued tool interrupted; outcome may be unknown"], ["success", "queued:next"], ["success", "queued:last"],
+  ]);
+  assert.equal(results[0].tool_call_id, originalCallId);
+  assert.equal(results[0].metadata?.queued_tool_outcome, "interrupted");
+  assert.equal(recovered.messages.filter(m => m.content === "queue-tool:before-interruption").length, 1);
+  const drafts = recovered.messages.filter(m => m.metadata?.queued_tool);
+  assert.deepEqual(drafts.map(m => JSON.parse(m.tool_calls)[0].id), results.map(m => m.tool_call_id));
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const resumed = await turn(id, "after queued tool recovery", hasText("handler:after queued tool recovery"));
+  assert.equal(resumed.messages.filter(m => m.role === "tool").length, 3);
+});
+
+test("workerd keeps a queued tool result committed before the claim was cleared", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const started = await turn(id, "queue-tool-post-result-fixture", hasText("queue-tool:after-result-commit"));
+  const first = started.messages.filter(m => m.role === "tool");
+  assert.deepEqual(first.map(m => m.content), ["queued:committed"]);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const resumed = await waitFor(id, hasText("queued:next"));
+  const results = resumed.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => m.content), ["queued:committed", "queued:next"]);
+  assert.equal(results[0].id, first[0].id);
+  assert.equal(results[0].tool_call_id, first[0].tool_call_id);
+  assert.equal(resumed.messages.filter(m => m.content === "queue-tool:after-result-commit").length, 1);
+});
+
+test("stopping an active queued tool does not discard or duplicate unclaimed calls", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  await turn(id, "queue-tool-crash-fixture", hasText("queue-tool:before-interruption"));
+  assert.equal((await endpoint(id, "/stop", { ...owner, method: "POST" })).status, 200);
+  const done = await waitFor(id, body => body.messages.filter(m => m.role === "tool").length === 3);
+  const results = done.messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => [m.tool_status, m.content]), [
+    ["error", "Queued tool stopped"], ["success", "queued:next"], ["success", "queued:last"],
+  ]);
+  assert.equal(results[0].metadata?.queued_tool_outcome, "aborted");
+  const drafts = done.messages.filter(m => m.metadata?.queued_tool);
+  assert.deepEqual(drafts.map(m => JSON.parse(m.tool_calls)[0].id), results.map(m => m.tool_call_id));
+});
+
+test("workerd recovers a queued handler input after persistence but before its first claim", async () => {
+  await mf.dispose();
+  mf = await start(dir, true);
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const conn = connect(await upgrade(id, "", owner));
+  const content = "handler-pre-claim-fixture";
+  let mid;
+  try {
+    const accepted = await endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+    assert.equal(accepted.status, 202);
+    mid = accepted.body.messageId;
+    await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_before_handler_claim" && f.data.messageId === mid);
+    const persisted = (await post("/threads/status", id)).body;
+    assert.equal(persisted.messages.find(m => m.id === mid).metadata.handler_delivered, undefined);
+    assert(!hasText("handler:" + content)(persisted));
+  } finally { conn.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  // Wake without accepting a new message that could mask a lost queue item.
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const recovered = await waitFor(id, hasText("handler:" + content));
+  assert.deepEqual(recovered.messages.filter(m => m.role === "user").map(m => m.id), [mid]);
+  assert.equal(recovered.messages.find(m => m.id === mid).metadata.handler_delivered, true);
+  const final = await turn(id, "after pre-claim recovery", hasText("handler:after pre-claim recovery"));
+  assert.deepEqual(final.messages.filter(m => m.role === "assistant").map(m => m.content),
+    ["handler:" + content, "handler:after pre-claim recovery"]);
+});
+
+test("deleting an unclaimed handler input also drops its durable wake", async () => {
+  await mf.dispose();
+  mf = await start(dir, true);
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  const conn = connect(await upgrade(id, "", owner));
+  const content = "handler-pre-claim-fixture";
+  try {
+    const accepted = await endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+    assert.equal(accepted.status, 202);
+    const mid = accepted.body.messageId;
+    await frameUntil(conn, f => f.type === "event" && f.eventType === "fixture_before_handler_claim" && f.data.messageId === mid);
+    assert.equal((await endpoint(id, "/messages/" + mid, { ...owner, method: "DELETE" })).status, 200);
+  } finally { conn.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const resumed = await turn(id, "after pending deletion", hasText("handler:after pending deletion"));
+  assert.deepEqual(resumed.messages.map(m => m.content), ["after pending deletion", "handler:after pending deletion"]);
+});
+
+async function managed(path, token = "fixture-owner", method = "GET", data, headers = {}) {
+  const r = await mf.dispatchFetch("http://runtime/standard" + path, { method,
+    headers: { authorization: "Bearer " + token, ...headers },
+    ...(data === undefined ? {} : { body: JSON.stringify(data) }),
+  });
+  return { status: r.status, body: await r.json() };
+}
+
+test("discovers a local packed project at build time and executes it in workerd", async () => {
+  const input = { tenant: "tenant-1", tree: "discovered-pack", package: "standardagent-discovery-fixture",
+    agent: "discovered_echo" };
+  const made = await post("/threads/create", input);
+  assert.equal(made.status, 201, JSON.stringify(made));
+  const result = await turn({ tenant: input.tenant, tree: input.tree, thread: made.body.thread },
+    "fixture input", hasText("discovered:fixture input"));
+  assert.equal(result.messages.filter(m => m.role === "assistant").length, 1);
+});
+
+test("discovered global definitions and packed routes run with isolated lookup in the same Worker", async () => {
+  const agent_id = "local_probe";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  assert.equal(made.body.agent_id, agent_id);
+  const thread = made.body.threadId;
+  assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "~global/local_probe" })).status, 404);
+  const client = await managed("/threads/" + thread);
+  assert.equal(client.body.thread.agent_id, agent_id);
+  assert.equal(client.body.agent.id, agent_id);
+  const submitted = await managed("/threads/" + thread + "/messages", "fixture-owner", "POST",
+    { role: "user", content: "local-run" });
+  assert.equal(submitted.status, 202, JSON.stringify(submitted));
+  let answer;
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const page = await managed("/threads/" + thread + "/messages");
+    answer = page.body.messages?.find(m => m.role === "assistant");
+    if (answer) break;
+    await sleep(20);
+  }
+  assert(answer);
+  assert.deepEqual(JSON.parse(answer.content),
+    { input: "local-run", self: "local_probe", public: "probe", privateAgent: false, local: "local-record", foreign: "error" });
+  assert.equal((await managed("/threads?agent_id=local_probe")).body.threads[0].agent_id, agent_id);
+  const packedThread = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  assert.deepEqual((await endpoint(packedThread, "/local-scope", owner)).body, { own: "local-record", foreign: "error" });
+  assert.equal((await endpoint(packedThread, "/local/item")).status, 404);
+  assert.equal((await endpoint(packedThread, "/local/item", { method: "POST", data: {} })).status, 401);
+  assert.deepEqual((await endpoint(packedThread, "/local/meter%20one", {
+    ...owner, method: "POST", data: { known: true },
+  })).body, { id: "meter one", input: { known: true }, value: "local-record" });
+  assert.deepEqual((await endpoint(packedThread, "/foreign/global", owner)).body,
+    { visible: false, hiddenTool: "error", ownTool: "recorded-in-secondary" });
+  assert.equal((await endpoint(packedThread, "/not-present", owner)).status, 404);
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await managed("/threads/" + thread + "/messages");
+  assert(reopened.body.messages.some(m => m.id === answer.id));
+  assert.deepEqual((await managed("/threads/" + thread + "/local-scope")).body, { own: "local-record", foreign: "error" });
+});
+
+test("client agent catalog lists entry agents, reports backing and applies the primary filter", async () => {
+  const catalog = await managed("/agents");
+  assert.equal(catalog.status, 200);
+  assert.equal((await managed("/agents", "invalid")).status, 401);
+  assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
+    "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "local_probe", "ohagent-standard-fixture/focused_history_probe",
+    "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
+    "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
+    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
+    "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
+    "ohagent-standard-fixture/tool_choice_parent",
+    "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
+    "standardagent-discovery-fixture/discovered_echo",
+  ]);
+  assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");
+  assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_b_backing, "human");
+  assert.equal(catalog.body.agents.find(a => a.id === "@fixtures/secondary/probe").primary, false);
+  assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
+    ["ohagent-standard-fixture/focused_history_probe", "ohagent-standard-fixture/handler_probe",
+      "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
+      "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
+      "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent"]);
+  assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
+  assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);
+});
+
+test("client thread creation stays idle, tags and owner persist, and access follows the resolved tenant", async () => {
+  const agent_id = "ohagent-standard-fixture/handler_probe";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id, user_id: "visitor", tags: ["original"], env: { EXAMPLE: "test-secret" } });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  const path = "/threads/" + made.body.threadId;
+  assert.equal(made.body.agent_id, agent_id);
+  const initial = await managed(path);
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.thread.user_id, "owner");
+  assert.equal(initial.body.status.state, "idle");
+  assert.deepEqual(initial.body.thread.tags, ["original"]);
+  assert.equal(initial.body.thread.parent, null);
+  assert(!JSON.stringify(initial).includes("test-secret"));
+  assert(initial.body.thread.created_at > 1000000000 && initial.body.thread.created_at < 10000000000);
+  assert.equal((await managed(path + "/messages")).body.total, 0);
+  assert.equal((await managed(path, "fixture-visitor", "PATCH", { tags: ["bad"] })).status, 403);
+  assert.equal((await managed(path, "fixture-other", "GET", undefined, { "x-fixture-tenant": "tenant-1" })).status, 404);
+  assert.equal((await managed(path, "fixture-owner", "PATCH", {})).status, 400);
+  const updated = await managed(path, "fixture-owner", "PATCH", { tags: ["next", "test"] });
+  assert.deepEqual(updated.body.tags, ["next", "test"]);
+  assert.equal(updated.body.created_at, initial.body.thread.created_at);
+  await mf.dispose();
+  mf = await start(dir);
+  const restored = await managed(path);
+  assert.deepEqual(restored.body.thread.tags, ["next", "test"]);
+  assert.equal(restored.body.status.state, "idle");
+  const postMessage = await managed(path + "/messages", "fixture-owner", "POST", { role: "user", content: "managed message" });
+  assert.equal(postMessage.status, 202, JSON.stringify(postMessage));
+  const until = Date.now() + 3000;
+  let messages;
+  do {
+    messages = (await managed(path + "/messages")).body.messages;
+    if (messages.some(m => m.content === "handler:managed message")) break;
+    await sleep(12);
+  } while (Date.now() < until);
+  assert(messages.some(m => m.content === "handler:managed message"));
+});
+
+test("managed create persists immediate descendants without starting any execution", async () => {
+  const agent_id = "ohagent-standard-fixture/handler_probe";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id, env: { IMMEDIATE_FIXTURE: "true" } });
+  assert.equal(made.status, 200);
+  const root = made.body.threadId;
+  async function childOf(agent, parent) {
+    const filter = "?agent_id=" + encodeURIComponent("ohagent-standard-fixture/" + agent);
+    const list = await managed("/threads" + filter);
+    assert.equal(list.status, 200);
+    const matches = list.body.threads.filter(t => t.parent === parent);
+    assert.equal(matches.length, 1, "immediate " + agent + " must exist before the first turn");
+    return matches[0].id;
+  }
+  async function untouched(id) {
+    const info = await managed("/threads/" + id);
+    assert.equal(info.status, 200);
+    assert.deepEqual(info.body.status, { state: "idle", since: 0, reason: null });
+    assert.equal((await managed("/threads/" + id + "/messages")).body.total, 0);
+  }
+  const child = await childOf("child_probe", root);
+  const grandchild = await childOf("grandchild_probe", child);
+  for (const id of [root, child, grandchild]) await untouched(id);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal(await childOf("child_probe", root), child);
+  assert.equal(await childOf("grandchild_probe", child), grandchild);
+  for (const id of [root, child, grandchild]) await untouched(id);
+  const path = "/threads/" + root + "/messages";
+  assert.equal((await managed(path, "fixture-owner", "POST", { role: "user", content: "read-immediate-fixture" })).status, 202);
+  const until = Date.now() + 3000;
+  let reply;
+  do {
+    const messages = (await managed(path)).body.messages;
+    reply = messages.find(m => m.role === "assistant" && m.content?.startsWith("{"));
+    if (!reply) await sleep(12);
+  } while (!reply && Date.now() < until);
+  assert(reply, "the first handler must run after explicit input");
+  assert.deepEqual(JSON.parse(reply.content), { child, grandchild, childCount: 1, grandchildCount: 1 });
+  for (const id of [child, grandchild]) await untouched(id);
+});
+
+test("immediate object bootstrap keeps scoped environment runtime-only across restart", async () => {
+  const agent_id = "ohagent-standard-fixture/immediate_object_probe";
+  const value = "fixture-scoped-" + randomUUID();
+  const replacement = "fixture-new-scoped-" + randomUUID();
+  const digest = createHash("sha256").update(value).digest("hex");
+  const name = "Fixture hidden display name", description = "Fixture safe description";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id, env: {
+    IMMEDIATE_OBJECT_ENABLED: "YeS", IMMEDIATE_OBJECT_NAME: name, IMMEDIATE_OBJECT_DESCRIPTION: description,
+    IMMEDIATE_OBJECT_VALUE: value,
+  } });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  const root = made.body.threadId;
+  async function inspect(id, token) {
+    return managed("/threads/" + id + "/test/immediate-object", token);
+  }
+  const created = await inspect(root);
+  assert.equal(created.status, 200);
+  assert.deepEqual(created.body.children.map(row => row.relationship), ["internal", "peer"]);
+  const [internal, peer] = created.body.children;
+  assert.equal((await inspect(internal.id, "fixture-visitor")).status, 403);
+  for (const id of [root, internal.id, peer.id]) {
+    const messages = await managed("/threads/" + id + "/messages");
+    assert.equal(messages.status, 200);
+    assert.equal(messages.body.total, 0, "immediate creation must not start a provider turn");
+  }
+  const disabled = await managed("/threads", "fixture-owner", "POST", { agent_id, env: { IMMEDIATE_OBJECT_ENABLED: "off" } });
+  assert.equal(disabled.status, 200);
+  assert.deepEqual((await inspect(disabled.body.threadId)).body.children.map(row => row.relationship), ["peer"]);
+  assert.equal((await managed("/threads/" + root + "/test/immediate-object", "fixture-owner", "PATCH",
+    { value: replacement })).status, 200);
+  const updated = await inspect(root);
+  assert.equal(updated.body.digest, createHash("sha256").update(replacement).digest("hex"));
+  assert.deepEqual(updated.body.children, created.body.children);
+
+  await mf.dispose();
+  const database = (await readdir(dir, { recursive: true })).filter(file => /\.sqlite(?:-wal)?$/.test(file));
+  assert(database.length > 0, "workerd persisted SQLite data");
+  for (const file of database) {
+    const bytes = await readFile(join(dir, file));
+    for (const scoped of [value, replacement])
+      assert(!bytes.includes(Buffer.from(scoped)), "scoped value must not be stored in plaintext");
+  }
+  mf = await start(dir);
+  const reopened = await inspect(root);
+  assert.equal(reopened.status, 200);
+  assert.deepEqual(reopened.body, updated.body);
+  const internalView = (await inspect(internal.id)).body;
+  const peerView = (await inspect(peer.id)).body;
+  assert.equal(internalView.digest, digest, "parent updates must not overwrite the granted copy");
+  assert.equal(peerView.digest, null, "ungranted sibling must not inherit scoped value");
+  assert.equal(internalView.shared, "fixture-shared");
+  assert.equal(peerView.shared, "fixture-shared");
+
+  const results = [];
+  for (const id of [internal.id, root]) {
+    assert.equal((await managed("/threads/" + id + "/messages", "fixture-owner", "POST",
+      { role: "user", content: "observe immediate object" })).status, 202);
+    const until = Date.now() + 3000;
+    let observed;
+    do {
+      observed = (await inspect(id)).body.observed;
+      if (!observed) await sleep(12);
+    } while (!observed && Date.now() < until);
+    results.push(observed);
+  }
+  assert.deepEqual(results, [
+    { secretInRequest: false, hiddenInTools: false, listed: [] },
+    { secretInRequest: false, hiddenInTools: false, listed: ["peer"] },
+  ]);
+  assert.deepEqual(internal, { id: internal.id, relationship: "internal", name, description, arguments: {} });
+});
+
+test("owned thread listing respects pagination and admin cannot cross tenants", async () => {
+  const agent_id = "@fixtures/secondary/probe";
+  const own = await managed("/threads", "fixture-owner", "POST", { agent_id });
+  const neighbor = await managed("/threads", "fixture-visitor", "POST", { agent_id });
+  const other = await managed("/threads", "fixture-other", "POST", { agent_id });
+  assert([own, neighbor, other].every(r => r.status === 200));
+  const filter = "?agent_id=" + encodeURIComponent(agent_id);
+  const total = await managed("/threads" + filter, "fixture-owner");
+  assert.equal(total.body.total, 1);
+  assert.deepEqual(total.body.threads.map(t => t.id), [own.body.threadId]);
+  assert.equal(total.body.threads[0].last_activity_at, total.body.threads[0].created_at);
+  assert.equal(total.body.threads[0].status, "idle");
+  assert.equal(total.body.threads[0].last_message_at, null);
+  const first = await managed("/threads" + filter + "&limit=1", "fixture-admin");
+  const second = await managed("/threads" + filter + "&limit=1&offset=1", "fixture-admin");
+  assert.equal(first.body.total, 2);
+  assert.equal(first.body.hasMore, true);
+  assert.equal(second.body.hasMore, false);
+  assert.deepEqual([first.body.threads[0].id, second.body.threads[0].id].sort(), [own.body.threadId, neighbor.body.threadId].sort());
+  assert(first.body.threads[0].last_activity_at >= second.body.threads[0].last_activity_at);
+  assert.equal((await managed("/threads/" + other.body.threadId, "fixture-admin")).status, 404);
+});
+
+async function waitManaged(predicate) {
+  const end = Date.now() + 4000;
+  let latest;
+  do {
+    latest = await managed("/threads");
+    assert.equal(latest.status, 200);
+    const found = latest.body.threads.find(predicate);
+    if (found) return found;
+    await sleep(12);
+  } while (Date.now() < end);
+  assert.fail(JSON.stringify(latest));
+}
+
+test("recursive client deletion closes streams, aborts active descendants and removes their state", async () => {
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/probe" });
+  assert.equal(made.status, 200);
+  const title = "/threads/" + made.body.threadId;
+  assert.equal((await managed(title + "/messages", "fixture-owner", "POST", { role: "user", content: "spawn-child" })).status, 202);
+  const child = await waitManaged(t => t.parent === made.body.threadId);
+  const sub = "/threads/" + child.id;
+  const rootSocket = connect(await upgrade({ thread: made.body.threadId, tree: "", tenant: "tenant-1" }, "", { token: "fixture-owner" }));
+  const childSocket = connect(await upgrade({ thread: child.id, tree: "", tenant: "tenant-1" }, "", { token: "fixture-owner" }));
+  const onClose = c => new Promise(resolve => c.ws.addEventListener("close", event => resolve(event.code), { once: true }));
+  const closeRoot = onClose(rootSocket), closeChild = onClose(childSocket);
+  try {
+    assert.equal((await managed(title, "fixture-visitor", "DELETE")).status, 403);
+    const upload = await managed(sub + "/messages", "fixture-owner", "POST", {
+      role: "user", content: "handler-stop-fixture", attachments: [{ name: "child.txt", mimeType: "text/plain", data: btoa("child") }],
+    });
+    assert.equal(upload.status, 202);
+    await frameUntil(childSocket, f => f.type === "message_data" && f.message_id === upload.body.messageId && f.data.metadata.handler_delivered);
+    const deleted = await managed(title, "fixture-owner", "DELETE");
+    assert.equal(deleted.status, 200, JSON.stringify(deleted));
+    assert.deepEqual(deleted.body, { success: true, threadId: made.body.threadId, deletedThreadIds: [made.body.threadId, child.id], deletedCount: 2 });
+    assert.equal(await closeRoot, 1000);
+    assert.equal(await closeChild, 1000);
+    assert(!childSocket.frames.some(f => f.type === "message_data" && f.data.content === "handler:handler-stop-fixture"));
+    for (const path of [title, sub, sub + "/messages", title + "/stream"]) {
+      assert.equal((await managed(path)).status, 404, path);
+    }
+    assert.equal((await managed(sub + "/messages", "fixture-owner", "POST", { role: "user", content: "late" })).status, 404);
+    assert.equal((await managed(title, "fixture-owner", "DELETE")).status, 404);
+    assert(!(await managed("/threads")).body.threads.some(t => t.id === child.id || t.id === made.body.threadId));
+  } finally { rootSocket.ws.close(1000); childSocket.ws.close(1000); }
+});
+
+test("interrupted deletion persists the fence across restart and an authorized retry completes it", async () => {
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/handler_probe" });
+  assert.equal(made.status, 200);
+  const title = "/threads/" + made.body.threadId;
+  const failure = await managed(title, "fixture-owner", "DELETE", undefined, { "x-fixture-delete-failure": "after-fence" });
+  assert.equal(failure.status, 503);
+  assert.equal((await managed(title)).status, 200, "the owner can still address the fenced root");
+  await mf.dispose();
+  mf = await start(dir);
+  const rejected = await managed(title + "/messages", "fixture-owner", "POST", { role: "user", content: "must not run" });
+  assert.equal(rejected.status, 423);
+  assert.equal((await managed(title + "/stream")).status, 503);
+  const retried = await managed(title, "fixture-owner", "DELETE");
+  assert.deepEqual(retried.body.deletedThreadIds, [made.body.threadId]);
+  assert.equal(retried.status, 200);
+  assert.equal((await managed(title + "/stream")).status, 404);
+});
+
+async function scopedBootstrapParent(env = {}) {
+  const agent_id = "ohagent-standard-fixture/scoped_bootstrap_parent";
+  const made = await managed("/threads", "fixture-owner", "POST", { agent_id, env });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  return made.body.threadId;
+}
+
+async function scopedBootstrapTurn(id, content) {
+  const messages = "/threads/" + id + "/messages";
+  assert.equal((await managed(messages, "fixture-owner", "POST", { role: "user", content })).status, 202);
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    const result = await managed(messages);
+    assert.equal(result.status, 200);
+    if (result.body.messages.some(m => m.content === "fixture scoped parent finished") &&
+        (await managed("/threads/" + id)).body.status?.state === "idle")
+      return result.body.messages.find(m => m.name === "subagent_create" && m.role === "tool");
+  }
+  assert.fail("scoped bootstrap fixture did not finish");
+}
+
+test("missing required scoped child variables return an authorized names-only request after restart", async () => {
+  const root = await scopedBootstrapParent();
+  const invalid = await scopedBootstrapTurn(await scopedBootstrapParent(), "missing-arguments");
+  assert.match(invalid.content, /subagent_arguments_required/);
+  assert.equal(invalid.metadata.error_data, undefined);
+
+  const result = await scopedBootstrapTurn(root, "spawn");
+  assert.equal(result.tool_status, "error");
+  assert.equal(result.metadata.error_code, "subagent_env_required");
+  const { requestId } = result.metadata.error_data;
+  assert.match(requestId, /^[0-9a-f-]{36}$/);
+  assert(!result.content.includes(requestId), "the provider-facing tool text need not receive a request ID");
+  const path = "/threads/" + root + "/variables/" + requestId;
+  assert.deepEqual(await managed(path), { status: 200, body: { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] } });
+  assert.equal((await managed(path, "wrong")).status, 401);
+  assert.equal((await managed(path, "fixture-visitor")).status, 403);
+  const neighbor = await scopedBootstrapParent();
+  assert.equal((await managed("/threads/" + neighbor + "/variables/" + requestId)).status, 404);
+  assert.equal((await managed(path, "fixture-other", "GET", undefined,
+    { "x-fixture-tree": "foreign", "x-fixture-tenant": "tenant-2" })).status, 403);
+  assert.equal((await managed("/threads/" + root + "/variables/bad-id")).status, 404);
+  assert.equal((await managed(path, "fixture-owner", "POST", { FIXTURE_SCOPED_A: "not-accepted" })).status, 400);
+  assert.equal((await managed(path, "fixture-owner", "PUT")).status, 405);
+  const read = await mf.dispatchFetch("http://runtime/standard" + path, { headers: { authorization: "Bearer fixture-owner" } });
+  assert.equal(read.headers.get("cache-control"), "no-store");
+  assert.deepEqual((await managed("/threads?agent_id=" + encodeURIComponent("ohagent-standard-fixture/scoped_bootstrap_child"))).body.threads, []);
+
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await managed(path), { status: 200, body: { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] } });
+  assert.equal((await managed("/threads/" + root, "fixture-owner", "DELETE")).status, 200);
+  assert.equal((await managed(path)).status, 404);
+});
+
+test("configured required scoped child variables bypass bootstrap without reaching the model", async () => {
+  const root = await scopedBootstrapParent({ FIXTURE_SCOPED_A: "scoped-value-a-" + randomUUID(),
+    FIXTURE_SCOPED_Z: "scoped-value-z-" + randomUUID(), FIXTURE_SCOPED_DEFAULT: "not-an-authorized-parent-override" });
+  const result = await scopedBootstrapTurn(root, "spawn");
+  assert.equal(result.tool_status, "success");
+  assert.equal(result.metadata.error_data, undefined);
+  const child = result.content.match(/Reference: ([0-9a-f-]+)/)?.[1];
+  assert(child);
+  let rows;
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    const current = await managed("/threads/" + child + "/messages");
+    assert.equal(current.status, 200);
+    rows = current.body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert.deepEqual(rows?.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+});
+
+test("expired required scoped child variable requests close without booting a child", async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const root = await scopedBootstrapParent({ FIXTURE_SCOPED_Z: "provided-fixture-z" });
+  const result = await scopedBootstrapTurn(root, "spawn");
+  const { requestId } = result.metadata.error_data;
+  const path = "/threads/" + root + "/variables/" + requestId;
+  assert.deepEqual(await managed(path), { status: 200, body: { missing: ["FIXTURE_SCOPED_A"] } });
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const kind = "scoped_bootstrap_requests";
+  const [stored] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", root, kind);
+  assert(!stored.payload.includes("scoped-task-original"));
+  assert(!stored.payload.includes("provided-fixture-z"));
+  const [request] = JSON.parse(stored.payload);
+  assert.equal(request.id, requestId);
+  assert(request.expiresAt > Date.now());
+  const expired = JSON.stringify([{ ...request, expiresAt: Date.now() - 1 }]);
+  await db.exec("UPDATE sa_documents SET payload=? WHERE id=? AND kind=?", expired, root, kind);
+  assert.equal((await managed(path)).status, 404);
+  assert.equal((await managed(path, "fixture-owner", "POST", { values: { FIXTURE_SCOPED_A: "expired-value" } })).status, 404);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+});
+
+test("scoped bootstrap completion commits one child using its original invocation, even after restart", async () => {
+  const root = await scopedBootstrapParent();
+  const result = await scopedBootstrapTurn(root, "spawn");
+  const { requestId } = result.metadata.error_data;
+  const path = "/threads/" + root + "/variables/" + requestId;
+  const values = { FIXTURE_SCOPED_A: "scoped-post-fixture-a-" + randomUUID(),
+    FIXTURE_SCOPED_Z: "scoped-post-fixture-z-" + randomUUID() };
+  const submit = (body = { values }, token = "fixture-owner") => managed(path, token, "POST", body);
+  assert.equal((await submit({ values }, "fixture-visitor")).status, 403);
+  assert.equal((await submit({ values }, "fixture-admin")).status, 403);
+  assert.equal((await submit({ values: { ...values, EXTRA: "not-granted" } })).status, 400);
+  assert.equal((await submit({ values, args: { task: "client-replacement" } })).status, 400);
+  assert.equal((await submit({ values: { ...values, FIXTURE_SCOPED_A: "" } })).status, 400);
+  const duplicate = await mf.dispatchFetch("http://runtime/standard" + path, { method: "POST",
+    headers: { authorization: "Bearer fixture-owner" },
+    body: '{"values":{"FIXTURE_SCOPED_A":"a","FIXTURE_SCOPED_A":"b","FIXTURE_SCOPED_Z":"z"}}' });
+  assert.equal(duplicate.status, 400);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+  await mf.dispose();
+  mf = await start(dir);
+  const outcomes = await Promise.all([submit(), submit()]);
+  assert.deepEqual(outcomes.map(x => x.status).sort(), [202, 409]);
+  const child = outcomes.find(x => x.status === 202).body.childThreadId;
+  assert.match(child, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(await managed(path), { status: 200, body: { childThreadId: child, missing: [] } });
+  const resultPath = "/threads/" + child + "/messages";
+  let rows = [];
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    const found = await managed(resultPath);
+    assert.equal(found.status, 200);
+    rows = found.body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert.deepEqual(rows.filter(m => m.role === "user").map(m => m.content), ["scoped-task-original"]);
+  assert.deepEqual(rows.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+
+  await mf.dispose();
+  const sqlite = (await readdir(dir, { recursive: true })).filter(file => /\.sqlite(?:-wal)?$/.test(file));
+  assert(sqlite.length);
+  for (const file of sqlite) {
+    const bytes = await readFile(join(dir, file));
+    for (const value of Object.values(values)) assert(!bytes.includes(Buffer.from(value)));
+  }
+  mf = await start(dir);
+  assert.deepEqual(await managed(path), { status: 200, body: { childThreadId: child, missing: [] } });
+  assert.equal((await submit({ values: { ...values, FIXTURE_SCOPED_A: "different" } })).status, 409);
+  const persisted = await managed("/threads/" + root + "/test/immediate-object");
+  assert.deepEqual(persisted.body.children.map(entry => [entry.id, entry.name, entry.arguments]),
+    [[child, "Fixture scoped worker", { task: "scoped-task-original" }]]);
+  const parentMessages = await managed("/threads/" + root + "/messages");
+  assert(!JSON.stringify(parentMessages.body).includes(values.FIXTURE_SCOPED_A));
+  assert(!JSON.stringify(parentMessages.body).includes(values.FIXTURE_SCOPED_Z));
+});
+
+test("scoped bootstrap rolls back failed acceptance and workerd starts its committed input after restart", { timeout: 14000 }, async () => {
+  const root = await scopedBootstrapParent();
+  await seedScopedAttachments(root);
+  const result = await scopedBootstrapTurn(root, "named-files-rollback");
+  const { requestId } = result.metadata.error_data;
+  const path = "/threads/" + root + "/variables/" + requestId;
+  const values = { FIXTURE_SCOPED_A: "recovery-fixture-a", FIXTURE_SCOPED_Z: "recovery-fixture-z" };
+  const submit = () => managed(path, "fixture-owner", "POST", { values });
+  // Enter a fresh object with a fixture gate before dispatch. The
+  // production path still arms a real alarm before the commit.
+  await mf.dispose();
+  mf = await start(dir, false, false, true, true);
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const fileCounts = async () => Promise.all(["sa_files", "sa_file_parts"].map(async table =>
+    (await db.exec("SELECT count(*) AS n FROM " + table))[0].n));
+  const metadataCounts = async () => (await db.exec(
+    "SELECT kind,count(*) AS n FROM sa_documents WHERE kind IN ('thread','tags') GROUP BY kind ORDER BY kind"
+  )).map(({ kind, n }) => [kind, n]);
+  const baseline = await fileCounts();
+  const baselineMetadata = await metadataCounts();
+  assert.equal((await submit()).status, 500);
+  assert.deepEqual(await fileCounts(), baseline, "rolled-back copies leave neither records nor file chunks");
+  assert.deepEqual(await metadataCounts(), baselineMetadata, "rolled-back creation leaves no child or tag");
+  assert.deepEqual((await managed(path)).body, { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] });
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+  const accepted = await submit();
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const child = accepted.body.childThreadId;
+  assert.deepEqual((await managed("/threads/" + child)).body.thread.tags, ["name:Сверка · Riga"]);
+  assert.equal((await managed("/threads/" + child + "/messages")).body.total, 0);
+  const queued = (await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child))
+    .flatMap(row => JSON.parse(row.payload));
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].content, "scoped-task-rollback-fixture");
+  assert.equal(queued[0].metadata.forwarded_from, root);
+  const attachments = queued[0].attachments;
+  assert.deepEqual(attachments.map(a => a.name), ["first.bin", "second.bin"]);
+  assert(attachments.every(a => a.path.startsWith("/attachments/")));
+  assert.notEqual(attachments[0].path, attachments[1].path);
+
+  await mf.dispose();
+  mf = await start(dir);
+  const resultPath = "/threads/" + child + "/messages";
+  let rows = [];
+  for (let until = Date.now() + 6500; Date.now() < until; await sleep(20)) {
+    const found = await managed(resultPath);
+    assert.equal(found.status, 200);
+    rows = found.body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert.deepEqual(rows.filter(m => m.role === "user").map(m => [m.id, m.content]),
+    [[queued[0].id, "scoped-task-rollback-fixture"]]);
+  assert.deepEqual(rows.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+  assert.deepEqual(rows.find(m => m.id === queued[0].id).attachments, attachments);
+  assert.deepEqual(await scopedBytes(child, attachments[0].path), [17, 0, 254]);
+  assert.deepEqual(await scopedBytes(child, attachments[1].path), [7, 0, 2]);
+  assert.equal((await scopedFile(root, attachments[0].path)).status, 404);
+  assert.equal((await scopedFile(child, "/scoped-fixture/first.bin")).status, 404);
+  assert.deepEqual((await managed("/threads/" + child)).body.thread.tags, ["name:Сверка · Riga"]);
+  assert.equal((await managed("/threads/" + root + "/test/immediate-object")).body.children[0].name, "Сверка · Riga");
+  assert.deepEqual((await managed(path)).body, { missing: [], childThreadId: child });
+  assert.equal((await submit()).status, 409);
+});
+
+test("scoped bootstrap reports blocked missing inputs without bypassing unsupported blocking creation", async () => {
+  const root = await scopedBootstrapParent();
+  const result = await scopedBootstrapTurn(root, "blocking");
+  assert.equal(result.metadata.error_code, "subagent_env_required");
+  const path = "/threads/" + root + "/variables/" + result.metadata.error_data.requestId;
+  assert.deepEqual((await managed(path)).body, { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] });
+  const denied = await managed(path, "fixture-owner", "POST", {
+    values: { FIXTURE_SCOPED_A: "not-stored-a", FIXTURE_SCOPED_Z: "not-stored-z" },
+  });
+  assert.equal(denied.status, 409);
+  assert.equal(denied.body.error.code, "variable_request_unsupported");
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+});
+
+async function seedScopedAttachments(root, mode = "seed") {
+  const result = await managed("/threads/" + root + "/test/scoped-attachment-fixture?mode=" + mode, "fixture-owner", "POST");
+  assert.equal(result.status, 200);
+}
+async function scopedFile(thread, path) {
+  return mf.dispatchFetch("http://runtime/standard/threads/" + thread + "/fs" + path,
+    { headers: { authorization: "Bearer fixture-owner" } });
+}
+async function scopedBytes(thread, path) {
+  const result = await scopedFile(thread, path);
+  assert.equal(result.status, 200);
+  return [...new Uint8Array(await result.arrayBuffer())];
+}
+
+test("scoped bootstrap rejects replaced, missing, foreign and inline file selections without a child", async () => {
+  const values = { FIXTURE_SCOPED_A: "file-bound-a", FIXTURE_SCOPED_Z: "file-bound-z" };
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const selected = "/scoped-fixture/second.bin";
+  const fileRecord = async id => (await db.exec("SELECT record FROM sa_files WHERE id=? AND path=?", id, selected))[0]?.record;
+  for (const mode of ["replace", "metadata", "remove"]) {
+    const root = await scopedBootstrapParent();
+    await seedScopedAttachments(root);
+    const result = await scopedBootstrapTurn(root, "files");
+    const path = "/threads/" + root + "/variables/" + result.metadata.error_data.requestId;
+    const originalRecord = await fileRecord(root);
+    assert(originalRecord);
+    await seedScopedAttachments(root, mode);
+    if (mode === "replace") {
+      // Preserve every metadata/timestamp field in this synthetic fault so
+      // acceptance can reject only by comparing the original file bytes.
+      await db.exec("UPDATE sa_files SET record=? WHERE id=? AND path=?", originalRecord, root, selected);
+      assert.equal(await fileRecord(root), originalRecord);
+      assert.deepEqual(await scopedBytes(root, selected), [7, 0, 3]);
+    }
+    const denied = await managed(path, "fixture-owner", "POST", { values });
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.error.code, "variable_request_changed");
+    assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+  }
+  const neighbor = await scopedBootstrapParent();
+  await seedScopedAttachments(neighbor, "foreign");
+  assert.equal((await scopedFile(neighbor, "/scoped-fixture/foreign-only.bin")).status, 200);
+  for (const input of ["files-foreign", "files-url", "files-inline", "files-over-limit"]) {
+    const root = await scopedBootstrapParent();
+    await seedScopedAttachments(root);
+    const denied = await scopedBootstrapTurn(root, input);
+    assert.match(denied.content, /Invalid deferred child attachments/);
+    assert.equal(denied.metadata.error_data, undefined);
+    assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+  }
+});
+
+test("scoped bootstrap dispatches attachment-only original input and refuses replacement paths", async () => {
+  const root = await scopedBootstrapParent();
+  await seedScopedAttachments(root);
+  const result = await scopedBootstrapTurn(root, "files-only");
+  const path = "/threads/" + root + "/variables/" + result.metadata.error_data.requestId;
+  const values = { FIXTURE_SCOPED_A: "file-only-a", FIXTURE_SCOPED_Z: "file-only-z" };
+  assert.equal((await managed(path, "fixture-owner", "POST", { values, files: ["/different.bin"] })).status, 400);
+  const accepted = await managed(path, "fixture-owner", "POST", { values });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const child = accepted.body.childThreadId;
+  let rows = [];
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    const found = await managed("/threads/" + child + "/messages");
+    assert.equal(found.status, 200);
+    rows = found.body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert.deepEqual(rows.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+  const input = rows.find(m => m.role === "user");
+  assert.equal(input.content, "");
+  assert.deepEqual(await scopedBytes(child, input.attachments[0].path), [17, 0, 254]);
+  assert.deepEqual(await scopedBytes(child, input.attachments[1].path), [7, 0, 2]);
+});
+
+test("mapped child display names are distinct from explicit fallback and appear on the thread client", async () => {
+  const values = { FIXTURE_SCOPED_A: "display-fixture-a", FIXTURE_SCOPED_Z: "display-fixture-z" };
+  for (const [command, label, tags] of [
+    ["named", "Сверка · Riga", ["name:Сверка · Riga"]],
+    ["named-blank-map", "Fixture scoped worker", []],
+    ["named-number-map", "Fixture scoped worker", []],
+    ["named-missing-map", "Fixture scoped worker", []],
+  ]) {
+    const root = await scopedBootstrapParent(values);
+    const result = await scopedBootstrapTurn(root, command);
+    assert.equal(result.tool_status, "success", JSON.stringify(result));
+    assert(result.content.startsWith("Started " + label + " (named_worker)."));
+    const [entry] = (await managed("/threads/" + root + "/test/immediate-object")).body.children;
+    assert.equal(entry.name, label);
+    if (command === "named") assert.deepEqual(entry.arguments, { task: "scoped-task-original", display: "  Сверка · Riga  " });
+    const childPath = "/threads/" + entry.id;
+    assert.deepEqual((await managed(childPath)).body.thread.tags, tags);
+    const listed = (await managed("/threads?agent_id=" + encodeURIComponent("ohagent-standard-fixture/scoped_bootstrap_child") + "&limit=300")).body.threads;
+    assert.deepEqual(listed.find(row => row.id === entry.id)?.tags, tags);
+    if (command === "named") {
+      const updated = await managed(childPath, "fixture-owner", "PATCH", { tags: ["operator-tag"] });
+      assert.equal(updated.status, 200);
+      assert.deepEqual((await managed(childPath)).body.thread.tags, ["operator-tag"]);
+    }
+  }
+  const root = await scopedBootstrapParent();
+  const invalid = await scopedBootstrapTurn(root, "named-missing-name");
+  assert.match(invalid.content, /requires a non-empty name/);
+  assert.equal(invalid.metadata.error_data, undefined);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+});
+
+test("scoped bootstrap preserves the mapped display name across acceptance and workerd restart", async () => {
+  const root = await scopedBootstrapParent();
+  const result = await scopedBootstrapTurn(root, "named");
+  const path = "/threads/" + root + "/variables/" + result.metadata.error_data.requestId;
+  const missing = { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] };
+  assert.deepEqual(await managed(path), { status: 200, body: missing });
+  const values = { FIXTURE_SCOPED_A: "display-bootstrap-a", FIXTURE_SCOPED_Z: "display-bootstrap-z" };
+  assert.equal((await managed(path, "fixture-owner", "POST", { values, name: "substituted" })).status, 400);
+  const accepted = await managed(path, "fixture-owner", "POST", { values });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const child = accepted.body.childThreadId;
+  assert.match(child, /^[0-9a-f-]{36}$/);
+  const completed = t => t.id === child && t.status === "idle" && t.last_message_preview === "fixture scoped child verified";
+  await waitManaged(completed);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await managed(path), { status: 200, body: { missing: [], childThreadId: child } });
+  assert.deepEqual((await managed("/threads/" + child)).body.thread.tags, ["name:Сверка · Riga"]);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children.map(e =>
+    [e.id, e.relationship, e.name, e.arguments]),
+    [[child, "named_worker", "Сверка · Riga", { task: "scoped-task-original", display: "  Сверка · Riga  " }]]);
+  const rows = await waitManaged(completed);
+  assert.deepEqual(rows.tags, ["name:Сверка · Riga"]);
+});

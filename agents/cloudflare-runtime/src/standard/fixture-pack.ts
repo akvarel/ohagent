@@ -1,0 +1,376 @@
+import { scopedAttachmentFixture, scopedChild, scopedChildPrompt, scopedModel, scopedParent, scopedParentPrompt } from "./fixture-scoped-bootstrap";
+import { choiceFallback, choiceInspect, choiceModel, choiceNone, choiceNoneAgent, choiceParentAgent, choiceRecord, choiceRequired, choiceRequiredAgent, choiceRouter } from "./fixture-tool-choice";
+import { handoffFixtureBase, handoffFixtureModel, handoffFixturePrompt, handoffNested, handoffNestedLeaf,
+  handoffNestedRelay, handoffNestedRoot, handoffNestedTrace, handoffOnly, handoffReverse, handoffReversePrompt, handoffWrongSurface } from "./fixture-handoff";
+import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpromptText, subpromptRouterModel,
+  subpromptVisionModel, subpromptTextModel, subpromptObserved, subpromptSeed, subpromptStripped,
+  subpromptWithTools, subpromptWithoutTools, nestedHistorySystem, nestedHistoryFilter, nestedHistoryPrefilter } from "./fixture-subprompt";
+import { orderBefore, orderDone, orderFailure, orderFilter, orderFollow, orderNested, orderNestedDone, orderNestedError,
+  orderNestedFollow, orderNestedOk, orderNestedStart, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
+  toolOrderInspect, toolOrderModel, toolOrderPrompt } from "./fixture-tool-order";
+import { immediateChild, immediateChildPrompt, immediateInspection, immediateModel, immediateParent,
+  immediateParentPrompt, immediateUpdate } from "./fixture-immediate";
+import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook, defineThreadEndpoint, defineController } from "@standardagents/spec";
+import { codeFixture } from "./fixture-code";
+import { fixtureProviderStream } from "./fixture-provider-stream";
+import { snapshotAgent, snapshotFilter, snapshotModel, snapshotPrefilter, snapshotPrompt, snapshotSystem } from "./fixture-snapshot";
+import { focusedAgent, perspectiveA, perspectiveATool, perspectiveB, perspectiveBTool, perspectiveFocused,
+  perspectivesAgent, perspectivesHistory,
+  perspectivesModel } from "./fixture-perspectives";
+import { removeTransferSource, transferChild, transferComplete, transferFail, transferFile, transferGate, transferModel, transferParent,
+  transferPrompt, transferSender } from "./fixture-attachments";
+import type { ProviderRequest, ProviderResponse, ProviderStreamChunk, DecisionProviderFactory } from "@standardagents/spec";
+import { z } from "zod";
+import type { PackedModule } from "./registry";
+
+const agent = defineAgent({ name: "probe", description: "Synthetic proof of transport",
+  sideA: { prompt: "probe_prompt", maxSteps: 4, stopOnResponse: true,
+    subagents: [
+      { agent: "child_probe", as: "worker", maxInstances: 2, initUserMessageProperty: "task" },
+      { agent: "@fixtures/secondary/probe", as: "foreign_worker", maxInstances: 1, initUserMessageProperty: "task" },
+    ] }, sideB: { human: true } });
+const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler", hooks: ["fixture_message_commit", "fixture_queued_result"],
+  sideA: { handler: "mirror", subagents: [
+    { agent: "child_probe", as: "immediate_child", immediate: true, optional: "IMMEDIATE_FIXTURE" },
+  ] }, sideB: { human: true } });
+const childAgent = defineAgent({ name: "child_probe", description: "Synthetic internal child",
+  sideA: { handler: "mirror", subagents: [
+    { agent: "grandchild_probe", as: "immediate_grandchild", immediate: true, optional: "IMMEDIATE_FIXTURE" },
+  ] }, sideB: { human: true } });
+const grandchildAgent = defineAgent({ name: "grandchild_probe", description: "Synthetic internal grandchild",
+  sideA: { prompt: "probe_prompt", stopOnResponse: true }, sideB: { human: true } });
+const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Synthetic probe",
+  prompt: "Deterministic standard agent fixture", model: "scripted", includeChat: true,
+  tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe"], hooks: ["fixture_system"] });
+const model = defineModel({ name: "scripted", model: "scripted", provider: (_config, context) => {
+  async function generate(req: ProviderRequest): Promise<ProviderResponse> {
+    const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    const last = req.messages.at(-1);
+    const system = req.messages.find(m => m.role === "system");
+    if (!JSON.stringify(system?.content).includes("/ fixture-hook")) throw new Error("Hook did not execute");
+    const input = last?.role === "user" ? JSON.stringify(last.content) : "";
+    if (!JSON.stringify(system?.content).includes("/ foreign-hook-verified")) throw Error("Required parent hook missing");
+    const namedTools = (req.tools ?? []).map(t => (t as unknown as { function: { name: string } }).function.name);
+    const foreignAlias = namedTools.find(t => t.startsWith("packed_probe_"));
+    if (!foreignAlias || !namedTools.includes("probe")) throw Error("Tool alias collision");
+    const foreign = input.includes("spawn-foreign");
+    const name = input.includes("handoff-foreign") ? foreignAlias
+      : input.includes("loop-probe") || input.includes("arithmetic") ? "arithmetic"
+      : (foreign || input.includes("spawn-child")) ? "subagent_create"
+      : input.includes("check-scope") ? "scope_probe"
+      : input.includes("recall") ? "recall" : input.includes("schedule") ? "schedule" : input.includes("record") ? "record" : "";
+    if (name) return { finishReason: "tool_calls", usage, content: null,
+      toolCalls: [{ id: crypto.randomUUID(), name, arguments: name === "subagent_create"
+        ? { agent: foreign ? "foreign_worker" : "worker", name: foreign ? "foreign-child" : "fixture-child", arguments: { task: "child input" } }
+        : name === "arithmetic" ? { loop: input.includes("loop-probe") } : {} }] };
+    return { finishReason: "stop", usage, content: "fixture-ok" };
+  }
+  return { name: "Fixture", specificationVersion: "1", generate, async stream(request) {
+    const last = request.messages.at(-1);
+    const input = last?.role === "user" ? JSON.stringify(last.content) : "";
+    if (!input.includes("stream-reply-fixture") && !input.includes("stream-error-fixture") && !input.includes("stream-stop-fixture"))
+      return fixtureProviderStream(await generate(request));
+    return (async function* (): AsyncGenerator<ProviderStreamChunk> {
+      yield { type: "reasoning-delta", delta: "check " };
+      yield { type: "content-delta", delta: "visible " };
+      if (input.includes("stream-stop-fixture")) {
+        const signal = request.signal!;
+        await new Promise((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      if (input.includes("stream-error-fixture")) { yield { type: "error", error: "fixture interruption" }; return; }
+      const until = Date.now() + 3000;
+      while (!await context?.state?.getValue("continue-model-stream")) {
+        if (Date.now() >= until) throw Error("Stream fixture gate timed out");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      yield { type: "content-delta", delta: "answer" };
+      yield { type: "reasoning-delta", delta: "done" };
+      yield { type: "finish", finishReason: "stop", usage: { promptTokens: 7, completionTokens: 8, totalTokens: 15 },
+        reasoningDetails: [{ type: "encrypted", id: "fixture-detail", data: "fixture-opaque" }] };
+    })();
+  } };
+} });
+
+const arithmetic = defineTool({ description: "Run synthetic arithmetic in QuickJS", args: z.object({ loop: z.boolean().optional() }),
+  async execute(state, args) {
+    const output = await state.runCode(args.loop ? "while (true) {}" : "const x: number = 6; export default x * 7;");
+    return { status: "success", result: JSON.stringify(output) };
+  } });
+const record = defineTool({ description: "Store a value and attachment", args: z.object({}),
+  async execute(state) {
+    await state.setValue("fixture", 42);
+    await state.writeFile("/fixture.txt", "durable attachment", "text/plain");
+    return { status: "success", result: "recorded" };
+  } });
+const recall = defineTool({ description: "Read a persisted value and file", args: z.object({}),
+  async execute(state) {
+    const file = await state.readFile("/fixture.txt");
+    return { status: "success",
+      result: JSON.stringify({ value: await state.getValue("fixture"), file: file && new TextDecoder().decode(file) }) };
+  } });
+const probeTool = defineTool({ description: "Local tool whose name matches a foreign agent", args: z.object({}),
+  async execute() { return { status: "success", result: "local-probe" }; } });
+const queueTarget = defineTool({ description: "Synthetic queued target", args: z.object({ label: z.string() }),
+  async execute(state, args) {
+    if (args.label === "park") {
+      const signal = state.execution!.abortSignal;
+      await state.injectMessage({ role: "assistant", content: "queue-tool:before-interruption" });
+      await new Promise<void>(resolve => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    }
+    return { status: "success", result: "queued:" + args.label };
+  } });
+const emptyQueueCaller = defineTool({ description: "Synthetic tool without dependencies", args: z.object({}), uses: [],
+  async execute(state) {
+    try {
+      // @ts-expect-error Exercise runtime validation when callers bypass SDK types.
+      state.queueTool("queue_target", { label: "empty-list" });
+    }
+    catch (error) { return { status: "error", error: String(error) }; }
+    return { status: "success", result: "unexpectedly queued" };
+  } });
+const queueCaller = defineTool({ description: "Synthetic named queue caller", args: z.object({}),
+  uses: ["queue_target", "empty_queue_caller"],
+  async execute(state) {
+    state.queueTool("ohagent-standard-fixture/queue_target", { label: "allowed" });
+    state.queueTool("queue_target", {}); // Invalid args must be persisted as a tool error.
+    let rejected = false;
+    try { state.queueTool("@fixtures/secondary/queue_target", { label: "foreign" }); }
+    catch (error) { rejected = String(error).includes("uses"); }
+    const empty = await state.invokeTool("empty_queue_caller", {});
+    return { status: "success", result: JSON.stringify({ rejected, empty: empty.error }) };
+  } });
+const scopeProbe = defineTool({ description: "Verify foreign internals are not visible", args: z.object({}),
+  async execute(state) {
+    let hidden = 0;
+    for (const ref of ["@fixtures/secondary/private_probe", "other-unknown/probe"]) {
+      try { await state.loadAgent(ref); } catch { hidden++; }
+    }
+    try { await state.loadPrompt("@fixtures/secondary/probe_prompt"); } catch { hidden++; }
+    try { await state.scheduleEffect("@fixtures/secondary/private_effect", {}, 0); } catch { hidden++; }
+    const visible = await state.loadAgent("@fixtures/secondary/probe");
+    const foreignTool = await state.invokeTool("@fixtures/secondary/record", {});
+    return { status: "success", result: JSON.stringify({
+      hidden, visible: (visible as { name?: unknown }).name, foreignTool: foreignTool.status,
+    }) };
+  } });
+const schedule = defineTool({ description: "Schedule a fixture effect", args: z.object({}),
+  async execute(state) {
+    await state.scheduleEffect("tick", {}, 80);
+    return { status: "success", result: "scheduled" };
+  } });
+const decisionProvider = (() => ({
+  name: "fixture", kind: "decision", specificationVersion: "1",
+  async decide(req: { model: string }) {
+    return { model: req.model, answers: { yes: { type: "boolean", probability: 1 } },
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+  },
+})) as unknown as DecisionProviderFactory;
+const fixtureSystem = defineHook({
+  id: "fixture_system", hook: "after_system_message",
+  async execute(_state, systemMessage) { return systemMessage + " / fixture-hook"; },
+});
+const fixtureMessageCommit = defineHook({
+  id: "fixture_message_commit", hook: "after_create_message",
+  async execute(state, message) {
+    if (message.role === "user" && message.content === "queue-message-write-failure-fixture") {
+      const commits = Number(await state.getValue("queue-fixture-commits") ?? 0);
+      await state.setValue("queue-fixture-commits", commits + 1);
+    }
+  },
+});
+const fixtureQueuedResult = defineHook({
+  id: "fixture_queued_result", hook: "tool_call_done",
+  async execute(state, _call, result) {
+    if (result.result !== "queued:committed") return;
+    const signal = state.execution!.abortSignal;
+    await state.injectMessage({ role: "assistant", content: "queue-tool:after-result-commit" });
+    await new Promise<void>(resolve => {
+      if (signal.aborted) resolve();
+      else signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+  },
+});
+const tick = defineEffect("Persist a fixture marker", z.object({}), async state => {
+  if (state.execution) throw new Error("Expected an idle thread");
+  const decision = await state.decide({ model: "scripted", context: "fixture", provider: decisionProvider,
+    questions: { yes: { type: "boolean", instructions: "Is this a fixture?" } } });
+  if (decision.answers.yes.probability !== 1) throw new Error("Fixture decision failed");
+  await state.setValue("effect", "executed");
+  await state.injectMessage({ role: "assistant", content: "effect-fired: idle decide returned 1" });
+});
+const alarmQueue = defineEffect("Queue two fixture inputs from a scheduled wake", z.object({}), async state => {
+  await state.injectMessage({ role: "assistant", content: "fixture:alarm-effect-fired" });
+  await state.queueMessage({ role: "user", content: "handler-crash-fixture" });
+  await state.queueMessage({ role: "user", content: "after alarm interruption" });
+});
+const mirror = defineHandler({ description: "Echo on handler-backed turns",
+  async execute(state, input) {
+    if (input.content === "queue-message-write-failure-fixture") {
+      const commits = await state.getValue("queue-fixture-commits");
+      await state.injectMessage({ role: "assistant", content: "queue-fixture-commits:" + (commits ?? 0) });
+    }
+    if (input.content === "queue-tool-crash-fixture") {
+      state.queueTool("queue_target", { label: "park" });
+      state.queueTool("queue_target", { label: "next" });
+      state.queueTool("queue_target", { label: "last" });
+    }
+    if (input.content === "queue-tool-post-result-fixture") {
+      state.queueTool("queue_target", { label: "committed" });
+      state.queueTool("queue_target", { label: "next" });
+    }
+    if (input.content === "queue-tool-fixture") {
+      const result = await state.invokeTool("queue_caller", {});
+      await state.injectMessage({ role: "assistant", content: "queue-caller:" + result.result });
+    }
+    if (input.content === "silent-reply") state.emit("mirror", { fixture: true });
+    if (input.content === "read-immediate-fixture") {
+      const first = state.children.find(child => child.relationship === "immediate_child");
+      const child = first ? await state.getChildThread(first.reference) : null;
+      const second = child?.children.find(next => next.relationship === "immediate_grandchild");
+      await state.injectMessage({ role: "assistant", content: JSON.stringify({
+        child: first?.reference, grandchild: second?.reference, childCount: state.children.length,
+        grandchildCount: child?.children.length,
+      }) });
+    }
+    if (input.content === "handler-throw-fixture") {
+      await state.injectMessage({ role: "assistant", content: "handler:before-throw" });
+      await state.setValue("handler-is-waiting", true);
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline && !await state.getValue("continue-handler")) {
+        await new Promise(resolve => setTimeout(resolve, 12));
+      }
+      throw Error("Injected handler failure");
+    }
+    if (input.content === "handler-guest-stop-fixture") {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let finished = false;
+      try {
+        const outcome = await state.runCode(`
+          import { wait } from "fixture";
+          await wait();
+          export default "must not run";
+        `, { imports: { fixture: { async wait() {
+          await state.injectMessage({ role: "assistant", content: "guest:waiting" });
+          if (!finished) await new Promise(resolve => { timer = setTimeout(resolve, 8000); });
+        } } } });
+        await state.injectMessage({ role: "assistant", content: "guest:" + outcome.status + ":" + outcome.error?.message });
+      } finally {
+        finished = true;
+        clearTimeout(timer);
+      }
+      return;
+    }
+    if (input.content === "handler-stop-fixture" || input.content === "handler-crash-fixture") {
+      if (input.content === "handler-crash-fixture") {
+        await state.injectMessage({ role: "assistant", content: "handler:before-interruption" });
+      }
+      const signal = state.execution!.abortSignal;
+      await state.setValue("handler-is-waiting", true);
+      await new Promise<void>(resolve => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      if (signal.aborted) return;
+    }
+    if (input.content === "active-endpoint-probe") {
+      await state.setValue("activeStarted", true);
+      await new Promise(resolve => setTimeout(resolve, 750));
+    }
+    await state.injectMessage({ role: "assistant", content: "handler:" + (input.content ?? ""),
+      silent: input.content === "silent-reply" });
+  } });
+
+export const fixturePack: PackedModule = {
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "scoped_bootstrap_parent", "tool_order_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_mandatory", "tool_choice_parent"], packedAt: 0 },
+  agents: { tool_choice_closed: async () => choiceNoneAgent, tool_choice_mandatory: async () => choiceRequiredAgent, tool_choice_parent: async () => choiceParentAgent,
+    handoff_nested: async () => handoffNested, handoff_only: async () => handoffOnly, handoff_wrong_surface: async () => handoffWrongSurface,
+    handoff_reverse: async () => handoffReverse,
+    subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
+    grandchild_probe: async () => grandchildAgent, transfer_parent: async () => transferParent, transfer_child: async () => transferChild,
+    snapshot_probe: async () => snapshotAgent, perspectives_probe: async () => perspectivesAgent,
+    focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent,
+    immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild,
+    scoped_bootstrap_parent: async () => scopedParent, scoped_bootstrap_child: async () => scopedChild },
+  prompts: { tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
+    handoff_nested_root: async () => handoffNestedRoot, handoff_nested_relay: async () => handoffNestedRelay,
+    handoff_nested_leaf: async () => handoffNestedLeaf, handoff_fixture_prompt: async () => handoffFixturePrompt, handoff_reverse_prompt: async () => handoffReversePrompt, subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
+    subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,
+    subprompt_with_tools: async () => subpromptWithTools, subprompt_without_tools: async () => subpromptWithoutTools,
+    probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
+    tool_order_prompt: async () => toolOrderPrompt, tool_order_nested: async () => orderNested, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
+    immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt,
+    scoped_bootstrap_parent_prompt: async () => scopedParentPrompt, scoped_bootstrap_child_prompt: async () => scopedChildPrompt },
+  models: { tool_choice_model: async () => choiceModel, tool_choice_fallback: async () => choiceFallback, handoff_fixture_model: async () => handoffFixtureModel, subprompt_router_model: async () => subpromptRouterModel,
+    subprompt_vision_model: async () => subpromptVisionModel, subprompt_text_model: async () => subpromptTextModel, scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel,
+    tool_order_model: async () => toolOrderModel, perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel,
+    scoped_bootstrap_model: async () => scopedModel },
+  tools: { tool_choice_record: async () => choiceRecord, arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
+    queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,
+    tool_order_throw: async () => orderThrow, tool_order_follow: async () => orderFollow, tool_order_nested_follow: async () => orderNestedFollow,
+    perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
+    transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },
+  hooks: { handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
+    fixture_queued_result: async () => fixtureQueuedResult, snapshot_system: async () => snapshotSystem,
+    order_started: async () => orderStarted, order_before: async () => orderBefore, order_failure: async () => orderFailure,
+    order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter,
+    order_nested_start: async () => orderNestedStart, order_nested_error: async () => orderNestedError,
+    order_nested_ok: async () => orderNestedOk, order_nested_done: async () => orderNestedDone,
+    snapshot_filter: async () => snapshotFilter, snapshot_prefilter: async () => snapshotPrefilter,
+    nested_history_system: async () => nestedHistorySystem, nested_history_filter: async () => nestedHistoryFilter,
+    nested_history_prefilter: async () => nestedHistoryPrefilter },
+  handlers: { mirror: async () => mirror, transfer_sender: async () => transferSender },
+  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue },
+  threadEndpoints: {
+    "test/scoped-attachment-fixture.post": async () => scopedAttachmentFixture,
+    "test/immediate-object.get": async () => immediateInspection,
+    "test/immediate-object.patch": async () => immediateUpdate,
+    "test/tool-choice.get": async () => choiceInspect,
+    "test/tool-order.get": async () => toolOrderInspect,
+    "test/nested-handoff.get": async () => handoffNestedTrace,
+    "test/subprompt.get": async () => subpromptObserved,
+    "test/subprompt.post": async () => subpromptSeed,
+    "test/perspectives.get": async () => perspectivesHistory,
+    "test/transfer.get": async () => transferFile,
+    "test/transfer.delete": async () => removeTransferSource,
+    "test/transfer-gate.get": async () => transferGate,
+    "test/transfer-gate.post": async () => transferGate,
+    "test/code/[scenario].get": async () => codeFixture,
+    index: async () => defineThreadEndpoint((_req, state, _params, auth) =>
+      Response.json({ id: state.threadId, auth, execution: state.execution }), { access: "public" }),
+    "files/current.GET": async () => defineThreadEndpoint(async (_req, state, _params, auth) =>
+      Response.json({ route: "static", auth, total: (await state.getMessages()).total })),
+    "files/[id].get": async () => defineThreadEndpoint((_req, _state, params) =>
+      Response.json({ route: "dynamic", value: params.id })),
+    "files/[*].get": async () => defineThreadEndpoint((_req, _state, params) =>
+      Response.json({ route: "catch-all", value: params["*"] })),
+    "admin/sync.post": async () => defineThreadEndpoint(async (req, state) => {
+      const body = await req.json();
+      await state.setValue("endpoint-payload", body);
+      return Response.json({ body, atRest: state.execution === null, started: await state.getValue("activeStarted"),
+        code: await state.runCode("export default (20 as number) + 22"), query: new URL(req.url).search });
+    }),
+    "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/arm-alarm-queue.post": async () => defineThreadEndpoint(async (_req, state) => {
+      const effectId = await state.scheduleEffect("alarm_queue", {}, 1200);
+      return Response.json({ effectId });
+    }),
+    "test/waiting.get": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json({ waiting: Boolean(await state.getValue("handler-is-waiting")) })),
+    "test/continue-handler.post": async () => defineThreadEndpoint(async (_req, state) => {
+      await state.setValue("continue-handler", true);
+      return Response.json({ ok: true });
+    }),
+    "test/continue-stream.post": async () => defineThreadEndpoint(async (_req, state) => {
+      await state.setValue("continue-model-stream", true);
+      return Response.json({ ok: true });
+    }),
+    "controller.patch": async () => defineController(({ caller, env }) => ({ caller, env })),
+  },
+};

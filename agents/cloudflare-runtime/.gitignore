@@ -3,3 +3,10 @@ node_modules/
 .wrangler/
 .dev.vars*
 .env*
+.engine/
+.private-flat/
+.private-flat-wrangler.jsonc
+/.runtime-standard-packs.ts
+/src/standard/.generated-packs.ts
+/.runtime-standard-local.ts
+/src/standard/.generated-local.ts

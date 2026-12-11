@@ -1,0 +1,654 @@
+# Standard Agent Specification 0.2.0 on Workers
+
+**Status: experimental port; do not claim full conformance or deploy as the
+Flatly runner yet.** The SDK package number (0.45.14) is independent of the
+document version (0.2.0). The reused MIT execution engine is
+`@t-works/standardagents-runtime@0.2.5`; its Node test suite is useful baseline
+evidence, not a proof of the Workers port or a certification suite.
+
+## Design
+
+- Prepared at build time from pinned, integrity-checked npm packages. The patch
+  script replaces exact known upstream fragments and will fail on drift. The
+  license accompanies the adapted engine. No managed Builder or Jcode dependency.
+- Install a trusted packed module at build time; `standardHost` receives its
+  static bundle. The sample Worker exposes only synthetic definitions.
+  It will not download source, resolve a client-supplied path, or install an
+  executable package at request time.
+- The caller is a trusted service binding. Only it can resolve tenant and root
+  tree. Never expose the sample Worker or forward a caller-supplied tenant.
+  A SQLite-backed Durable Object owns a root thread and its children. Each
+  thread stores the qualified identity of its executing agent. Trusted packages
+  installed in the Worker have separate registries: a foreign entry agent
+  can be composed by qualified name, but foreign tools, prompts, models,
+  effects and non-entry agents do not resolve. Required parent hooks are
+  verified against package metadata and run in the declaring package's
+  namespace while operating on the parent thread.
+- Packed `threadEndpoints` share a method-aware URL namespace at
+  `/standard/threads/{threadId}/{path}` (configurable prefix). The host requires
+  a trusted ingress adapter for thread location, credential verification and
+  thread access; without it the endpoint routes are not served. The fixture
+  credentials and locator headers are for workerd tests only. Duplicate route
+  shapes fail at host configuration. Each handler executes in its declaring
+  package. The at-rest endpoint view shares the thread's persisted state but
+  does not expose active execution or its abort signal. The bound Worker calls
+  the Durable Object through internal RPC, not through client-set identity headers.
+- The supported core includes prompt/handler/human sides, tools and hooks
+  from the reused engine, persisted messages and tool results, thread KV,
+  copied file bytes, child threads, effects triggered by alarms, and
+  `ThreadState.decide()` outside a turn.
+- `runCode` uses statically bundled QuickJS/Wasm and a fresh guest context.
+  Type erasure uses Sucrase. Guest heap is capped at 64 MiB, and a CPU safety
+  cap counts QuickJS interrupt checkpoints. There is no implicit wall-clock
+  timeout: an agent can impose one with `CodeExecution.terminate()`. Untrusted
+  packages are not the same as untrusted code passed to the sandbox: do not
+  install them.
+- Use a 32-byte random Worker secret as hex `STANDARD_STORAGE_KEY` to encrypt
+  any thread environment values at rest. The synthetic secret is only in the
+  tests. Thread and file rows are chunked. KV caps: 1024 keys, 512 bytes/key,
+  64 KiB/value and 1 MiB/thread; single attachment limit 16 MiB. There is no
+  silent eviction.
+- The standard host is separate from the existing leased runner. Flatly would
+  continue to own job leases, credential envelopes and final result acceptance.
+  The Standard Agent conversation store owns neither of those duties and the
+  sample host does not consume any Flatly credentials.
+
+## Reproduce
+
+```sh
+npm ci
+npm run bundle:standard
+node --test test/standard.test.mjs
+# All runtime profiles (Java 25 optional locally, required by CI):
+npm run check
+```
+
+The standard fixture tests in workerd cover packed entry discovery,
+deterministic prompt/tool round trip and system-message hook, real
+TypeScript execution in QuickJS, interrupted synchronous code, durable KV and
+attachments after workerd restart, handler restart and ordered accepted
+messages, isolated tenant lookups, an internal subagent and recursive
+termination, deferred effects with decision inference outside a turn,
+and cross-package child composition with colliding local definition names.
+The cross-package tests include the required parent hook, refusal to resolve
+foreign private definitions, recovery of the child's namespace after workerd
+restart, and a cross-package handoff that keeps a single thread and avoids
+colliding tool and provider names.
+
+A workerd fixture verifies [cross-thread attachments](https://standardagentspec.org/0.2.0/infrastructure/runtime/#8-cross-thread-communication)
+on the initial and later parent messages and on child `sessionStop` and
+`sessionFail` notifications. Each transfer gets its own destination-local
+path. Forwarding a new file under the same source name leaves the prior
+attachment and any same-path destination file alone. The fixture checks
+bytes, display names, MIME type and metadata, deletes the original files,
+and reopens both histories and all four copies after restart.
+
+[Initial parent delivery](https://standardagentspec.org/0.2.0/infrastructure/runtime/#74-initial-payload-mapping)
+to a newly created child commits its destination-local referenced copies and
+first queue entry together, after creation hooks and before dispatch. Workerd
+verifies a mapped message, attachment-only input and the blocking JSON
+arguments fallback. An unavailable source file or a failed queue write leaves
+no initial input or orphan transfer files. The already-created child and
+completed creation hook effects are not rolled back; a parent can retry
+delivery to that child with `subagent_message`. A separate workerd fixture
+restarts after committing the mapped input but before starting the child.
+The alarm delivers the same ID, path and bytes once, without replaying child
+creation or the interrupted parent handler.
+
+Later `subagent_message` deliveries to an existing child use the same
+SQLite transaction. Both paths check the persisted parent registry and child
+linkage and both deletion fences. Workerd injects the missing file and queue
+failure, and in separate cases reopens rolled-back or already-committed
+storage before dispatch.
+
+[Blocking create-or-continue](https://standardagentspec.org/0.2.0/specification/subagents/#33-blocking-and-create-or-continue)
+uses the same transaction when a singleton child already exists. In workerd
+an idle child retains its ID, history, display name and spawn-time arguments.
+A new mapped message, attachment-only message or JSON arguments reaches the
+same child and the caller receives the new session's result. Missing files
+and injected queue-write failures leave the prior history and files intact.
+A restart after commit but before dispatch delivers the original queued ID
+and local file once; an interrupted waiting parent is not replayed or shown
+a result it did not receive.
+
+When a blocking continuation reaches an already-running child, its in-memory
+waiter follows the accepted queue ID, not the promise for whichever session
+was already active. On session close, an input still queued cannot return that
+session's result. The waiter captures the result before the next start
+can reset it. Workerd gates both sessions to verify that the previous result
+cannot release the caller, even after the second input leaves the queue.
+Stopping the waiting parent releases its waiter but preserves the accepted
+child message; terminating the busy child releases the parent with an error.
+This is evidence for the tested prompt-backed child and handler caller,
+not recovery of a waiting caller, inline materialization failures, earlier
+creation/hook crashes or external exactly-once effects.
+
+For implicit [completion/failure returns](https://standardagentspec.org/0.2.0/infrastructure/runtime/#82-child---parent),
+the runtime commits destination copies, the parent registry status update and
+the parent queue entry together. A missing referenced second file or injected
+queue-write failure leaves no partial parent attachment or notification.
+A workerd restart after commit but before the parent is dispatched preserves
+the same silent notification ID, child reference and file; the child tool
+result already stored is not replayed. An explicit relationship updates the
+registry without copying or queueing a result. The same transaction records
+the terminal status of the matching live child run. Workerd restarts at the
+post-commit boundary for both `session_stop` and `session_fail`, preserving
+the exact final status while delivering the parent queue entry once; it also
+verifies that a later execution on the same thread sets its own status. A Stop
+request after the commit is idempotent and does not undo that result. An
+uncommitted source intent, crashes before the return transaction, and external
+side-effect semantics remain outside this coverage.
+
+A workerd [context assembly](https://standardagentspec.org/0.2.0/infrastructure/runtime/#4-context-assembly)
+fixture checks `after_system_message`, `filter_messages`, provider projection,
+`prefilter_llm_history`, and the first provider dispatch in that order. A
+silent input injected by the system hook is visible in the current request;
+one injected inside the filter remains in history but is visible only to the
+next request, even across a restart. Each fixture hook runs once per assembly.
+The filter can rewrite its view, including nested metadata, without changing
+persisted messages. This is coverage for the tested prompt path and is not a
+complete suite of hook positions or provider-specific history projection.
+
+A separate two-sided prompt fixture captures the actual provider requests
+before and after workerd restart. Own turns project as assistant messages,
+and the opposite side receives their text as user messages without call IDs,
+results or reasoning. Each side receives its own current call and result with
+matching IDs. On the next turn, `includePastTools` retains only the owning
+side's older pairs when enabled. With `includeChat: false`, the runtime now
+keeps the previous-turn cutoff fixed while executing tools: the current
+call/result survives into the next model step without restoring older turns.
+This focus case stopped re-invoking the same tool on each step in workerd.
+
+A [message visibility](https://standardagentspec.org/0.2.0/specification/threads/messages/#3-message-injection)
+fixture injects two silent opposite-side messages between an assistant's
+two tool calls and their results. The first request snapshot now fixes the
+same-side past-tool boundary for that turn. The next request receives both
+tool results under their original IDs, adjacent to the initiating assistant
+message, followed by both newly eligible inputs in order. It retains older
+conversation text but not older tool exchanges when `includePastTools` is
+off. A filter that hides one result also omits its unmatched provider call;
+nothing is fabricated or restored by the projection. SQLite history keeps
+its chronological order and original IDs across workerd restart. This is
+the top-level prompt view, not nested-prompt or real-provider conformance.
+
+The workerd QuickJS suite also checks the configured export: named and default
+values, typed arguments, top-level await, nested thenables, and errors for a
+missing export or arguments to a non-function. A throwing then getter produces
+a settled error; a successful getter is evaluated once. Additional cases
+round-trip lists, maps, sets, dates, typed arrays and bigint through the
+async host bridge without sharing mutable references or leaking host frames.
+An outstanding bridge may finish after the guest without touching its disposed
+context. This is coverage for the tested values, not the full sandbox suite.
+
+[Code execution options](https://standardagentspec.org/0.2.0/specification/threads/code-execution/#3-options)
+are checked before source erasure or guest initialization. An unknown
+top-level or `execute` control, including a proposed timeout, or a malformed
+option shape settles the handle with `error` and a `TypeError`, with no result,
+logs or guest work. The keys inside import, module and global maps are not
+option names. The workerd fixture uses fixed invalid inputs and observes that
+the guest callback was not invoked, then verifies a valid run on the same thread.
+
+For [Runtime §14.1](https://standardagentspec.org/0.2.0/infrastructure/runtime/#141-isolation),
+configured globals and the default console are entry-module bindings.
+Runtime-provided namespaces are registered before entry or dependency source
+executes, without changing guest-visible global properties during linking,
+top-level execution, or dynamic imports. The workerd fixture compares the
+global shape at these points and verifies that repeated and concurrent runs
+have independent global state, intrinsic prototypes and module counters.
+The Worker host prototypes are unchanged; injected labels and captured logs
+are scoped to their calls. This is not a comprehensive sandbox audit.
+
+The [module graph](https://standardagentspec.org/0.2.0/specification/threads/code-execution/#33-modules)
+tests link sibling and parent modules from a nested entry filename and confirm
+that static and dynamic references share a module instance only within that
+run. The entry and its dependencies report synthetic `import.meta.url`
+values. Synthetic bare modules expose default and named exports, including
+string export names. Missing static or dynamic modules, missing named
+exports and URL imports settle as `link_error` in workerd. Configuring a
+relative or URL key in the bare-import map does not make it resolvable.
+No network or host module lookup is used.
+
+Workerd also distinguishes malformed source (`link_error`) from an ordinary
+`SyntaxError` thrown during evaluation (`error`). The fixtures cover entry
+files, statically and dynamically imported relative JavaScript modules, and
+TypeScript source rejected during erasure. JavaScript diagnostics and Sucrase
+errors point to the original source coordinates; when QuickJS rejects
+already-lowered TypeScript, the diagnostic names the source but omits positions
+rather than guessing a source map. An unreferenced module is not parsed.
+
+The workerd [heap budget](https://standardagentspec.org/0.2.0/specification/threads/code-execution/#65-memory-is-capped)
+fixture allocates a fixed 512 KiB guest buffer. It succeeds under 2 MiB and
+returns `memory` under 256 KiB from entry, synchronous export and asynchronous
+export evaluation. Budgets too small for the fixed VM bootstrap settle as
+`memory` before running guest code. Invalid negative, fractional or non-finite
+limits return a range error instead of reaching QuickJS; a fresh run on the
+same thread still succeeds after failures.
+
+The same cap applies when input values enter the guest. The workerd fixture transfers globals, bare import values, and multiple export
+arguments at 2 MiB, and checks that 256 KiB produces a structured `memory`
+result before the entry or callable export starts, as applicable. A typed
+array also tests exhaustion while decoding an input whose transport string
+fits. A non-transferable argument instead produces `SerializationError`.
+
+The configured export path also accounts for the guest heap used to encode
+its final value. A 32K-element typed array is constructed at both budgets,
+including after an await. It crosses intact under 2 MiB. Under 256 KiB its
+encoding settles as `memory` with the effective limit and no partial result.
+A class instance remains a `SerializationError`, and the same thread can
+start a healthy run after either error. These are guest-heap limits, not
+limits on Worker memory or host-side encoding. The result does not report
+peak heap usage.
+
+The workerd [cancellation tests](https://standardagentspec.org/0.2.0/infrastructure/runtime/#149-conformance-checklist)
+exercise a guest parked at an await boundary, with reports collected in order
+and visible both before and after cancellation. The `report` bridge is
+module-scoped and opt-in through `options.report`. Termination preserves the
+first reason, sets `running` to false, settles within 50 ms as measured inside
+the test Worker, and ignores a late bridge completion without running any
+further guest code. The same fixture verifies cancellation before guest entry.
+A caller-bridged timer still succeeds after 2.5 seconds, and the sandbox has no
+ambient timers. The separate synchronous safety-cap test still terminates a
+CPU-bound guest. These timing observations are not a production SLA.
+
+The packed endpoint tests exercise access levels, verified and anonymous
+callers, denied mutation, static/dynamic/catch-all precedence, standard error
+responses, controller mounting, foreign package scope, request body forwarding,
+at-rest QuickJS execution during an active turn, and endpoint writes after
+restart. They make no external model or provider calls.
+
+The workerd-only client HTTP harness also exercises authenticated
+message reads with filtering and pagination, message deletion (including
+tool-result cascade), and binary file reads with the required response
+headers. Message acceptance validates and writes attachments in the same
+SQLite transaction as the queue entry; a successful response returns the
+eventual message ID. The harness verifies a completed message and its file
+after restarting workerd.
+
+The same opt-in fixture also exercises thread WebSockets through a private
+Durable Object binding. Stream tickets use high-entropy tokens, store only a
+hash in SQLite, expire after 45 seconds, and consume atomically on the exact
+path. Tests cover refusal, concurrent reuse, persistence across workerd
+restart, concurrent connections, first status, pending/completed messages,
+silent-message filtering, application events and per-connection heartbeat.
+With the client fixture enabled, assistant turns consume the Standard provider
+stream. A workerd test gates the second provider delta until the first is visible
+on the socket and absent from HTTP history. Visible deltas reach both sockets;
+transient reasoning deltas reach only the opted-in socket, whereas finalized
+reasoning and opaque reasoning details reach both and match HTTP after reconnect.
+A failed partial stream settles the same draft without retrying published output.
+Broader nested-prompt message projection and built-in/provider-specific
+streaming parity are still open.
+
+[Sub-prompt tool configuration §3.3](https://standardagentspec.org/0.2.0/specification/prompts/#33-sub-prompt-tool-configuration)
+now resolves a single path or ordered list from the configured argument using
+only the invoking thread's local file store. A workerd provider fixture sees the
+exact image bytes for a vision model, placeholders for other files or a text-only
+model, and a plain initial user message when attachments are omitted. Named
+prompt tools preserve the configuration through another nested call after restart.
+A malformed path, directory, or file that exists only in another thread fails
+the call before provider invocation; no URL is fetched. This does not verify
+provider-native document inputs, nested trace persistence or the full nested
+context and hook lifecycle.
+
+[Prompt input validation §5.2](https://standardagentspec.org/0.2.0/specification/prompts/#52-schema-usage)
+uses the parsed tool arguments for both initial text and attachment selection.
+A workerd provider fixture checks transformed text and a schema default,
+verifies that a configured but stripped argument does not reappear, and
+confirms no nested provider request for an invalid value. This does not
+imply that caller-side tool logs or persisted history contain only parsed data.
+
+[Nested prompt context](https://standardagentspec.org/0.2.0/specification/prompts/#12-optional-properties)
+uses its own system, history-filter and provider-message hooks for each request.
+`includeChat: true` projects a fresh stable persisted snapshot from the
+invoking side; the default focused sub-prompt starts from its initial user
+message without persisted history. `includePastTools` governs persisted
+tool exchanges, not the nested prompt's in-memory exchanges. The two-sided
+workerd fixture checks hook transformations without history edits, a silent
+input that becomes eligible only on the next assembly, and a completed
+same-side call/result across restart. It excludes the unfinished calling tool
+and the other side's tool data and reasoning. Full nested execution provenance,
+trace persistence and tool lifecycle hooks remain open.
+
+A workerd fault-injection test rejects the first durable write of an accepted
+queue message. The live cache cannot mark it present until SQLite saves it.
+The alarm retries the same message ID, the handler sees the create hook's
+persisted result, and both message and reply appear once after restart.
+This does not prove recovery during a handler invocation or its side effects.
+
+An exception thrown by a handler records a failed delivery on the input
+message (`metadata.handler_outcome`), logs a runtime-origin error with
+correlation IDs but without raw exception text, and does not fail the thread
+or replay that invocation. A workerd test queues another message before the
+exception, checks its successful delivery, and confirms after restart that
+the failed input and the handler's pre-error write were preserved once.
+A separate restart test stops workerd while a handler is waiting, after the
+handler writes a message and the client queues a successor. SQLite atomically
+records the delivery flag and the in-flight message ID before invocation. On
+restart an unreconciled claim becomes `handler_outcome: interrupted` with
+a correlated runtime log (or `aborted` for a recorded Stop). The queued
+successor completes without repeating the interrupted invocation. The queue
+also retains a handler-target message after history persistence until its
+claim and acknowledgment commit together. A workerd test resets the process
+at this earlier cutpoint and verifies one delivery under the original ID,
+without submitting another message to wake the handler. Deletion removes the
+unclaimed message and queue entry together. The interval between claim and
+the first handler instruction remains ambiguous; external effects are not
+guaranteed exactly-once.
+
+[Named tool dependencies](https://standardagentspec.org/0.2.0/specification/tools/#21-tool-dependencies)
+are checked before `queueTool` writes anything to SQLite. A workerd handler
+test verifies that an empty `uses` list and an undeclared qualified name are
+rejected, a local qualified alias is accepted, and a queued function's schema
+error is persisted. Queued tools resolve against their recorded calling
+package, not the current prompt's display aliases. A foreign endpoint test
+restarts workerd before drain, then verifies that its own private tool runs
+and an explicitly qualified foreign private tool stays inaccessible.
+
+A separate [ordered tool failure](https://standardagentspec.org/0.2.0/infrastructure/runtime/#5-tool-execution)
+fixture returns two function calls from the same model response. The first
+throws; the second runs only after the first error has been stored. Workerd
+verifies the start, before-store, failure/success and done hooks in order, and
+that both results reach the next provider request under their original call
+IDs. The final result text from each hook path masks stored thread environment
+values marked secret before writing history; the fixture checks provider
+input, WebSocket messages and HTTP history after restart. Each result also
+publishes the [completion event](https://standardagentspec.org/0.2.0/specification/hooks/#55-tool_call_done)
+with its call ID, name and status after persistence. This is coverage for
+plain-text function results, not redaction of arbitrary encodings or file
+contents, full streaming start-hook timing, or nested-prompt parity.
+
+[Tool hooks](https://standardagentspec.org/0.2.0/specification/hooks/#5-tool-execution-hooks)
+now cover ordinary runtime functions within a nested prompt. Workerd verifies
+that the nested prompt, not the caller, resolves start, success/failure and
+completion hooks. The first call can throw and the second still runs. Start
+and done events carry their respective call IDs and status; literal stored
+secret values in result/error text are masked after result hooks and before
+the next nested provider request. Completion observers cannot rewrite that
+text or status. The nested exchanges are in memory: only the parent tool
+result is a stored row and runs its before-store hook. This does not cover
+nested agent/prompt tool result hooks, provider-native functions, nested
+history/streaming parity, or completion hooks across Stop/handoff.
+
+[Tool choice `none`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)
+is sent with unchanged definitions. Both streamed and generated responses
+are rejected before dispatch and persistence if they still contain tool
+calls, report provider-executed tools, or finish requesting tools. Workerd
+verifies ordinary text is accepted; a nonconforming streamed reply closes
+the same partial draft as failed without running the function, persisting
+its proposal or broadcasting its completion, including after restart. A
+nested nonconforming response becomes the parent tool's error, without a
+retry through another model. The guard cannot undo a provider-side action
+and does not affect independently queued named tools.
+
+[Tool choice `required`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)
+retries a clean completion with no tool call at most once in the same model
+step. The same request is sent without appending the rejected response to
+history. Required-mode streams are buffered until validation: discarded text
+and reasoning never create a draft, and an accepted response is published
+as a completed message before its call is dispatched. Workerd verifies
+one dispatch and durable call/result after the first response omits a call,
+and no dispatch, assistant message or model fallback after two omissions.
+A finish label alone, an incomplete tool stream or a reported native
+tool/search without a runtime call fails without that retry. The nested
+generate path verifies the retry limit and terminal native report as an
+error of the enclosing tool. These are fixture results: native-only
+tool-choice semantics and real provider behavior remain unverified.
+
+A queued tool now publishes its call message and claims only its own queue
+entry in one SQLite transaction. Untouched successors remain durable. A
+workerd restart after the first tool writes but before its result proves
+that the tool is not replayed, an interrupted result is linked by call ID,
+and both untouched successors run in order. A restart after result
+persistence preserves the committed result; a cooperative Stop records
+an aborted result while retaining untouched successors. This is not an
+exactly-once guarantee for a claimed tool's external effects, and it does
+not make before-create hooks replay-safe.
+
+The fixture also exercises authenticated HTTP Stop. Stop signals only an active
+execution, settles it as idle with `aborted_by_user`, leaves the thread open,
+and does not emit a new frame or store a message on an idle repeat. Tests cover
+a canceled provider stream, a cooperative handler, a handler awaiting a QuickJS
+guest, and delivery of a later queued message. Package-side synchronous code or external side effects that do
+not obey the abort signal cannot be rolled back by Stop. Recovery of a recorded
+stop across a crash still needs explicit fault-injection coverage. The fixture
+is not a deployment profile.
+
+The fixture now lists executable package entry agents and supports creating,
+listing, reading and updating client-managed threads. The identity resolver
+supplies an authoritative tenant; ordinary listings show only the caller's
+threads, and administrative listings remain tenant-scoped. Client-created
+threads start idle; enabled immediate child relationships are persisted
+recursively during creation without kicking execution. A workerd test
+checks the idle parent, child, and grandchild before any input and after
+restart, then verifies that the first handler sees the same descendant IDs.
+Previously deferred experimental records still bootstrap on their first run.
+Tested metadata and queued work survive workerd restart. The
+fixture directory groups rows by tenant and initial package and fans out
+across the installed catalog; a production deployment still needs bounded
+indexing, a real identity adapter, and a public-endpoint locator where needed.
+
+A separate [object-form](https://standardagentspec.org/0.2.0/specification/subagents/#32-immediate-spawning)
+fixture starts an enabled hidden child and a visible peer before input, gets
+the opted-in name and description hints from the caller's environment, and
+omits the hidden branch when its optional flag is off. Declared scoped values
+are not inherited by a sibling or propagated by later parent updates. Only
+the granted child reads its own encrypted copy after restart: the test also
+checks the SQLite files for absence of the synthetic plaintext. Scoped names
+are excluded from the built-in prompt renderer (both inline interpolation
+and structured env parts); the parent model can list its visible child but
+not its hidden one. This is coverage of runtime-owned transfer and rendering,
+not a storage guarantee for trusted code that separately writes a secret.
+No optional bootstrap-model pass is used.
+
+For [Subagents §5.2](https://standardagentspec.org/0.2.0/specification/subagents/#52-scoped-variable-bootstrap),
+an on-demand `subagent_create` now checks directly configured child-side
+prompts for missing variables declared both scoped and required, after
+validating the invocation arguments and before creating the child. Transferred
+values and the child-side defaults are recognized. An existing blocking
+continuation does not require provisioning again. The fixture returns an error
+with a durable request ID; authenticated
+`GET /threads/{parent_thread_id}/variables/{request_id}` returns only missing
+names, never values or invocation arguments. Requests are bound to the parent
+record, issuing side and relationship, capped at 16 unexpired records per
+parent and expire after five minutes. A handoff invalidates its outstanding
+requests, even if the original agent later owns the thread again. Workerd
+covers exact parent and tenant authorization, expiry, deletion, and normal
+creation with configured scoped values excluded from built-in prompt rendering.
+
+The fixture also supports `POST` for direct, nonblocking model-originated
+creation of a prompt-backed child with original mapped text and/or
+thread-local attachment paths and a mapped display name, without immediate
+descendants or after-create hooks. It
+keeps the original validated payload encrypted while pending. Only the exact
+parent owner can submit a strict `{values: {...}}` object with the requested
+names, never replacement arguments. The runtime rechecks current authority,
+relationship, capacity and missing scope after parsing. One SQLite transaction
+creates the child with encrypted runtime-only values, copies selected files
+to child-local paths, inserts the original initial queue entry, and consumes
+the request, clearing the deferred payload.
+A recovery alarm is armed before commit. The `202` response identifies the
+accepted child, not a finished session; read the same receipt by GET if the
+response is lost. A repeated POST returns conflict and cannot change values
+or create another child. Workerd covers concurrent submissions, rollback at
+queue write, restart after commit and before dispatch, and absence of the
+synthetic submitted values in plaintext SQLite and built-in child rendering.
+
+For mapped attachments, the runtime binds the original ordered paths plus a
+fingerprint of stored metadata and file bytes inside the encrypted pending
+payload. The same parent-local objects are rechecked synchronously in the
+acceptance transaction before copying; replaced or missing files fail closed,
+and a queue write failure rolls back the copies and receipt. Limits for
+this path are eight references and 4 MiB total. Workerd recovers the exact
+committed child-local paths and bytes after restart and verifies file-only
+input, cross-thread isolation, rejection of foreign paths, URLs and inline
+content, and rejection of substituted paths at POST.
+
+For [Runtime §7.4](https://standardagentspec.org/0.2.0/infrastructure/runtime/#74-initial-payload-mapping),
+a nonblank string selected by `initAgentNameProperty` from the validated
+creation arguments becomes the child display name. The lifecycle tool still
+requires its explicit name, used as fallback for an absent, blank or non-string
+mapping. The runtime keeps the input arguments unchanged, saves the mapped name
+in the parent registry and child record, and initializes a client-editable
+`name:<value>` thread tag. An existing blocking child keeps its original name
+during continuation. Deferred acceptance uses only the encrypted original
+arguments and rechecks the mapping property; the name and tag roll back on
+failed acceptance and survive restart after commit with the original input. The immediate
+`nameEnv` behavior is unchanged.
+
+Older discovery-only requests cannot submit. Unsupported blocking, handler,
+immediate and creation-hook flows fail closed; this is not full scoped-variable
+graph coverage or proof of exactly-once external effects. Other attachment
+representations, transitive child-graph discovery,
+handler/tool declarations and immediate bootstrap edge cases remain open.
+
+Client-managed threads can also be deleted recursively. SQLite first fences
+the entire descendant set against new work and late writes. The runtime
+signals active runs, closes streams with code 1000, and removes message,
+attachment, queue, effect, metadata and KV rows together. The retained fence
+contains UUIDs only. A simulated post-fence failure stays closed to work after
+workerd restart, and an authorized retry finishes the deletion. Non-cooperative
+runs cause a retryable failure rather than a false confirmation; exhaustive
+storage and crash coverage is still release work.
+
+Packed catalog installation checks each declared tool `uses` list against
+its namespace before opening a thread. Local tools and prompts, installed
+public entry agents, and built-in lifecycle tools can be named. Misspelled
+or private foreign dependencies and malformed declarations fail installation.
+An entry agent's disclosed parent hook must be present even if no host agent
+composes it yet. Required hooks with an invalid type, missing implementation,
+or user scope are rejected before namespace wrappers are applied. The workerd fixture exercises both accepted and rejected
+catalogs; it does not infer dependencies from tool bodies.
+
+The optional build-time [packed discovery](https://standardagentspec.org/0.2.0/distribution/packaging/#discovery)
+command reads one trusted project's `node_modules` (including scoped packages)
+and `agents/packed` directories:
+
+```sh
+node scripts/discover-standard-packs.mjs /path/to/trusted/project .runtime-standard-packs.ts
+```
+
+Import the resulting `discoveredPacks` map into the Worker entry's
+`standardHost`. Generation reads metadata without executing packages.
+It emits static imports, rejects duplicate IDs and entry paths outside a
+package, and checks runtime export metadata against package.json when the
+Worker loads the bundle. As with manually supplied packs, imported modules
+must be trusted by the operator. This profile supports file-based ESM root
+exports in explicitly scanned directories; it does not walk dependency
+trees, install packages, or implement arbitrary conditional resolution.
+Workerd executes an agent discovered in the development directory; scoped
+npm discovery and rejection cases are checked independently by Node tests.
+
+A trusted Worker may also supply a static unpacked definition map and
+revision as the fourth argument to `standardHost`. Unpacked agent IDs are bare
+in the client API; the internal scope is reserved and never accepted as a
+client agent identifier. Global definitions see their own scope and qualified
+public packed entry agents, while packed code cannot load global or foreign
+private definitions. Named calls from at-rest endpoints resolve in the
+endpoint's scope even when a different package's prompt is running. Local and
+packed endpoints share the same thread URL namespace and collision checks.
+Workerd covers execution, client access after restart, route conflicts and
+scope isolation.
+
+For the [Builder-style project layout](https://standardagentspec.org/0.2.0/getting-started/examples/),
+generate the unpacked catalog alongside the packed map:
+
+```sh
+node scripts/discover-standard-local.mjs /path/to/trusted/project .runtime-standard-local.ts 1.0.0
+```
+
+Pass `discoveredLocal` from that generated file as the fourth argument to
+`standardHost`. Use a catalog revision that identifies your Worker build and
+regenerate before bundling. Directories under `agents/` named `agents`,
+`prompts`, `tools`, `models`, `hooks`, `handlers` and `effects` each supply
+default-exported `.ts` or ESM `.js` definitions keyed by their file stem.
+Keep other code outside those directories and import it normally. The scan does
+not recurse in definition categories. It walks `agents/api/` recursively for
+[file-based thread endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/#2-file-based-routing).
+It skips hidden entries and type declarations, rejects duplicate IDs and
+symlinks in the scanned entries, and does not execute modules during discovery.
+Only bundle trusted source and dependencies: these definitions execute as
+Worker code, outside the guest sandbox. No client chooses a source path.
+Workerd starts the discovered local agent and invokes its JavaScript tool.
+It also dispatches default GET and nested method-suffixed POST routes with
+decoded parameters, tests authentication, rejects a route collision with an
+installed package, and reopens the local thread after restart.
+
+[Direct handoff composition](https://standardagentspec.org/0.2.0/specification/agents/#6-required-parent-hooks):
+an eligible agent referenced directly as a prompt tool contributes its required
+hooks on the parent. A workerd fixture observes the target package's before
+hook, the explicit prompt hook, and the target's default after hook in order,
+with target-package provenance and the original parent thread. A disabled
+explicit child does not add another copy. A target with a different human
+side is not offered and does not contribute hooks. The same thread resumes
+in the target package after handoff without the original requirements on the
+target's subsequent prompt requests. This does not cover every tool result
+hook during ownership change or queued handoff completion; see nested dispatch coverage below.
+
+[Direct handoff initial input](https://standardagentspec.org/0.2.0/specification/prompts/#33-sub-prompt-tool-configuration)
+uses the receiving model side's schema. Configured text and file paths use
+only parsed values. Text, attachment-only input and ordered attachments
+are delivered from the human perspective of the same thread, without a
+new child or execution of the old owner's remaining model-call batch.
+A SQLite transaction switches ownership and writes the input queue together;
+a workerd fault injected after both writes but before commit rolls back both.
+The workerd fixture checks A/B orientation, exact projected image bytes,
+non-image placeholders, a same-thread reference after restart and rejection
+of invalid schema or missing, other-thread, directory and URL attachments.
+A handoff without mapped input still waits for the next turn.
+
+Nested prompt calls now use the same compatible-agent check, packed alias
+and input mapping as top-level direct handoff tools. Once
+the owner changes, enclosing nested prompt loops stop dispatching tools and
+do not submit another provider request. A workerd fixture transfers from two
+nested levels through a cross-package alias that shares a short name with a
+local tool. It observes one input with schema-trimmed text, ordered image/file
+references in the original thread, no later source tools or model requests,
+and a durable target owner and input after restart. A separate input naming
+another thread's file leaves the original owner in place and the source
+prompts finish normally with the validation error. This does not establish
+nested trace persistence, queued handoffs, or all source/target hook timing.
+
+A [queue recovery](https://standardagentspec.org/0.2.0/infrastructure/runtime/#9-queue-and-delivery-semantics)
+fixture parks the source turn after the ownership-and-input transaction,
+before the source tool result or any target dispatch. A client-started pump
+used to spend its one fallback alarm waiting on the same live turn without
+renewing the wake. A busy alarm now preserves a successor without launching
+another pump or overwriting another pending alarm. Workerd restarts after
+that renewal and recovers via the alarm with no new client turn. The target
+receives the original input ID, same thread and same ordered file references;
+the test verifies projected image bytes and no replay of the source call
+batch. The source result was not stored at this cut and is not fabricated.
+This does not prove atomicity with the outgoing result, recovery after target
+dispatch, file immutability before delivery, or provider-native PDF input.
+
+A second workerd recovery fixture starts the pump from a scheduled effect
+rather than an inbound client turn. A Durable Object runs only one alarm
+handler at a time: awaiting the whole pump there used to block its successor
+watchdog. The alarm handler now returns after the recovery write is synced,
+while the single pump remains registered with `waitUntil`. The deferred
+fixture effect queues two inputs; the first parks after a durable handler
+claim. The real successor alarm renews while that turn is still running.
+After workerd restart, with no request that starts a turn, the live claim is
+marked interrupted and the unclaimed input completes under its original ID.
+The effect and first handler are not replayed; once idle, no watchdog remains.
+The test uses a shorter fixture delay but the same storage and alarm paths.
+This covers the specified interruption point, not failure inside an
+uncheckpointed effect, deployed alarm availability, or external exactly-once
+delivery.
+
+## Full release: open requirements
+
+| Area | Work remaining before claiming full compatibility |
+| --- | --- |
+| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. Remaining: broader package layouts and cross-runtime artifact coverage. |
+| [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
+| Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and transitive scoped discovery (direct GET/POST with local paths covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Test queued prompt, queued handoff, lifecycle tools, and other tool paths. |
+| [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
+| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
+| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding heap cases pass. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
+| Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
+
+The UserState and related user endpoints are currently described as a draft
+rather than a frozen spec surface. Optional runtime streams are not exposed.
+Neither is silently claimed. Standards pages and runtime implementation
+details should be checked when updating the pinned versions.
