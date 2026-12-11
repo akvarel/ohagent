@@ -137,6 +137,36 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     const outcome = await run;
     return Response.json({ ...outcome, running: run.running });
   }
+  if (scenario.startsWith("memory-input-")) {
+    const [, , path, budget] = scenario.split("-");
+    const bytes = 512 * 1024;
+    const label = "x".repeat(bytes);
+    const memoryLimitBytes = budget === "high" ? 2 * 1024 * 1024 : 256 * 1024;
+    let started = 0;
+    const markStarted = () => { started++; };
+    const options: CodeExecutionOptions = { language: "javascript", memoryLimitBytes, globals: { markStarted } };
+    let source: string;
+    if (path === "global") {
+      options.globals = { markStarted, label };
+      source = "markStarted(); export default label.length;";
+    } else if (path === "import") {
+      options.imports = { fixture: { label } };
+      source = 'import { label } from "fixture"; markStarted(); export default label.length;';
+    } else if (path === "args" || path === "decode") {
+      const input = path === "decode" ? new Uint16Array(16 * 1024) : label;
+      options.execute = { args: [{ prefix: 7 }, input] };
+      source = "export default (first, text) => { markStarted(); return first.prefix + text.length; };";
+    } else if (path === "invalid") {
+      class NonTransferable {}
+      options.execute = { args: [{ prefix: 7 }, new NonTransferable()] };
+      source = "export default () => { markStarted(); return 42; };";
+    } else {
+      return Response.json(null, { status: 404 });
+    }
+    const run = state.runCode(source, options);
+    const outcome = await run;
+    return Response.json({ ...outcome, started, running: run.running });
+  }
   if (scenario.startsWith("option-")) {
     const key = scenario.slice("option-".length) as keyof typeof optionCases;
     if (!Object.hasOwn(optionCases, key)) return Response.json(null, { status: 404 });

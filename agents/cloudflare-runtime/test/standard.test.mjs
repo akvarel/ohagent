@@ -435,6 +435,43 @@ test("QuickJS enforces guest heap budgets at entry and exported functions in wor
   assert.equal((await run("under")).result, 512 * 1024);
 });
 
+test("QuickJS enforces guest heap budgets while importing input values in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async (path, budget) => {
+    const { status, body } = await endpoint(id, "/test/code/memory-input-" + path + "-" + budget,
+      { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ path, budget, body }));
+    assert.equal(body.running, false, path);
+    return body;
+  };
+  for (const [path, expected] of [["global", 512 * 1024], ["import", 512 * 1024], ["args", 512 * 1024 + 7]]) {
+    const healthy = await run(path, "high");
+    assert.equal(healthy.status, "success", JSON.stringify({ path, healthy }));
+    assert.equal(healthy.result, expected, path);
+    assert.equal(healthy.started, 1, path);
+    const limited = await run(path, "low");
+    assert.equal(limited.status, "memory", JSON.stringify({ path, limited }));
+    assert.equal(limited.error.name, "InternalError", path);
+    assert.match(limited.error.message, /limit 262144 bytes$/, path);
+    assert.equal(limited.started, 0, path);
+    assert(!Object.hasOwn(limited, "result"), path);
+  }
+  // The compact array encoding fits as a transport string, but parsing
+  // and mapping it need more guest heap.
+  assert.equal((await run("decode", "high")).result, 16 * 1024 + 7);
+  const decoding = await run("decode", "low");
+  assert.equal(decoding.status, "memory", JSON.stringify(decoding));
+  assert.match(decoding.error.message, /limit 262144 bytes$/);
+  assert.equal(decoding.started, 0);
+  assert(!Object.hasOwn(decoding, "result"));
+  const invalid = await run("invalid", "high");
+  assert.equal(invalid.status, "error", JSON.stringify(invalid));
+  assert.equal(invalid.error.name, "SerializationError");
+  assert.equal(invalid.started, 0);
+  assert(!Object.hasOwn(invalid, "result"));
+  assert.equal((await run("args", "high")).result, 512 * 1024 + 7);
+});
+
 test("QuickJS cancels a yielded guest and ignores late host completion in workerd", async () => {
   const id = await make("handler_probe");
   const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
