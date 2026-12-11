@@ -1,4 +1,4 @@
-import { scopedChild, scopedChildPrompt, scopedModel, scopedParent, scopedParentPrompt } from "./fixture-scoped-bootstrap";
+import { scopedAttachmentFixture, scopedChild, scopedChildPrompt, scopedModel, scopedParent, scopedParentPrompt } from "./fixture-scoped-bootstrap";
 import { choiceFallback, choiceInspect, choiceModel, choiceNone, choiceNoneAgent, choiceParentAgent, choiceRecord, choiceRequired, choiceRequiredAgent, choiceRouter } from "./fixture-tool-choice";
 import { handoffFixtureBase, handoffFixtureModel, handoffFixturePrompt, handoffNested, handoffNestedLeaf,
   handoffNestedRelay, handoffNestedRoot, handoffNestedTrace, handoffOnly, handoffReverse, handoffReversePrompt, handoffWrongSurface } from "./fixture-handoff";
@@ -327,6 +327,7 @@ export const fixturePack: PackedModule = {
   handlers: { mirror: async () => mirror, transfer_sender: async () => transferSender },
   effects: { tick: async () => tick, alarm_queue: async () => alarmQueue },
   threadEndpoints: {
+    "test/scoped-attachment-fixture.post": async () => scopedAttachmentFixture,
     "test/immediate-object.get": async () => immediateInspection,
     "test/immediate-object.patch": async () => immediateUpdate,
     "test/tool-choice.get": async () => choiceInspect,

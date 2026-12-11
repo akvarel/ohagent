@@ -3,12 +3,14 @@ import { Buffer } from "node:buffer";
 import type { Message, ScheduledEffect } from "@standardagents/spec";
 import type { CreateThreadInput, QueueEntry, QueuedMessage, QueuedTool, ThreadRecord } from "./.engine/store.js";
 import { SqliteThreadFiles } from "./files";
+import type { ScopedFileBinding } from "./scoped-attachments";
 
 export type DeferredScopedLaunch = {
   agent: string;
   name: string;
   args: Record<string, unknown>;
   content: string;
+  files?: ScopedFileBinding[];
 };
 export type ScopedBootstrapRequest = {
   id: string;

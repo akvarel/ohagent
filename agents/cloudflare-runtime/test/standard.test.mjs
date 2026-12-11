@@ -2604,7 +2604,8 @@ async function scopedBootstrapTurn(id, content) {
   for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
     const result = await managed(messages);
     assert.equal(result.status, 200);
-    if (result.body.messages.some(m => m.content === "fixture scoped parent finished"))
+    if (result.body.messages.some(m => m.content === "fixture scoped parent finished") &&
+        (await managed("/threads/" + id)).body.status?.state === "idle")
       return result.body.messages.find(m => m.name === "subagent_create" && m.role === "tool");
   }
   assert.fail("scoped bootstrap fixture did not finish");
@@ -2742,7 +2743,8 @@ test("scoped bootstrap completion commits one child using its original invocatio
 
 test("scoped bootstrap rolls back failed acceptance and workerd starts its committed input after restart", { timeout: 14000 }, async () => {
   const root = await scopedBootstrapParent();
-  const result = await scopedBootstrapTurn(root, "rollback");
+  await seedScopedAttachments(root);
+  const result = await scopedBootstrapTurn(root, "files-rollback");
   const { requestId } = result.metadata.error_data;
   const path = "/threads/" + root + "/variables/" + requestId;
   const values = { FIXTURE_SCOPED_A: "recovery-fixture-a", FIXTURE_SCOPED_Z: "recovery-fixture-z" };
@@ -2751,20 +2753,28 @@ test("scoped bootstrap rolls back failed acceptance and workerd starts its commi
   // production path still arms a real alarm before the commit.
   await mf.dispose();
   mf = await start(dir, false, false, true, true);
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const fileCounts = async () => Promise.all(["sa_files", "sa_file_parts"].map(async table =>
+    (await db.exec("SELECT count(*) AS n FROM " + table))[0].n));
+  const baseline = await fileCounts();
   assert.equal((await submit()).status, 500);
+  assert.deepEqual(await fileCounts(), baseline, "rolled-back copies leave neither records nor file chunks");
   assert.deepEqual((await managed(path)).body, { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] });
   assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
   const accepted = await submit();
   assert.equal(accepted.status, 202, JSON.stringify(accepted));
   const child = accepted.body.childThreadId;
   assert.equal((await managed("/threads/" + child + "/messages")).body.total, 0);
-  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
-  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
   const queued = (await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child))
     .flatMap(row => JSON.parse(row.payload));
   assert.equal(queued.length, 1);
   assert.equal(queued[0].content, "scoped-task-rollback-fixture");
   assert.equal(queued[0].metadata.forwarded_from, root);
+  const attachments = queued[0].attachments;
+  assert.deepEqual(attachments.map(a => a.name), ["first.bin", "second.bin"]);
+  assert(attachments.every(a => a.path.startsWith("/attachments/")));
+  assert.notEqual(attachments[0].path, attachments[1].path);
 
   await mf.dispose();
   mf = await start(dir);
@@ -2779,6 +2789,11 @@ test("scoped bootstrap rolls back failed acceptance and workerd starts its commi
   assert.deepEqual(rows.filter(m => m.role === "user").map(m => [m.id, m.content]),
     [[queued[0].id, "scoped-task-rollback-fixture"]]);
   assert.deepEqual(rows.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+  assert.deepEqual(rows.find(m => m.id === queued[0].id).attachments, attachments);
+  assert.deepEqual(await scopedBytes(child, attachments[0].path), [17, 0, 254]);
+  assert.deepEqual(await scopedBytes(child, attachments[1].path), [7, 0, 2]);
+  assert.equal((await scopedFile(root, attachments[0].path)).status, 404);
+  assert.equal((await scopedFile(child, "/scoped-fixture/first.bin")).status, 404);
   assert.deepEqual((await managed(path)).body, { missing: [], childThreadId: child });
   assert.equal((await submit()).status, 409);
 });
@@ -2795,4 +2810,83 @@ test("scoped bootstrap reports blocked missing inputs without bypassing unsuppor
   assert.equal(denied.status, 409);
   assert.equal(denied.body.error.code, "variable_request_unsupported");
   assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+});
+
+async function seedScopedAttachments(root, mode = "seed") {
+  const result = await managed("/threads/" + root + "/test/scoped-attachment-fixture?mode=" + mode, "fixture-owner", "POST");
+  assert.equal(result.status, 200);
+}
+async function scopedFile(thread, path) {
+  return mf.dispatchFetch("http://runtime/standard/threads/" + thread + "/fs" + path,
+    { headers: { authorization: "Bearer fixture-owner" } });
+}
+async function scopedBytes(thread, path) {
+  const result = await scopedFile(thread, path);
+  assert.equal(result.status, 200);
+  return [...new Uint8Array(await result.arrayBuffer())];
+}
+
+test("scoped bootstrap rejects replaced, missing, foreign and inline file selections without a child", async () => {
+  const values = { FIXTURE_SCOPED_A: "file-bound-a", FIXTURE_SCOPED_Z: "file-bound-z" };
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const selected = "/scoped-fixture/second.bin";
+  const fileRecord = async id => (await db.exec("SELECT record FROM sa_files WHERE id=? AND path=?", id, selected))[0]?.record;
+  for (const mode of ["replace", "metadata", "remove"]) {
+    const root = await scopedBootstrapParent();
+    await seedScopedAttachments(root);
+    const result = await scopedBootstrapTurn(root, "files");
+    const path = "/threads/" + root + "/variables/" + result.metadata.error_data.requestId;
+    const originalRecord = await fileRecord(root);
+    assert(originalRecord);
+    await seedScopedAttachments(root, mode);
+    if (mode === "replace") {
+      // Preserve every metadata/timestamp field in this synthetic fault so
+      // acceptance can reject only by comparing the original file bytes.
+      await db.exec("UPDATE sa_files SET record=? WHERE id=? AND path=?", originalRecord, root, selected);
+      assert.equal(await fileRecord(root), originalRecord);
+      assert.deepEqual(await scopedBytes(root, selected), [7, 0, 3]);
+    }
+    const denied = await managed(path, "fixture-owner", "POST", { values });
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.error.code, "variable_request_changed");
+    assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+  }
+  const neighbor = await scopedBootstrapParent();
+  await seedScopedAttachments(neighbor, "foreign");
+  assert.equal((await scopedFile(neighbor, "/scoped-fixture/foreign-only.bin")).status, 200);
+  for (const input of ["files-foreign", "files-url", "files-inline", "files-over-limit"]) {
+    const root = await scopedBootstrapParent();
+    await seedScopedAttachments(root);
+    const denied = await scopedBootstrapTurn(root, input);
+    assert.match(denied.content, /Invalid deferred child attachments/);
+    assert.equal(denied.metadata.error_data, undefined);
+    assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+  }
+});
+
+test("scoped bootstrap dispatches attachment-only original input and refuses replacement paths", async () => {
+  const root = await scopedBootstrapParent();
+  await seedScopedAttachments(root);
+  const result = await scopedBootstrapTurn(root, "files-only");
+  const path = "/threads/" + root + "/variables/" + result.metadata.error_data.requestId;
+  const values = { FIXTURE_SCOPED_A: "file-only-a", FIXTURE_SCOPED_Z: "file-only-z" };
+  assert.equal((await managed(path, "fixture-owner", "POST", { values, files: ["/different.bin"] })).status, 400);
+  const accepted = await managed(path, "fixture-owner", "POST", { values });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const child = accepted.body.childThreadId;
+  let rows = [];
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    const found = await managed("/threads/" + child + "/messages");
+    assert.equal(found.status, 200);
+    rows = found.body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert.deepEqual(rows.filter(m => m.role === "assistant").map(m => m.content), ["fixture scoped child verified"]);
+  const input = rows.find(m => m.role === "user");
+  assert.equal(input.content, "");
+  assert.deepEqual(await scopedBytes(child, input.attachments[0].path), [17, 0, 254]);
+  assert.deepEqual(await scopedBytes(child, input.attachments[1].path), [7, 0, 2]);
 });

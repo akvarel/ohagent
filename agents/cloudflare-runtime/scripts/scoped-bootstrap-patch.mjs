@@ -2,6 +2,7 @@
  * when declared required scoped inputs are missing, then allow scoped launch. */
 export function scopedBootstrapPatch(part, source, replace) {
   if (part !== "runtime") return source;
+  source = 'import { importScopedFiles, matchScopedFiles, snapshotScopedFiles } from "../scoped-attachments.ts";\n' + source;
   const create = `    async createChild(parent, owningSide, relationship, options) {
         const childAgent = this.registry.agents.get(relationship.agent);
         if (!childAgent)
@@ -54,7 +55,7 @@ export function scopedBootstrapPatch(part, source, replace) {
         const relationship = (config.subagents ?? []).find(r => !r.hidden &&
             (r.as ?? unqualify(r.agent)) === pending.relationship &&
             relationshipEnabled(r, flag => parentData.env[flag] ?? this.instanceEnv(flag)));
-        if (!relationship || relationship.blocking || relationship.immediate || relationship.initAttachmentsProperty || relationship.initAgentNameProperty ||
+        if (!relationship || relationship.blocking || relationship.immediate || relationship.initAgentNameProperty ||
             this.registry.qualify(relationship.agent) !== launch.agent ||
             (relationship.maxInstances !== undefined && parentData.children.filter(c => c.relationship === pending.relationship).length >= relationship.maxInstances))
             return null;
@@ -69,10 +70,16 @@ export function scopedBootstrapPatch(part, source, replace) {
         const parent = { data: parentData, agent: parentAgent, userId: parentData.user_id, threadId: parentData.id };
         const missing = this.missingChildScopedVariables(parent, relationship, childAgent);
         if (JSON.stringify(missing) !== JSON.stringify(pending.missing)) return null;
+        const source = this.store.files(parentData.id);
+        const files = launch.files ?? [];
+        // Never reinterpret the caller's payload, and never swap in whatever
+        // now happens to occupy an authorized source path.
+        if (files.length && (!relationship.initAttachmentsProperty || !matchScopedFiles(source, files))) return null;
         const { record } = this.createChildRecord(parent, pending.side, relationship, launch, values);
+        const attachments = importScopedFiles(source, this.store.files(record.id), files);
         this.store.saveQueue(record.id, [{
             kind: 'message', id: newId(), role: 'user', side: 'a', content: launch.content,
-            attachments: [], silent: false, createdAt: nowUs(),
+            attachments, silent: false, createdAt: nowUs(),
             metadata: { subagent_id: record.id, forwarded_from: parentData.id },
         }]);
         return record.id;
@@ -86,10 +93,19 @@ export function scopedBootstrapPatch(part, source, replace) {
                 const content = relationship.initUserMessageProperty
                     ? asText(validated.value[relationship.initUserMessageProperty])
                     : typeof args.message === 'string' ? args.message : '';
-                const launch = modelCall && content && !relationship.blocking && !relationship.immediate &&
-                    !relationship.initAttachmentsProperty && !relationship.initAgentNameProperty && !declaredAttachments.length
-                    ? { name: instanceName, args: validated.value, content,
-                        agent: this.runtime.registry.qualify(relationship.agent) } : undefined;
+                let launch;
+                if (modelCall && !relationship.blocking && !relationship.immediate && !relationship.initAgentNameProperty) {
+                    const pathField = relationship.initAttachmentsProperty;
+                    try {
+                        const files = snapshotScopedFiles(this.thread.files, pathField && Object.hasOwn(validated.value, pathField)
+                            ? validated.value[pathField] : undefined);
+                        if (content || files.length)
+                            launch = { name: instanceName, args: validated.value, content, files,
+                                agent: this.runtime.registry.qualify(relationship.agent) };
+                    } catch {
+                        return { status: 'error', error: 'Invalid deferred child attachments' };
+                    }
+                }
                 const requestId = this.thread.store.requestScopedBootstrap(
                     this.thread.threadId, this.thread.data.agent_id, side, label, missing, launch);
                 if (!requestId)

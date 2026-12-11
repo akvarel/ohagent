@@ -424,14 +424,16 @@ covers exact parent and tenant authorization, expiry, deletion, and normal
 creation with configured scoped values excluded from built-in prompt rendering.
 
 The fixture also supports `POST` for direct, nonblocking model-originated
-creation of a prompt-backed child with original mapped input and without file
-or display-name mapping, immediate descendants or after-create hooks. It
+creation of a prompt-backed child with original mapped text and/or
+thread-local attachment paths, without display-name mapping, immediate
+descendants or after-create hooks. It
 keeps the original validated payload encrypted while pending. Only the exact
 parent owner can submit a strict `{values: {...}}` object with the requested
 names, never replacement arguments. The runtime rechecks current authority,
 relationship, capacity and missing scope after parsing. One SQLite transaction
-creates the child with encrypted runtime-only values, inserts the original
-initial queue entry, and consumes the request, clearing the deferred payload.
+creates the child with encrypted runtime-only values, copies selected files
+to child-local paths, inserts the original initial queue entry, and consumes
+the request, clearing the deferred payload.
 A recovery alarm is armed before commit. The `202` response identifies the
 accepted child, not a finished session; read the same receipt by GET if the
 response is lost. A repeated POST returns conflict and cannot change values
@@ -439,11 +441,21 @@ or create another child. Workerd covers concurrent submissions, rollback at
 queue write, restart after commit and before dispatch, and absence of the
 synthetic submitted values in plaintext SQLite and built-in child rendering.
 
-Older discovery-only requests cannot submit. Unsupported blocking, mapped-file,
-handler, immediate and creation-hook flows fail closed; this is not full
-scoped-variable graph coverage or proof of exactly-once external effects.
-Transitive child-graph discovery, handler/tool declarations and immediate
-bootstrap edge cases remain open.
+For mapped attachments, the runtime binds the original ordered paths plus a
+fingerprint of stored metadata and file bytes inside the encrypted pending
+payload. The same parent-local objects are rechecked synchronously in the
+acceptance transaction before copying; replaced or missing files fail closed,
+and a queue write failure rolls back the copies and receipt. Limits for
+this path are eight references and 4 MiB total. Workerd recovers the exact
+committed child-local paths and bytes after restart and verifies file-only
+input, cross-thread isolation, rejection of foreign paths, URLs and inline
+content, and rejection of substituted paths at POST.
+
+Older discovery-only requests cannot submit. Unsupported blocking, handler,
+immediate and creation-hook flows fail closed; this is not full scoped-variable
+graph coverage or proof of exactly-once external effects. Other attachment
+representations, display-name mapping, transitive child-graph discovery,
+handler/tool declarations and immediate bootstrap edge cases remain open.
 
 Client-managed threads can also be deleted recursively. SQLite first fences
 the entire descendant set against new work and late writes. The runtime
@@ -586,7 +598,7 @@ delivery.
 | --- | --- |
 | [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. Remaining: broader package layouts and cross-runtime artifact coverage. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
-| Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with files, hooks or blocking and transitive scoped discovery (direct GET/POST covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Test queued prompt, queued handoff, lifecycle tools, and other tool paths. |
+| Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment and display-name mapping, and transitive scoped discovery (direct GET/POST with local paths covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Test queued prompt, queued handoff, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Remaining: full isolation, broader diagnostics, other clone types and failures, and heap exhaustion during bridge/setup/serialization. Verify behavior within Cloudflare's account CPU and memory limits. |
