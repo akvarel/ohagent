@@ -14,7 +14,7 @@ export const transferParent = defineAgent({ name: "transfer_parent", description
     { agent: "transfer_child", as: "transfer_blocking", maxInstances: 1, blocking: true, parentCommunication: "explicit",
       initAttachmentsProperty: "files" },
     { agent: "transfer_child", as: "transfer_blocking_mapped", maxInstances: 1, blocking: true, parentCommunication: "explicit",
-      initUserMessageProperty: "task", initAttachmentsProperty: "files" }] }, sideB: { human: true } });
+      initUserMessageProperty: "task", initAttachmentsProperty: "files", initAgentNameProperty: "display" }] }, sideB: { human: true } });
 export const transferChild = defineAgent({ name: "transfer_child", description: "Synthetic attachment recipient",
   sideA: { prompt: "transfer_prompt", maxSteps: 2,
     sessionStop: { name: "transfer_complete", messageProperty: "summary", attachmentsProperty: "files" },
@@ -89,7 +89,7 @@ export const transferSender = defineHandler({ description: "Send initial and lat
       : continuation === "missing" ? [sourcePath, "/not-present.bin"] : [sourcePath];
     const call = await state.invokeTool("subagent_create", {
       agent: "transfer_blocking_mapped", name: "Do not replace spawn metadata",
-      arguments: { task, files, note: "transfer-continuation-new" },
+      arguments: { task, files, note: "transfer-continuation-new", ...(continuation === "next" && { display: "Attempted rename" }) },
     });
     state.execution?.abortSignal.throwIfAborted();
     await state.injectMessage({ role: "assistant", content: `transfer-continuation:${call.status}:${call.result ?? call.error}` });
@@ -121,7 +121,8 @@ export const transferSender = defineHandler({ description: "Send initial and lat
         : mappedBlocking ? "transfer_blocking_mapped" : blocking ? "transfer_blocking"
           : explicit ? "transfer_explicit" : "transfer",
       name: "Attachment fixture",
-      arguments: { ...(attachmentsOnly ? {} : { task }), files: initMissing ? [sourcePath, "/not-present.bin"] : [sourcePath] },
+      arguments: { ...(attachmentsOnly ? {} : { task }), ...(mappedBlocking && { display: "Mapped attachment fixture" }),
+        files: initMissing ? [sourcePath, "/not-present.bin"] : [sourcePath] },
     })
       : await state.invokeTool("subagent_message", { agent: "transfer",
         message: failingQueue ? "transfer-queue-rollback"

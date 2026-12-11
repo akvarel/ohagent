@@ -8,6 +8,7 @@ import type { ScopedFileBinding } from "./scoped-attachments";
 export type DeferredScopedLaunch = {
   agent: string;
   name: string;
+  nameProperty?: string;
   args: Record<string, unknown>;
   content: string;
   files?: ScopedFileBinding[];
@@ -121,7 +122,7 @@ export class SqliteThreadStore {
       return { status: "accepted", childThreadId, parent: row } as const;
     });
   }
-  create(input: CreateThreadInput): ThreadRecord {
+  create(input: CreateThreadInput & { mappedDisplayName?: boolean }): ThreadRecord {
     if (input.parentId && this.deletionRoot(input.parentId)) throw Error("Parent thread is being deleted");
     const record: ThreadRecord = {
       id: crypto.randomUUID(), agent_id: input.agentId, user_id: input.userId ?? null,
@@ -132,7 +133,12 @@ export class SqliteThreadStore {
       owning_side: input.owningSide ?? null, relationship: input.relationship ?? null,
       thread_name: input.threadName ?? null, blocking: input.blocking ?? false,
     };
-    this.save(record);
+    if (input.mappedDisplayName && record.thread_name) {
+      this.storage.transactionSync(() => {
+        this.save(record);
+        this.put(record.id, "tags", ["name:" + record.thread_name]);
+      });
+    } else this.save(record);
     return record;
   }
   #seal(aad: unknown, value: string) {

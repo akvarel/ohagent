@@ -26,6 +26,8 @@ export const scopedParent = defineAgent({ name: "scoped_bootstrap_parent", descr
       parentCommunication: "explicit", initUserMessageProperty: "task" },
     { agent: "scoped_bootstrap_child", as: "file_worker", scopedEnv: ["FIXTURE_SCOPED_Z", "FIXTURE_SCOPED_A"],
       parentCommunication: "explicit", initUserMessageProperty: "task", initAttachmentsProperty: "files" },
+    { agent: "scoped_bootstrap_child", as: "named_worker", scopedEnv: ["FIXTURE_SCOPED_Z", "FIXTURE_SCOPED_A"],
+      parentCommunication: "explicit", initUserMessageProperty: "task", initAttachmentsProperty: "files", initAgentNameProperty: "display" },
     { agent: "scoped_bootstrap_child", as: "waiting_worker", scopedEnv: ["FIXTURE_SCOPED_Z", "FIXTURE_SCOPED_A"],
       blocking: true, parentCommunication: "explicit", initUserMessageProperty: "task" },
   ] }, sideB: { human: true } });
@@ -35,7 +37,9 @@ export const scopedParentPrompt = definePrompt({ name: "scoped_bootstrap_parent_
   prompt: "fixture scoped request", model: "scoped_bootstrap_model", includeChat: true });
 export const scopedChildPrompt = definePrompt({ name: "scoped_bootstrap_child_prompt", toolDescription: "Check scoped inputs",
   prompt: "fixture scoped child {{env.FIXTURE_SCOPED_A}} {{env.FIXTURE_SCOPED_DEFAULT}}",
-  model: "scoped_bootstrap_model", includeChat: true, requiredSchema: z.object({ task: z.string().min(1).optional(), files: z.array(z.unknown()).optional() })
+  model: "scoped_bootstrap_model", includeChat: true, requiredSchema: z.object({
+    task: z.string().min(1).optional(), files: z.array(z.unknown()).optional(), display: z.union([z.string(), z.number()]).optional(),
+  })
     .refine(args => Boolean(args.task || args.files?.length), { path: ["task"] }),
   variables: [
     { name: "FIXTURE_SCOPED_Z", type: "secret", description: "Required synthetic value", required: true, scoped: true },
@@ -51,16 +55,19 @@ export const scopedModel = defineModel({ name: "scoped_bootstrap_model", model: 
     if (req.messages[0]?.content === "fixture scoped request") {
       if (last?.role !== "tool") {
         const input = typeof last?.content === "string" ? last.content : "";
-        const withFiles = input.startsWith("files");
+        const withFiles = input.startsWith("files") || input === "named-files-rollback";
         const selected = input === "files-foreign" ? [first, remote] : input === "files-url" ? ["https://synthetic.invalid/"]
           : input === "files-inline" ? [{ data: "AA==", name: "inline.bin", mimeType: "application/octet-stream" }]
           : input === "files-over-limit" ? Array(9).fill(first) : [first, second];
-        const task = input === "rollback" || input === "files-rollback" ? "scoped-task-rollback-fixture" : "scoped-task-original";
-        const args = { ...(input !== "files-only" && { task }), ...(withFiles && { files: selected }) };
+        const task = input === "rollback" || input.endsWith("files-rollback") ? "scoped-task-rollback-fixture" : "scoped-task-original";
+        const named = input.startsWith("named");
+        const display = input === "named-blank-map" ? "   " : input === "named-number-map" ? 9
+          : input === "named-missing-map" ? undefined : "  Сверка · Riga  ";
+        const args = { ...(named && display !== undefined && { display }), ...(input !== "files-only" && { task }), ...(withFiles && { files: selected }) };
         return { finishReason: "tool_calls", usage, content: null, toolCalls: [{
           id: "fixture-create-scoped", name: "subagent_create", arguments: {
-            agent: input === "blocking" ? "waiting_worker" : withFiles ? "file_worker" : "worker",
-            name: "Fixture scoped worker", arguments: input === "missing-arguments" ? {} : args },
+            agent: input === "blocking" ? "waiting_worker" : named ? "named_worker" : withFiles ? "file_worker" : "worker",
+            name: input === "named-missing-name" ? "   " : "Fixture scoped worker", arguments: input === "missing-arguments" ? {} : args },
         }] };
       }
       return { finishReason: "stop", usage, content: "fixture scoped parent finished" };

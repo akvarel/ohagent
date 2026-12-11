@@ -41,7 +41,16 @@ export function scopedBootstrapPatch(part, source, replace) {
     create.replace("async createChild(parent, owningSide, relationship, options)",
         "createChildRecord(parent, owningSide, relationship, options, values)") + `
         const { env, scoped } = this.childEnvironment(parent, relationship, childAgent);
-        if (values) Object.assign(env, values);`);
+        if (values) Object.assign(env, values);
+        // Only a validated, explicitly mapped creation argument is a display
+        // override. Neither thread env nor a later continuation can name it.
+        const property = relationship.initAgentNameProperty;
+        const mapped = property && Object.hasOwn(options.args, property) ? options.args[property] : undefined;
+        const displayName = typeof mapped === 'string' ? mapped.trim() : '';`);
+  source = replace(source, "            threadName: options.name,\n            blocking: !!relationship.blocking,",
+    "            threadName: displayName || options.name,\n            mappedDisplayName: Boolean(displayName),\n            blocking: !!relationship.blocking,");
+  source = replace(source, "            threadName: options.name,\n            initialArguments: options.args,",
+    "            threadName: record.thread_name,\n            initialArguments: options.args,");
   source = replace(source, `        parent.data.children.push(entry);
         parent.save();
         this.notify({ type: 'subagent', threadId: parent.threadId, reference: entry.reference, relationship: entry.relationship, name: entry.name, status: entry.status });`, `        parent.data.children.push(entry);
@@ -55,7 +64,8 @@ export function scopedBootstrapPatch(part, source, replace) {
         const relationship = (config.subagents ?? []).find(r => !r.hidden &&
             (r.as ?? unqualify(r.agent)) === pending.relationship &&
             relationshipEnabled(r, flag => parentData.env[flag] ?? this.instanceEnv(flag)));
-        if (!relationship || relationship.blocking || relationship.immediate || relationship.initAgentNameProperty ||
+        if (!relationship || relationship.blocking || relationship.immediate ||
+            relationship.initAgentNameProperty !== launch.nameProperty ||
             this.registry.qualify(relationship.agent) !== launch.agent ||
             (relationship.maxInstances !== undefined && parentData.children.filter(c => c.relationship === pending.relationship).length >= relationship.maxInstances))
             return null;
@@ -94,13 +104,14 @@ export function scopedBootstrapPatch(part, source, replace) {
                     ? asText(validated.value[relationship.initUserMessageProperty])
                     : typeof args.message === 'string' ? args.message : '';
                 let launch;
-                if (modelCall && !relationship.blocking && !relationship.immediate && !relationship.initAgentNameProperty) {
+                if (modelCall && !relationship.blocking && !relationship.immediate) {
                     const pathField = relationship.initAttachmentsProperty;
                     try {
                         const files = snapshotScopedFiles(this.thread.files, pathField && Object.hasOwn(validated.value, pathField)
                             ? validated.value[pathField] : undefined);
                         if (content || files.length)
-                            launch = { name: instanceName, args: validated.value, content, files,
+                            launch = { name: instanceName, nameProperty: relationship.initAgentNameProperty,
+                                args: validated.value, content, files,
                                 agent: this.runtime.registry.qualify(relationship.agent) };
                     } catch {
                         return { status: 'error', error: 'Invalid deferred child attachments' };
@@ -116,6 +127,7 @@ export function scopedBootstrapPatch(part, source, replace) {
             let created;
             try {
                 created = await this.runtime.createChild`);
+  source = replace(source, 'Started ${instanceName} (', 'Started ${created.entry.threadName} (');
   // The tool message is the existing durable client surface. Project only
   // a bound ID minted by this lifecycle call, never arbitrary hook error_data.
   source = replace(source, "        if (this.userAborted) return;\n        result = await this.applyToolHook('before_store_tool_result'", `        if (this.userAborted) return;

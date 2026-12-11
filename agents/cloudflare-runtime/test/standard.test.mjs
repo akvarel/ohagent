@@ -705,8 +705,10 @@ test("blocking child continuation keeps identity and commits only complete input
   const initial = await turn(parent, "transfer-init-blocking-mapped", hasText("transfer-dispatch:success"));
   const [entry] = initial.children;
   assert.equal(entry.relationship, "transfer_blocking_mapped");
-  assert.equal(entry.threadName, "Attachment fixture");
-  assert.deepEqual(entry.initialArguments, { task: "transfer-success", files: ["/transfer.bin"] });
+  assert.equal(entry.threadName, "Mapped attachment fixture");
+  assert.deepEqual(entry.initialArguments, {
+    task: "transfer-success", files: ["/transfer.bin"], display: "Mapped attachment fixture",
+  });
   const child = { ...parent, thread: entry.reference };
   const childBefore = (await post("/threads/status", child)).body;
   const before = childBefore.messages.filter(m => m.role === "user");
@@ -2744,7 +2746,7 @@ test("scoped bootstrap completion commits one child using its original invocatio
 test("scoped bootstrap rolls back failed acceptance and workerd starts its committed input after restart", { timeout: 14000 }, async () => {
   const root = await scopedBootstrapParent();
   await seedScopedAttachments(root);
-  const result = await scopedBootstrapTurn(root, "files-rollback");
+  const result = await scopedBootstrapTurn(root, "named-files-rollback");
   const { requestId } = result.metadata.error_data;
   const path = "/threads/" + root + "/variables/" + requestId;
   const values = { FIXTURE_SCOPED_A: "recovery-fixture-a", FIXTURE_SCOPED_Z: "recovery-fixture-z" };
@@ -2757,14 +2759,20 @@ test("scoped bootstrap rolls back failed acceptance and workerd starts its commi
   const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
   const fileCounts = async () => Promise.all(["sa_files", "sa_file_parts"].map(async table =>
     (await db.exec("SELECT count(*) AS n FROM " + table))[0].n));
+  const metadataCounts = async () => (await db.exec(
+    "SELECT kind,count(*) AS n FROM sa_documents WHERE kind IN ('thread','tags') GROUP BY kind ORDER BY kind"
+  )).map(({ kind, n }) => [kind, n]);
   const baseline = await fileCounts();
+  const baselineMetadata = await metadataCounts();
   assert.equal((await submit()).status, 500);
   assert.deepEqual(await fileCounts(), baseline, "rolled-back copies leave neither records nor file chunks");
+  assert.deepEqual(await metadataCounts(), baselineMetadata, "rolled-back creation leaves no child or tag");
   assert.deepEqual((await managed(path)).body, { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] });
   assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
   const accepted = await submit();
   assert.equal(accepted.status, 202, JSON.stringify(accepted));
   const child = accepted.body.childThreadId;
+  assert.deepEqual((await managed("/threads/" + child)).body.thread.tags, ["name:Сверка · Riga"]);
   assert.equal((await managed("/threads/" + child + "/messages")).body.total, 0);
   const queued = (await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", child))
     .flatMap(row => JSON.parse(row.payload));
@@ -2794,6 +2802,8 @@ test("scoped bootstrap rolls back failed acceptance and workerd starts its commi
   assert.deepEqual(await scopedBytes(child, attachments[1].path), [7, 0, 2]);
   assert.equal((await scopedFile(root, attachments[0].path)).status, 404);
   assert.equal((await scopedFile(child, "/scoped-fixture/first.bin")).status, 404);
+  assert.deepEqual((await managed("/threads/" + child)).body.thread.tags, ["name:Сверка · Riga"]);
+  assert.equal((await managed("/threads/" + root + "/test/immediate-object")).body.children[0].name, "Сверка · Riga");
   assert.deepEqual((await managed(path)).body, { missing: [], childThreadId: child });
   assert.equal((await submit()).status, 409);
 });
@@ -2889,4 +2899,61 @@ test("scoped bootstrap dispatches attachment-only original input and refuses rep
   assert.equal(input.content, "");
   assert.deepEqual(await scopedBytes(child, input.attachments[0].path), [17, 0, 254]);
   assert.deepEqual(await scopedBytes(child, input.attachments[1].path), [7, 0, 2]);
+});
+
+test("mapped child display names are distinct from explicit fallback and appear on the thread client", async () => {
+  const values = { FIXTURE_SCOPED_A: "display-fixture-a", FIXTURE_SCOPED_Z: "display-fixture-z" };
+  for (const [command, label, tags] of [
+    ["named", "Сверка · Riga", ["name:Сверка · Riga"]],
+    ["named-blank-map", "Fixture scoped worker", []],
+    ["named-number-map", "Fixture scoped worker", []],
+    ["named-missing-map", "Fixture scoped worker", []],
+  ]) {
+    const root = await scopedBootstrapParent(values);
+    const result = await scopedBootstrapTurn(root, command);
+    assert.equal(result.tool_status, "success", JSON.stringify(result));
+    assert(result.content.startsWith("Started " + label + " (named_worker)."));
+    const [entry] = (await managed("/threads/" + root + "/test/immediate-object")).body.children;
+    assert.equal(entry.name, label);
+    if (command === "named") assert.deepEqual(entry.arguments, { task: "scoped-task-original", display: "  Сверка · Riga  " });
+    const childPath = "/threads/" + entry.id;
+    assert.deepEqual((await managed(childPath)).body.thread.tags, tags);
+    const listed = (await managed("/threads?agent_id=" + encodeURIComponent("ohagent-standard-fixture/scoped_bootstrap_child") + "&limit=300")).body.threads;
+    assert.deepEqual(listed.find(row => row.id === entry.id)?.tags, tags);
+    if (command === "named") {
+      const updated = await managed(childPath, "fixture-owner", "PATCH", { tags: ["operator-tag"] });
+      assert.equal(updated.status, 200);
+      assert.deepEqual((await managed(childPath)).body.thread.tags, ["operator-tag"]);
+    }
+  }
+  const root = await scopedBootstrapParent();
+  const invalid = await scopedBootstrapTurn(root, "named-missing-name");
+  assert.match(invalid.content, /requires a non-empty name/);
+  assert.equal(invalid.metadata.error_data, undefined);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children, []);
+});
+
+test("scoped bootstrap preserves the mapped display name across acceptance and workerd restart", async () => {
+  const root = await scopedBootstrapParent();
+  const result = await scopedBootstrapTurn(root, "named");
+  const path = "/threads/" + root + "/variables/" + result.metadata.error_data.requestId;
+  const missing = { missing: ["FIXTURE_SCOPED_A", "FIXTURE_SCOPED_Z"] };
+  assert.deepEqual(await managed(path), { status: 200, body: missing });
+  const values = { FIXTURE_SCOPED_A: "display-bootstrap-a", FIXTURE_SCOPED_Z: "display-bootstrap-z" };
+  assert.equal((await managed(path, "fixture-owner", "POST", { values, name: "substituted" })).status, 400);
+  const accepted = await managed(path, "fixture-owner", "POST", { values });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const child = accepted.body.childThreadId;
+  assert.match(child, /^[0-9a-f-]{36}$/);
+  const completed = t => t.id === child && t.status === "idle" && t.last_message_preview === "fixture scoped child verified";
+  await waitManaged(completed);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await managed(path), { status: 200, body: { missing: [], childThreadId: child } });
+  assert.deepEqual((await managed("/threads/" + child)).body.thread.tags, ["name:Сверка · Riga"]);
+  assert.deepEqual((await managed("/threads/" + root + "/test/immediate-object")).body.children.map(e =>
+    [e.id, e.relationship, e.name, e.arguments]),
+    [[child, "named_worker", "Сверка · Riga", { task: "scoped-task-original", display: "  Сверка · Riga  " }]]);
+  const rows = await waitManaged(completed);
+  assert.deepEqual(rows.tags, ["name:Сверка · Riga"]);
 });
