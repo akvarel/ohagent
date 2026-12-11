@@ -10,7 +10,7 @@ import { providerHistoryPatch } from "./provider-history-patch.mjs";
 import { immediateBootstrapPatch } from "./immediate-bootstrap-patch.mjs";
 import { sandboxDiagnosticPatch } from "./sandbox-diagnostic-patch.mjs";
 import { sandboxBindingsPatch } from "./sandbox-bindings-patch.mjs";
-import { sandboxInputPatch } from "./sandbox-input-patch.mjs";
+import { sandboxTransferPatch } from "./sandbox-transfer-patch.mjs";
 import { queuedClaimPatch } from "./queued-claim-patch.mjs";
 import { stopPatch, stopDeclarations } from "./stop-patch.mjs";
 import { streamPatch, streamDeclarations } from "./stream-patch.mjs";
@@ -335,7 +335,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     } } : options.globals ?? {};`);
       source = sandboxDiagnosticPatch(source, replace);
       source = sandboxBindingsPatch(source, replace);
-      source = sandboxInputPatch(source, replace);
+      source = sandboxTransferPatch(source, replace);
       source = 'import { readCodeOptions } from "../code-options.ts";\n' + source;
       source = replace(source, "    const filename = options.filename ?? DEFAULT_FILENAME;\n", "");
       source = replace(source, "    // §14.6: types are erased before evaluation, never checked.", `    try {

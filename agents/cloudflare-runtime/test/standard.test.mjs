@@ -472,6 +472,35 @@ test("QuickJS enforces guest heap budgets while importing input values in worker
   assert.equal((await run("args", "high")).result, 512 * 1024 + 7);
 });
 
+test("QuickJS separates export serialization heap exhaustion from clone errors in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async (path, budget) => {
+    const { status, body } = await endpoint(id, "/test/code/memory-output-" + path + "-" + budget,
+      { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ path, budget, body }));
+    assert.equal(body.running, false, path);
+    assert.equal(body.constructed, 1, path);
+    return body;
+  };
+  for (const path of ["value", "sync", "async"]) {
+    const healthy = await run(path, "high");
+    assert.equal(healthy.status, "success", JSON.stringify({ path, healthy }));
+    assert.equal(healthy.hasResult, true, path);
+    assert.deepEqual(healthy.clone, [32 * 1024, 7, 7], path);
+    const limited = await run(path, "low");
+    assert.equal(limited.status, "memory", JSON.stringify({ path, limited }));
+    assert.equal(limited.error.name, "InternalError", path);
+    assert.match(limited.error.message, /limit 262144 bytes$/, path);
+    assert.equal(limited.hasResult, false, path);
+    assert.equal(limited.clone, null, path);
+  }
+  const invalid = await run("unsupported", "low");
+  assert.equal(invalid.status, "error", JSON.stringify(invalid));
+  assert.equal(invalid.error.name, "SerializationError");
+  assert.equal(invalid.hasResult, false);
+  assert.deepEqual((await run("async", "high")).clone, [32 * 1024, 7, 7]);
+});
+
 test("QuickJS cancels a yielded guest and ignores late host completion in workerd", async () => {
   const id = await make("handler_probe");
   const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });

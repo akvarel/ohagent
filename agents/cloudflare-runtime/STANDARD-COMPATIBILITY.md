@@ -222,13 +222,20 @@ returns `memory` under 256 KiB from entry, synchronous export and asynchronous
 export evaluation. Budgets too small for the fixed VM bootstrap settle as
 `memory` before running guest code. Invalid negative, fractional or non-finite
 limits return a range error instead of reaching QuickJS; a fresh run on the
-same thread still succeeds after failures. The same cap applies when input values enter the guest. The
-workerd fixture transfers globals, bare import values, and multiple export
+same thread still succeeds after failures.
+
+The same cap applies when input values enter the guest. The workerd fixture transfers globals, bare import values, and multiple export
 arguments at 2 MiB, and checks that 256 KiB produces a structured `memory`
 result before the entry or callable export starts, as applicable. A typed
 array also tests exhaustion while decoding an input whose transport string
-fits. A non-transferable argument instead produces `SerializationError`;
-a later run on the same thread succeeds. These are guest-heap limits, not
+fits. A non-transferable argument instead produces `SerializationError`.
+
+The configured export path also accounts for the guest heap used to encode
+its final value. A 32K-element typed array is constructed at both budgets,
+including after an await. It crosses intact under 2 MiB. Under 256 KiB its
+encoding settles as `memory` with the effective limit and no partial result.
+A class instance remains a `SerializationError`, and the same thread can
+start a healthy run after either error. These are guest-heap limits, not
 limits on Worker memory or host-side encoding. The result does not report
 peak heap usage.
 
@@ -638,7 +645,7 @@ delivery.
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and transitive scoped discovery (direct GET/POST with local paths covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Test queued prompt, queued handoff, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, expiry/depth coverage, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
-| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented inline and host-to-guest input heap cases pass. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during bridge calls/results, export serialization, and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
+| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding heap cases pass. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 
 The UserState and related user endpoints are currently described as a draft

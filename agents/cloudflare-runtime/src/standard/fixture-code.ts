@@ -167,6 +167,28 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     const outcome = await run;
     return Response.json({ ...outcome, started, running: run.running });
   }
+  if (scenario.startsWith("memory-output-")) {
+    const [, , path, budget] = scenario.split("-");
+    const memoryLimitBytes = budget === "high" ? 2 * 1024 * 1024 : 256 * 1024;
+    let constructed = 0;
+    const markReady = () => { constructed++; };
+    const prepareValue = "const value = new Uint16Array(32 * 1024); value.fill(7); markReady();";
+    const source = path === "value"
+      ? prepareValue + "export default value;"
+      : path === "sync"
+      ? "export default () => {" + prepareValue + "return value;};"
+      : path === "async"
+      ? "export default async () => { await Promise.resolve();" + prepareValue + "return value;};"
+      : path === "unsupported"
+      ? "export default () => { class LocalClass {} const value = new LocalClass(); markReady(); return value; };"
+      : null;
+    if (source === null) return Response.json(null, { status: 404 });
+    const run = state.runCode(source, { language: "javascript", memoryLimitBytes, globals: { markReady } });
+    const outcome = await run;
+    const { result, ...meta } = outcome;
+    const clone = result instanceof Uint16Array ? [result.length, result[0], result.at(-1)] : null;
+    return Response.json({ ...meta, clone, hasResult: Object.hasOwn(outcome, "result"), constructed, running: run.running });
+  }
   if (scenario.startsWith("option-")) {
     const key = scenario.slice("option-".length) as keyof typeof optionCases;
     if (!Object.hasOwn(optionCases, key)) return Response.json(null, { status: 404 });
