@@ -181,10 +181,26 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         throw error;
     }));`, `    const deferred = context.newPromise();`);
       source = replace(source, "    pending.add(deferred);", `    pending.add(deferred);
-    const open = () => context.alive && pending.has(deferred) && deferred.alive;
+    const open = () => context.alive && pending.has(deferred) && deferred.alive && !bridgeHeapFailures.has(context);
     const reject = (error) => {
-        if (open())
-            context.newError(error instanceof Error ? error.message : String(error)).consume(deferred.reject);
+        if (!open())
+            return;
+        // A failed native transfer is terminal for this execution. Do not
+        // allocate a new guest error or let a catch block hide the heap limit.
+        if (error instanceof GuestHeapLimitError) {
+            bridgeHeapFailures.add(context);
+            guestWaiters.get(context)?.();
+            return;
+        }
+        try {
+            checkedInputHandle(context, context.newError(error instanceof Error ? error.message : String(error))).consume(deferred.reject);
+        }
+        catch (failure) {
+            if (!(failure instanceof GuestHeapLimitError))
+                throw failure;
+            bridgeHeapFailures.add(context);
+            guestWaiters.get(context)?.();
+        }
     };
     void result.then((value) => {
         if (!open())
@@ -199,7 +215,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       // When no guest jobs are queued, only host bridge completion or an
       // explicit cancellation can resume the VM. Do not poll or time it out.
       source = replace(source, "const bridgedPromises = new WeakMap();",
-        "const bridgedPromises = new WeakMap();\nconst guestWaiters = new WeakMap();");
+        "const bridgedPromises = new WeakMap();\nconst guestWaiters = new WeakMap();\nconst bridgeHeapFailures = new WeakSet();");
       source = replace(source, "    void deferred.settled.then(() => {\n", `    void deferred.settled.then(() => {
         guestWaiters.get(context)?.();
 `);
@@ -208,8 +224,12 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       if (settled < 0 || next < 0) throw Error("Unexpected sandbox settlement boundary");
       source = source.slice(0, settled) + `const settle = async (context, runtime, handle, termination) => {
     const stopped = () => ({ terminated: termination.reason ?? TERMINATED_BY_CALLER });
+    const heapFailed = () => bridgeHeapFailures.has(context);
+    const heapFailure = () => ({ error: { name: 'InternalError', message: OUT_OF_MEMORY } });
     if (termination.requested)
         return stopped();
+    if (heapFailed())
+        return heapFailure();
     const settled = context.resolvePromise(handle);
     let done = false;
     const wake = () => guestWaiters.get(context)?.();
@@ -217,7 +237,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     void settled.then(markDone, markDone);
     termination.notify = wake;
     try {
-        while (!done && !termination.requested) {
+        while (!done && !termination.requested && !heapFailed()) {
             const jobs = runtime.executePendingJobs(JOBS_PER_BATCH);
             if (jobs.error) {
                 const error = context.dump(jobs.error);
@@ -227,7 +247,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
             // Let already queued bridge completions and the result observer
             // run before deciding whether to drive more guest jobs or park.
             await Promise.resolve();
-            if (done || termination.requested)
+            if (done || termination.requested || heapFailed())
                 break;
             if (runtime.hasPendingJob()) {
                 // A real host turn gives timers and cancellation a chance to
@@ -240,11 +260,11 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
             }
         }
         if (!done)
-            return stopped();
+            return termination.requested ? stopped() : heapFailure();
         const result = await settled;
-        if (termination.requested) {
+        if (termination.requested || heapFailed()) {
             (result.error ?? result.value).dispose();
-            return stopped();
+            return termination.requested ? stopped() : heapFailure();
         }
         if (result.error) {
             const error = context.dump(result.error);

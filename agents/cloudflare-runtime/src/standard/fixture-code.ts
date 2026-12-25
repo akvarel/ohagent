@@ -262,6 +262,39 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     await hostPromise;
     return Response.json(outcome);
   }
+  if (scenario.startsWith("bridge-heap-")) {
+    const mode = scenario.slice("bridge-heap-".length);
+    let enter!: () => void;
+    let release!: (value: string) => void;
+    let reject!: (error: Error) => void;
+    const ready = new Promise<void>(resolve => { enter = resolve; });
+    const waiting = new Promise<string>((resolve, fail) => { release = resolve; reject = fail; });
+    let resumed = 0, caught = 0;
+    const source = mode === "top-level"
+      ? "const value = await loadValue(); markResumed(); export default value.length;"
+      : `
+      export default async () => {
+        try {
+          const value = await loadValue();
+          markResumed();
+          return value.length;
+        } catch (error) {
+          markCaught();
+          return error.message;
+        }
+      };
+    `;
+    const execution = state.runCode(source, { language: "javascript", memoryLimitBytes: mode === "high" ? 2 * 1024 * 1024 : 256 * 1024,
+      globals: { loadValue() { enter(); return waiting; }, markResumed() { resumed++; }, markCaught() { caught++; } } });
+    const parked = await Promise.race([ready.then(() => true), execution.then(() => false)]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (mode === "cancel") execution.terminate("bridge canceled");
+    if (mode === "reject") reject(new Error("ordinary host rejection"));
+    else release("x".repeat(512 * 1024));
+    const outcome = await execution;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return Response.json({ ...outcome, parked, resumed, caught, running: execution.running });
+  }
   if (scenario === "cancel") {
     let entered!: () => void;
     let release!: () => void;

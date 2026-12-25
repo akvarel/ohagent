@@ -501,6 +501,41 @@ test("QuickJS separates export serialization heap exhaustion from clone errors i
   assert.deepEqual((await run("async", "high")).clone, [32 * 1024, 7, 7]);
 });
 
+test("QuickJS settles async bridge heap exhaustion before resuming the guest in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async mode => {
+    const { status, body } = await endpoint(id, "/test/code/bridge-heap-" + mode, { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ mode, body }));
+    assert.equal(body.parked, true, mode);
+    assert.equal(body.running, false, mode);
+    return body;
+  };
+  const high = await run("high");
+  assert.equal(high.status, "success");
+  assert.equal(high.result, 512 * 1024);
+  assert.equal(high.resumed, 1);
+  const low = await run("low");
+  assert.equal(low.status, "memory", JSON.stringify(low));
+  assert.match(low.error.message, /limit 262144 bytes$/);
+  assert.equal(low.resumed, 0);
+  assert.equal(low.caught, 0);
+  assert(!Object.hasOwn(low, "result"));
+  const top = await run("top-level");
+  assert.equal(top.status, "memory", JSON.stringify(top));
+  assert.equal(top.resumed, 0);
+  assert(!Object.hasOwn(top, "result"));
+  const rejected = await run("reject");
+  assert.equal(rejected.status, "success", JSON.stringify(rejected));
+  assert.equal(rejected.result, "ordinary host rejection");
+  assert.equal(rejected.caught, 1);
+  const canceled = await run("cancel");
+  assert.equal(canceled.status, "terminated");
+  assert.equal(canceled.error.message, "bridge canceled");
+  assert.equal(canceled.resumed, 0);
+  assert.equal(canceled.caught, 0);
+  assert.equal((await run("high")).result, 512 * 1024);
+});
+
 test("QuickJS cancels a yielded guest and ignores late host completion in workerd", async () => {
   const id = await make("handler_probe");
   const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
