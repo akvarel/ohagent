@@ -180,6 +180,26 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
             return ABANDONED;
         throw error;
     }));`, `    const deferred = context.newPromise();`);
+      // A native heap failure crossing a synchronous return must not
+      // become a catchable empty host error or a successful guest result.
+      source = replace(source, `    const result = fn(...argHandles.map((arg) => marshalOut(context, codec, arg)));
+    if (!(result instanceof Promise))
+        return marshalIn(context, codec, result);`, `    if (bridgeHeapFailures.has(context))
+        return context.undefined;
+    const result = fn(...argHandles.map((arg) => marshalOut(context, codec, arg)));
+    if (!(result instanceof Promise)) {
+        try {
+            return marshalIn(context, codec, result);
+        }
+        catch (error) {
+            if (!(error instanceof GuestHeapLimitError))
+                throw error;
+            bridgeHeapFailures.add(context);
+            // Do not allocate an additional exception on the exhausted heap.
+            // The outer evaluator owns settlement; further host calls are fenced.
+            return context.undefined;
+        }
+    }`);
       source = replace(source, "    pending.add(deferred);", `    pending.add(deferred);
     const open = () => context.alive && pending.has(deferred) && deferred.alive && !bridgeHeapFailures.has(context);
     const reject = (error) => {
@@ -239,6 +259,10 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     try {
         while (!done && !termination.requested && !heapFailed()) {
             const jobs = runtime.executePendingJobs(JOBS_PER_BATCH);
+            if (heapFailed()) {
+                jobs.error?.dispose();
+                return termination.requested ? stopped() : heapFailure();
+            }
             if (jobs.error) {
                 const error = context.dump(jobs.error);
                 jobs.error.dispose();
@@ -356,6 +380,21 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       source = sandboxDiagnosticPatch(source, replace);
       source = sandboxBindingsPatch(source, replace);
       source = sandboxTransferPatch(source, replace);
+      // Check both synchronous entry and selected export boundaries before
+      // reading the returned handle or interpreting a guest error.
+      source = replace(source, "    const outcome = context.evalCode(prefix + code, entryModule, { type: 'module' });",
+        `    const outcome = context.evalCode(prefix + code, entryModule, { type: 'module' });
+    if (bridgeHeapFailures.has(context)) {
+        (outcome.error ?? outcome.value).dispose();
+        throw new GuestHeapLimitError();
+    }`);
+      source = replace(source, "        if (called.error) {",
+        `        if (bridgeHeapFailures.has(context)) {
+            (called.error ?? called.value).dispose();
+            throw new GuestHeapLimitError();
+        }
+        if (called.error) {`);
+
       source = 'import { readCodeOptions } from "../code-options.ts";\n' + source;
       source = replace(source, "    const filename = options.filename ?? DEFAULT_FILENAME;\n", "");
       source = replace(source, "    // §14.6: types are erased before evaluation, never checked.", `    try {

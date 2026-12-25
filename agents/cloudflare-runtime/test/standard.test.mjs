@@ -501,6 +501,37 @@ test("QuickJS separates export serialization heap exhaustion from clone errors i
   assert.deepEqual((await run("async", "high")).clone, [32 * 1024, 7, 7]);
 });
 
+test("QuickJS settles synchronous bridge-return heap exhaustion in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async mode => {
+    const { status, body } = await endpoint(id, "/test/code/sync-bridge-heap-" + mode, { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ mode, body }));
+    assert.equal(body.loaded, 1, mode);
+    assert.equal(body.running, false, mode);
+    return body;
+  };
+  const high = await run("high");
+  assert.equal(high.status, "success");
+  assert.equal(high.result, 512 * 1024);
+  assert.equal(high.continued, 1);
+  for (const mode of ["low", "top-level", "async-export"]) {
+    const low = await run(mode);
+    assert.equal(low.status, "memory", JSON.stringify({ mode, low }));
+    assert.match(low.error.message, /limit 262144 bytes$/);
+    assert(!Object.hasOwn(low, "result"));
+    assert.equal(low.continued, 0);
+  }
+  const ordinary = await run("throw");
+  assert.equal(ordinary.status, "success");
+  assert.equal(ordinary.result, "ordinary host error");
+  assert.equal(ordinary.continued, 1);
+  const unsupported = await run("unsupported");
+  assert.equal(unsupported.status, "success");
+  assert.equal(typeof unsupported.result, "string");
+  assert.equal(unsupported.continued, 1);
+  assert.equal((await run("high")).result, 512 * 1024);
+});
+
 test("QuickJS settles async bridge heap exhaustion before resuming the guest in workerd", async () => {
   const id = await make("handler_probe");
   const run = async mode => {

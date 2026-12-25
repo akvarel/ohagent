@@ -262,6 +262,29 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     await hostPromise;
     return Response.json(outcome);
   }
+  if (scenario.startsWith("sync-bridge-heap-")) {
+    const mode = scenario.slice("sync-bridge-heap-".length);
+    let loaded = 0, continued = 0;
+    const body = `
+      let value;
+      try { value = loadValue().length; } catch (error) { value = error.message; }
+      markContinued();
+    `;
+    const source = mode === "top-level"
+      ? body + "export default value;"
+      : mode === "async-export"
+        ? "export default async () => {await Promise.resolve();" + body + "return value;}"
+        : "export default () => {" + body + "return value;}";
+    const execution = state.runCode(source, { language: "javascript",
+      memoryLimitBytes: mode === "high" ? 2 * 1024 * 1024 : 256 * 1024,
+      globals: { loadValue() {
+        loaded++;
+        if (mode === "throw") throw new Error("ordinary host error");
+        if (mode === "unsupported") return new (class Unsupported {})();
+        return "x".repeat(512 * 1024);
+      }, markContinued() { continued++; } } });
+    return Response.json({ ...await execution, loaded, continued, running: execution.running });
+  }
   if (scenario.startsWith("bridge-heap-")) {
     const mode = scenario.slice("bridge-heap-".length);
     let enter!: () => void;
