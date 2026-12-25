@@ -186,7 +186,19 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     if (!(result instanceof Promise))
         return marshalIn(context, codec, result);`, `    if (bridgeHeapFailures.has(context))
         return context.undefined;
-    const result = fn(...argHandles.map((arg) => marshalOut(context, codec, arg)));
+    let args;
+    try {
+        args = argHandles.map(arg => marshalOut(context, codec, arg));
+    }
+    catch (error) {
+        if (!(error instanceof GuestHeapLimitError))
+            throw error;
+        // Arguments are borrowed from the native callback. Only the codec
+        // result is ours to release. Never invoke the host with partial args.
+        bridgeHeapFailures.add(context);
+        return context.undefined;
+    }
+    const result = fn(...args);
     if (!(result instanceof Promise)) {
         try {
             return marshalIn(context, codec, result);
@@ -380,6 +392,19 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       source = sandboxDiagnosticPatch(source, replace);
       source = sandboxBindingsPatch(source, replace);
       source = sandboxTransferPatch(source, replace);
+      source = replace(source, `                        logs.push({ level, args: argHandles.map((arg) => marshalOut(context, codec, arg)), timestamp: Date.now() });
+                        return context.undefined;`, `                        if (!bridgeHeapFailures.has(context)) {
+                            try {
+                                logs.push({ level, args: argHandles.map(arg => marshalOut(context, codec, arg)), timestamp: Date.now() });
+                            }
+                            catch (error) {
+                                if (!(error instanceof GuestHeapLimitError))
+                                    throw error;
+                                bridgeHeapFailures.add(context);
+                            }
+                        }
+                        return context.undefined;`);
+
       // Check both synchronous entry and selected export boundaries before
       // reading the returned handle or interpreting a guest error.
       source = replace(source, "    const outcome = context.evalCode(prefix + code, entryModule, { type: 'module' });",

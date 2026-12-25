@@ -501,6 +501,50 @@ test("QuickJS separates export serialization heap exhaustion from clone errors i
   assert.deepEqual((await run("async", "high")).clone, [32 * 1024, 7, 7]);
 });
 
+test("QuickJS settles guest bridge argument encoding heap exhaustion in workerd", async () => {
+  const id = await make("handler_probe");
+  const run = async mode => {
+    const { status, body } = await endpoint(id, "/test/code/bridge-arg-heap-" + mode, { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ mode, body }));
+    assert.equal(body.constructed, 1, mode);
+    assert.equal(body.running, false, mode);
+    return body;
+  };
+  const high = await run("high");
+  assert.equal(high.status, "success");
+  assert.equal(high.result, 42);
+  assert.equal(high.called, 1);
+  assert.equal(high.continued, 1);
+  assert.deepEqual(high.received, [42, 32 * 1024, 7, 7]);
+  for (const mode of ["low", "top-level", "async-export"]) {
+    const low = await run(mode);
+    assert.equal(low.status, "memory", JSON.stringify({ mode, low }));
+    assert.equal(low.error.name, "InternalError");
+    assert.match(low.error.message, /limit 262144 bytes$/);
+    assert(!Object.hasOwn(low, "result"));
+    assert.equal(low.called, 0);
+    assert.equal(low.continued, 0);
+    assert.equal(low.received, null);
+  }
+  const logging = await run("console-high");
+  assert.equal(logging.status, "success");
+  assert.equal(logging.result, 42);
+  assert.deepEqual(logging.captured, [[42, [32 * 1024, 7, 7]], ["after"]]);
+  assert.equal(logging.continued, 1);
+  const logLimited = await run("console-low");
+  assert.equal(logLimited.status, "memory", JSON.stringify(logLimited));
+  assert.match(logLimited.error.message, /limit 262144 bytes$/);
+  assert(!Object.hasOwn(logLimited, "result"));
+  assert.deepEqual(logLimited.captured, []);
+  assert.equal(logLimited.continued, 0);
+  const invalid = await run("unsupported");
+  assert.equal(invalid.status, "success");
+  assert.equal(invalid.result, "caught");
+  assert.equal(invalid.called, 0);
+  assert.equal(invalid.continued, 1);
+  assert.deepEqual((await run("high")).received, [42, 32 * 1024, 7, 7]);
+});
+
 test("QuickJS settles synchronous bridge-return heap exhaustion in workerd", async () => {
   const id = await make("handler_probe");
   const run = async mode => {

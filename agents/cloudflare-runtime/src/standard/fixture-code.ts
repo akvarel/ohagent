@@ -262,6 +262,43 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     await hostPromise;
     return Response.json(outcome);
   }
+  if (scenario.startsWith("bridge-arg-heap-")) {
+    const mode = scenario.slice("bridge-arg-heap-".length);
+    let constructed = 0, called = 0, continued = 0;
+    let received: number[] | null = null;
+    const value = mode === "unsupported"
+      ? "class LocalClass {} const value = new LocalClass();"
+      : "const value = new Uint16Array(32 * 1024); value.fill(7);";
+    const consoleMode = mode.startsWith("console-");
+    const body = value + (consoleMode ? `
+      markReady();
+      let result = 42;
+      try { console.info(42, value); } catch (error) { result = "caught"; }
+      console.info("after");
+      markContinued();
+    ` : `
+      markReady();
+      let result;
+      try { result = consumeValue(42, value); } catch (error) { result = "caught"; }
+      markContinued();
+    `);
+    const source = mode === "top-level"
+      ? body + "export default result;"
+      : mode === "async-export"
+        ? "export default async () => {await Promise.resolve();" + body + "return result;}"
+        : "export default () => {" + body + "return result;}";
+    const run = state.runCode(source, { language: "javascript",
+      memoryLimitBytes: mode.endsWith("high") ? 2 * 1024 * 1024 : 256 * 1024,
+      globals: { markReady() { constructed++; }, markContinued() { continued++; },
+        consumeValue(prefix: number, input: Uint16Array) {
+          called++;
+          received = input instanceof Uint16Array ? [prefix, input.length, input[0]!, input.at(-1)!] : null;
+          return 42;
+        } } });
+    const { logs, ...outcome } = await run;
+    const captured = logs.map(log => log.args.map(arg => arg instanceof Uint16Array ? [arg.length, arg[0], arg.at(-1)] : arg));
+    return Response.json({ ...outcome, captured, constructed, called, continued, received, running: run.running });
+  }
   if (scenario.startsWith("sync-bridge-heap-")) {
     const mode = scenario.slice("sync-bridge-heap-".length);
     let loaded = 0, continued = 0;

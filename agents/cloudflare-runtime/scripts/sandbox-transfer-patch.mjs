@@ -56,11 +56,11 @@ const marshalIn = (context, codec, value) => {
     const json = context.getString(encoded.value);
     encoded.value.dispose();
     return decodeTree(JSON.parse(json));
-};`, `const decodeOutput = (context, encoded, isFinalExport = false) => {
+};`, `const decodeOutput = (context, encoded) => {
     if (encoded.error) {
         const dumped = context.dump(encoded.error);
         encoded.error.dispose();
-        if (isFinalExport && isGuestHeapFailure(dumped))
+        if (isGuestHeapFailure(dumped))
             throw new GuestHeapLimitError();
         throw new SerializationError(dumped?.message ?? 'Could not serialize guest value');
     }
@@ -85,7 +85,7 @@ const marshalOut = (context, codec, handle) =>
         // Release the export value before inspecting an exhausted guest heap.
         value.dispose();
     }
-    return finish('success', { result: decodeOutput(context, encoded, true) });`);
+    return finish('success', { result: decodeOutput(context, encoded) });`);
   source = replace(source, `    try {
         context.unwrapResult(context.evalCode(lines.join('\\n'), identifier, { type: 'module' })).dispose();
     }
