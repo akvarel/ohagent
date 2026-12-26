@@ -57,11 +57,31 @@ const model = defineModel({ name: "scripted", model: "secondary-model", capabili
           else req.signal?.addEventListener("abort", () => resolve(), { once: true });
         });
       }
+      if (input.question === "queued prompt collision") {
+        const { messages } = await state.getMessages({ maxDepth: 0, includeSilent: true });
+        const claim = messages.find(message => message.metadata?.queued_tool && message.tool_calls?.includes("queued prompt collision"));
+        const id = claim?.tool_calls ? JSON.parse(claim.tool_calls)[0].id : null;
+        if (!id) throw Error("Missing durable queue claim");
+        await state.setValue("collision-call-id", id);
+        return { finishReason: "tool_calls", usage, content: null,
+          toolCalls: [{ id, name: "record", arguments: {} }] };
+      }
       if (input.question === "queued prompt next") {
         return { finishReason: "tool_calls", usage, content: null,
           toolCalls: [{ id: "queued-prompt-private-record", name: "record", arguments: {} }] };
       }
       return { finishReason: "stop", usage, content: "secondary:" + input.question };
+    }
+    if (last?.role === "tool" && last.toolCallId && last.toolCallId === await context?.state?.getValue("collision-call-id")) {
+      const state = context!.state!;
+      const calls = (await state.getValue("queued-prompt-observed") as unknown[] | null) ?? [];
+      await state.setValue("queued-prompt-observed", [...calls, { toolResult: last.content, model: req.model, thread: state.threadId }]);
+      await state.injectMessage({ role: "assistant", content: "queued-prompt:collision-result-committed" });
+      await new Promise<void>(resolve => {
+        if (req.signal?.aborted) resolve();
+        else req.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { finishReason: "stop", usage, content: "unexpected resumed collision" };
     }
     if (last?.role === "tool" && last.toolCallId === "queued-prompt-private-record") {
       const state = context?.state;
@@ -131,6 +151,11 @@ export const secondaryFixture: PackedModule = {
       return Response.json({ queued: true });
     }),
     "foreign/queue-fallback.post": async () => defineThreadEndpoint((_req, state) => {
+      state.queueTool("fallback_prompt", { question: "queued prompt fallback" });
+      return Response.json({ queued: true });
+    }),
+    "foreign/queue-collision.post": async () => defineThreadEndpoint((_req, state) => {
+      state.queueTool("probe_prompt", { question: "queued prompt collision" });
       state.queueTool("fallback_prompt", { question: "queued prompt fallback" });
       return Response.json({ queued: true });
     }),

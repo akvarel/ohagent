@@ -1,3 +1,4 @@
+import { toolResultParents } from "./message-lineage";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import type { Message, ScheduledEffect } from "@standardagents/spec";
@@ -182,10 +183,12 @@ export class SqliteThreadStore {
     const remaining = queue.filter(entry => entry.kind !== "message" || entry.id !== messageId);
     if (remaining.length !== queue.length) this.saveQueue(id, remaining);
   }
-  saveMessageDeletion(id: string, messages: Message[], messageId: string) {
+  saveMessageDeletion(id: string, messages: Message[], removed: ReadonlySet<string>) {
     this.storage.transactionSync(() => {
       this.saveMessages(id, messages);
-      this.#ackQueuedMessage(id, messageId);
+      const queue = this.loadQueue(id);
+      const remaining = queue.filter(entry => entry.kind !== "message" || !removed.has(entry.id));
+      if (remaining.length !== queue.length) this.saveQueue(id, remaining);
     });
   }
   beginHandler(id: string, messages: Message[], message: Message) {
@@ -231,7 +234,9 @@ export class SqliteThreadStore {
       id, "queued_tool_in_flight", null);
     if (!claim) return null;
     const draft = messages.find(message => message.id === claim.draftId);
-    const existing = messages.some(message => message.role === "tool" && message.tool_call_id === claim.id);
+    const parents = toolResultParents(messages);
+    const existing = messages.some(message => message.role === "tool" && message.tool_call_id === claim.id &&
+      parents.get(message.id) === claim.draftId);
     // Do not change a durable result, or resurrect an explicitly deleted call.
     const message: Message | null = draft && !existing ? {
       id: crypto.randomUUID(), role: "tool", name: claim.name, tool_call_id: claim.id, tool_status: "error",

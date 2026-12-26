@@ -73,7 +73,7 @@ export const subpromptRouterModel = defineModel({ name: "subprompt_router_model"
     const task = request.messages[0]?.content === "subprompt relay"
       ? { name: "subprompt_vision", question: user, files: "/one.png" } : JSON.parse(String(user));
     return { finishReason: "tool_calls", usage, content: null,
-      toolCalls: [{ id: crypto.randomUUID(), name: task.name,
+      toolCalls: [{ id: String(task.question).startsWith("delete trace ") ? "fixture-reused-id" : crypto.randomUUID(), name: task.name,
         arguments: { question: task.question, ...(task.files === undefined ? {} : { files: task.files }),
           ...(task.discarded === undefined ? {} : { discarded: task.discarded }) } }] };
   }) });

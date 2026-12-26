@@ -1814,6 +1814,60 @@ test("client HTTP deletion cascades from an assistant tool call to its results",
   assert(!after.body.messages.some(m => m.id === ownerMessage.id || m.role === "tool"));
 });
 
+test("message deletion follows nested lineage without deleting unrelated reused tool IDs", async () => {
+  const id = await make("subprompt_probe"), owner = { token: "fixture-owner" };
+  assert.equal((await endpoint(id, "/test/subprompt", { ...owner, method: "POST" })).status, 200);
+  for (const [index, question] of ["delete trace one", "delete trace two"].entries()) {
+    await turn(id, JSON.stringify({ name: "subprompt_relay", question }),
+      s => s.status.state === "idle" && s.messages.filter(m => m.depth === 0 && m.content === "fixture done").length === index + 1);
+  }
+  const read = () => endpoint(id, "/messages?depth=5&includeSilent=true", owner);
+  const initial = (await read()).body.messages;
+  const roots = initial.filter(m => m.depth === 0 && m.tool_calls?.includes("fixture-reused-id"));
+  const nested = roots.map(root => initial.find(m => m.parent_id === root.id && m.tool_calls?.includes("fixture-reused-id")));
+  assert.equal(roots.length, 2);
+  assert(nested.every(Boolean));
+  const results = initial.filter(m => m.role === "tool" && m.tool_call_id === "fixture-reused-id");
+  assert.equal(results.length, 4);
+  const childRows = initial.filter(m => m.parent_id === nested[0].id);
+  assert.equal(childRows.length, 2);
+  const innerResult = results.find(m => m.depth === 1 && m.parent_id === roots[0].id);
+  assert(innerResult);
+  const remove = (mid, token = owner.token) => endpoint(id, "/messages/" + mid, { token, method: "DELETE" });
+  assert.equal((await remove(nested[0].id, "fixture-visitor")).status, 403);
+  assert.deepEqual((await read()).body.messages, initial);
+  assert.equal((await remove(nested[0].id)).status, 500);
+  assert.deepEqual((await read()).body.messages, initial, "failed deletion leaves all records intact");
+  assert.deepEqual(await remove(nested[0].id), { status: 200, body: { success: true } });
+  const deleted = new Set([nested[0].id, innerResult.id, ...childRows.map(m => m.id)]);
+  const afterNested = initial.filter(m => !deleted.has(m.id));
+  assert.deepEqual((await read()).body.messages, afterNested);
+  assert.equal((await remove(nested[0].id)).status, 404);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual((await read()).body.messages, afterNested);
+  const rootResult = results.find(m => m.depth === 0 && m.content.includes("delete trace one"));
+  assert(rootResult);
+  assert.deepEqual(await remove(roots[0].id), { status: 200, body: { success: true } });
+  const afterRoot = afterNested.filter(m => m.id !== roots[0].id && m.id !== rootResult.id && m.parent_id !== roots[0].id);
+  assert.deepEqual((await read()).body.messages, afterRoot);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual((await read()).body.messages, afterRoot);
+  // A full second root cascade also removes its intact grandchild trace.
+  const secondRootResult = results.find(m => m.depth === 0 && m.content.includes("delete trace two"));
+  assert(secondRootResult);
+  const secondDeleted = new Set([roots[1].id, secondRootResult.id, nested[1].id,
+    ...afterRoot.filter(m => m.parent_id === roots[1].id || m.parent_id === nested[1].id).map(m => m.id)]);
+  assert.equal((await remove(roots[1].id)).status, 200);
+  assert.deepEqual((await read()).body.messages, afterRoot.filter(m => !secondDeleted.has(m.id)));
+  const file = await mf.dispatchFetch("http://runtime/standard/threads/" + id.thread + "/fs/one.png", {
+    headers: { authorization: "Bearer " + owner.token, "x-fixture-tree": id.tree, "x-fixture-tenant": id.tenant },
+  });
+  assert.equal(file.status, 200, "message deletion does not unlink shared files");
+  assert.deepEqual(new Uint8Array(await file.arrayBuffer()), Uint8Array.of(0, 255, 3));
+});
+
 async function streamTicket(pathname, token = "fixture-owner") {
   return mf.dispatchFetch("http://runtime/standard/auth/websocket-ticket", {
     method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ pathname }),
@@ -2703,6 +2757,39 @@ test("workerd recovers a named queued prompt in its original package without rep
   assert.deepEqual(recovered.messages, done.messages);
   assert.deepEqual(await readIds(), nested.map(m => m.id));
   assert.deepEqual(await readTrace(), expectedTrace);
+});
+
+test("queued prompt recovery ignores a nested result reusing its claim ID", async () => {
+  const id = await make("handler_probe"), owner = { token: "fixture-owner" };
+  assert.equal((await endpoint(id, "/foreign/queue-collision", { ...owner, method: "POST" })).status, 200);
+  const started = await waitFor(id, hasText("queued-prompt:collision-result-committed"));
+  const claim = started.messages.find(m => m.metadata?.queued_tool);
+  assert(claim);
+  const callId = JSON.parse(claim.tool_calls)[0].id;
+  const nested = started.messages.find(m => m.role === "tool" && m.depth === 1 && m.tool_call_id === callId);
+  assert.equal(nested.content, "recorded-in-secondary");
+  assert.equal(nested.parent_id, claim.id);
+  assert(!started.messages.some(m => m.role === "tool" && m.depth === 0));
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const done = await waitFor(id, s => s.status.state === "idle" &&
+    s.messages.some(m => m.depth === 0 && m.role === "tool" && m.content === "secondary:queued prompt fallback"));
+  const results = done.messages.filter(m => m.role === "tool" && m.tool_call_id === callId);
+  assert.deepEqual(results.map(m => [m.depth, m.tool_status, m.content]), [
+    [1, "success", "recorded-in-secondary"], [0, "error", "Queued tool interrupted; outcome may be unknown"],
+  ]);
+  assert.equal(results[0].id, nested.id);
+  assert.equal(results[1].metadata.queued_tool_outcome, "interrupted");
+  const calls = (await endpoint(id, "/foreign/queue-prompt", owner)).body;
+  assert.deepEqual(calls, [
+    { input: { question: "queued prompt collision" }, model: "secondary-model", thread: id.thread },
+    { toolResult: "recorded-in-secondary", model: "secondary-model", thread: id.thread },
+    { input: { question: "queued prompt fallback" }, model: "secondary-model", thread: id.thread },
+  ]);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual((await post("/threads/status", id)).body.messages.filter(m => m.role === "tool" && m.tool_call_id === callId), results);
 });
 
 test("queued foreign prompt without hooks falls back to the owning agent's namespace", async () => {

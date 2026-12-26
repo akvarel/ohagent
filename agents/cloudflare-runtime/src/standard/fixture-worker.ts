@@ -7,6 +7,7 @@ import { fixturePack } from "./fixture-pack";
 import { secondaryFixture } from "./secondary-fixture";
 
 let failedFirstWrite = false;
+let failedMessageDeletion = false;
 let failedScopedQueue = false;
 
 const host = standardHost(new Map([
@@ -22,6 +23,13 @@ const host = standardHost(new Map([
           message.content === "handler-pre-claim-fixture") return new Promise<void>(() => {});
     },
     beforeFixtureMessageWrite(messages) {
+      const deletionRoot = messages.find(message => message.depth === 0 && message.tool_calls?.includes("delete trace one"));
+      if (!failedMessageDeletion && deletionRoot &&
+          messages.filter(message => message.depth === 0 && message.content === "fixture done").length === 2 &&
+          !messages.some(message => message.parent_id === deletionRoot.id && message.tool_calls)) {
+        failedMessageDeletion = true;
+        throw Error("Injected nested message deletion failure");
+      }
       if (!failedFirstWrite && messages.at(-1)?.content === "queue-message-write-failure-fixture") {
         failedFirstWrite = true;
         throw Error("Injected message write failure");

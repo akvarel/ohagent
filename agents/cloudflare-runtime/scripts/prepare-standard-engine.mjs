@@ -40,7 +40,7 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
   } else {
     let source = await readFile(join(dist, name), "utf8");
     if (part === "thread") {
-      source = 'import { publicAgentId } from "../registry.ts";\n' + source;
+      source = 'import { publicAgentId } from "../registry.ts";\nimport { messageDeletionIds } from "../message-lineage.ts";\n' + source;
       source = replace(source, "return this.data.agent_id;", "return publicAgentId(this.data.agent_id);");
       source = replace(source, 'import { ThreadFiles } from "./files.js";\n', "");
       source = replace(source, "new ThreadFiles(runtime.store.filesRoot(data.id))",
@@ -53,9 +53,11 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
         this.store.saveMessages(this.data.id, this.messages);`, `        if (acceptedId) message.id = acceptedId;
         this.store.saveMessages(this.data.id, [...this.messages, message]);
         this.messages.push(message);`);
-      source = replace(source, `        this.messages = this.messages.filter((message) => message.id !== messageId && !(message.role === 'tool' && message.tool_call_id && toolCallIds.has(message.tool_call_id)));
-        this.store.saveMessages(this.data.id, this.messages);`, `        const remaining = this.messages.filter((message) => message.id !== messageId && !(message.role === 'tool' && message.tool_call_id && toolCallIds.has(message.tool_call_id)));
-        this.store.saveMessageDeletion(this.data.id, remaining, messageId);
+      source = replace(source, `        const toolCallIds = new Set(parseJson(target.tool_calls, []).map((call) => call.id));
+        this.messages = this.messages.filter((message) => message.id !== messageId && !(message.role === 'tool' && message.tool_call_id && toolCallIds.has(message.tool_call_id)));
+        this.store.saveMessages(this.data.id, this.messages);`, `        const removed = messageDeletionIds(this.messages, messageId);
+        const remaining = this.messages.filter(message => !removed.has(message.id));
+        this.store.saveMessageDeletion(this.data.id, remaining, removed);
         this.messages = remaining;`);
       // A retry after persisting a queued message has the same message ID.
       // Never clear messages before their durable writes have completed.
