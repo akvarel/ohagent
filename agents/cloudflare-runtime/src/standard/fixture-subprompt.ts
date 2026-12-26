@@ -1,5 +1,5 @@
 import { defineAgent, defineHook, defineModel, definePrompt, defineThreadEndpoint } from "@standardagents/spec";
-import type { ProviderRequest, ProviderResponse } from "@standardagents/spec";
+import type { ProviderRequest, ProviderResponse, ProviderStreamChunk } from "@standardagents/spec";
 import { z } from "zod";
 import { fixtureProviderStream } from "./fixture-provider-stream";
 
@@ -79,16 +79,41 @@ export const subpromptRouterModel = defineModel({ name: "subprompt_router_model"
   }) });
 function reader(name: string, supportsImages: boolean) {
   return defineModel({ name, model: name, capabilities: { supportsImages },
-    provider: (_config, context) => provider(async request => {
-      const state = context?.state;
-      if (!state) throw Error("Missing synthetic provider context");
-      const history = (await state.getValue("subprompt-observed") as ProviderRequest["messages"][] | null) ?? [];
-      await state.setValue("subprompt-observed", [...history, request.messages]);
-      return { finishReason: "stop", usage, content: "fixture read",
-        ...(JSON.stringify(request.messages.at(-1)?.content).includes("trace input") ? {
-          reasoning: "fixture nested reasoning", reasoningDetails: [{ type: "encrypted" as const, id: "trace-detail", data: "fixture nested opaque" }],
-        } : {}) };
-    }) });
+    provider: (_config, context) => {
+      const base = provider(async request => {
+        const state = context?.state;
+        if (!state) throw Error("Missing synthetic provider context");
+        const history = (await state.getValue("subprompt-observed") as ProviderRequest["messages"][] | null) ?? [];
+        await state.setValue("subprompt-observed", [...history, request.messages]);
+        return { finishReason: "stop", usage, content: JSON.stringify(request.messages.at(-1)?.content).includes("secret stream trace input")
+          ? "fixture nested private: " + await state.env("NESTED_STREAM_FIXTURE") : "fixture read",
+          ...(JSON.stringify(request.messages.at(-1)?.content).includes("trace input") ? {
+            reasoning: "fixture nested reasoning", reasoningDetails: [{ type: "encrypted" as const, id: "trace-detail", data: "fixture nested opaque" }],
+          } : {}) };
+      });
+      return { ...base, async stream(request: ProviderRequest) {
+        const response = await base.generate(request);
+        if (!JSON.stringify(request.messages.at(-1)?.content).includes("stream trace input"))
+          return fixtureProviderStream(response);
+        return (async function* (): AsyncGenerator<ProviderStreamChunk> {
+          yield { type: "content-delta", delta: "fixture " };
+          yield { type: "reasoning-delta", delta: "fixture nested " };
+          const until = Date.now() + 3000;
+          while (!await context?.state?.getValue("continue-model-stream")) {
+            request.signal?.throwIfAborted();
+            if (Date.now() >= until) throw Error("Nested stream fixture gate timed out");
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          if (JSON.stringify(request.messages.at(-1)?.content).includes("failed stream trace input")) {
+            yield { type: "error", error: "fixture nested failure" };
+            return;
+          }
+          yield { type: "content-delta", delta: "read" };
+          yield { type: "reasoning-delta", delta: "reasoning" };
+          yield { type: "finish", finishReason: "stop", usage, reasoningDetails: response.reasoningDetails };
+        })();
+      } };
+    } });
 }
 export const subpromptVisionModel = reader("subprompt_vision_model", true);
 export const subpromptTextModel = reader("subprompt_text_model", false);
@@ -96,6 +121,9 @@ export const subpromptTextModel = reader("subprompt_text_model", false);
 export const subpromptObserved = defineThreadEndpoint(async (_req, state) =>
   Response.json(await state.getValue("subprompt-observed")));
 export const subpromptSeed = defineThreadEndpoint(async (req, state) => {
+  if (new URL(req.url).searchParams.has("secret")) {
+    await state.setEnv("NESTED_STREAM_FIXTURE", "synthetic-only-nested-stream-value", { type: "secret" });
+  }
   if (new URL(req.url).searchParams.has("foreign")) {
     await state.writeFile("/foreign.png", Uint8Array.of(255, 0).buffer, "image/png");
   } else {

@@ -36,7 +36,7 @@ export function streamPatch(part, source, replace) {
                     const publish = required ? undefined : (kind, chunk, first) => {
                         if (first) this.notify({ type: 'message', threadId: thread.threadId, message: modelDraftRecord(draft) });
                         this.notify({ type: 'model_chunk', threadId: thread.threadId,
-                            messageId: draft.id, depth: 0, kind, chunk });
+                            messageId: draft.id, depth: draft.depth ?? 0, kind, chunk });
                     };
                     const nativeMayRun = required && effective.tools.some(tool => tool.executionMode === 'provider');
                     let response;

@@ -39,8 +39,8 @@ export function subpromptRecordPatch(part, source, replace) {
   source = replace(source, `        const context = execution ?? new Execution(this, thread, side);
         const messages =`, `        const context = execution ?? new Execution(this, thread, side);
         const depth = lineage ? lineage.depth + 1 : 0;
-        const persist = async input => lineage && canContinue() ? thread.persist({ ...input,
-            parent_id: lineage.id, depth, prompt: prompt.name }) : null;
+        const persist = async (input, draft) => lineage && canContinue() ? thread.persist({ ...input,
+            parent_id: lineage.id, depth, prompt: prompt.name }, draft?.id, draft && { createdAt: draft.createdAt }) : null;
         const ownRole = side === 'a' ? 'assistant' : 'user';
         const redactJson = value => JSON.stringify(value, (_key, item) => typeof item === 'string' ? thread.redact(item) : item);
         await persist({ role: side === 'a' ? 'user' : 'assistant', content: thread.redact(userContent),
@@ -49,6 +49,33 @@ export function subpromptRecordPatch(part, source, replace) {
                 ...(file.width !== undefined ? { width: file.width } : {}),
                 ...(file.height !== undefined ? { height: file.height } : {}) })) : null });
         const messages =`);
+  source = replace(source, `            const response = await this.callModel(thread, prompt, {`,
+    `            // Until the live stream redactor supports split secret values,
+            // retain the generate path for nested prompts with secret env data.
+            const draft = lineage && side === 'a' && this.streamAssistant &&
+                !Object.entries(thread.data.env).some(([name, value]) => value && (thread.data.envTypes[name] ?? 'secret') === 'secret')
+                ? { id: newId(), createdAt: nowUs(), prompt: prompt.name, depth, parentId: lineage.id,
+                    published: false, content: '', reasoning: '' }
+                : undefined;
+            let response;
+            try {
+                response = await this.callModel(thread, prompt, {`);
+  source = replace(source, `                    : undefined,
+            });
+            if (!canContinue()) break;`,
+    `                    : undefined,
+                }, draft);
+            }
+            catch (error) {
+                if (draft?.published && !transferred()) {
+                    await thread.persist({ role: 'assistant', content: thread.redact(draft.content) || null,
+                        reasoning_content: thread.redact(draft.reasoning) || null,
+                        parent_id: lineage.id, depth, prompt: prompt.name },
+                        draft.id, { createdAt: draft.createdAt, status: 'failed' });
+                }
+                throw error;
+            }
+            if (!canContinue()) break;`);
   source = replace(source, `            const calls = response.toolCalls ?? [];
             if (!calls.length)
                 break;`, `            const calls = response.toolCalls ?? [];
@@ -56,7 +83,7 @@ export function subpromptRecordPatch(part, source, replace) {
                 content: response.content == null ? null : thread.redact(response.content),
                 tool_calls: calls.length ? toolCallJson(calls.map(call => ({ ...call, arguments: JSON.parse(redactJson(call.arguments)) }))) : null,
                 reasoning_content: response.reasoning == null ? null : thread.redact(response.reasoning),
-                reasoning_details: response.reasoningDetails?.length ? redactJson(response.reasoningDetails) : null });
+                reasoning_details: response.reasoningDetails?.length ? redactJson(response.reasoningDetails) : null }, draft);
             if (!calls.length)
                 break;`);
   source = replace(source, "this.runToolSpec(thread, target, call.arguments, execution, side)",

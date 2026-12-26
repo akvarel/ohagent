@@ -25,14 +25,14 @@ export function requiredToolOutcome(request: ProviderRequest, response: Provider
 }
 
 export type ModelDraft = {
-  id: string; createdAt: number; prompt: string; published: boolean; content: string; reasoning: string;
+  id: string; createdAt: number; prompt: string; depth?: number; parentId?: string; published: boolean; content: string; reasoning: string;
 };
 
 export function modelDraftRecord(draft: ModelDraft): Message {
   return {
-    id: draft.id, role: "assistant", content: null, created_at: draft.createdAt, depth: 0,
+    id: draft.id, role: "assistant", content: null, created_at: draft.createdAt, depth: draft.depth ?? 0,
     silent: false, metadata: {}, status: "pending", name: null, tool_calls: null, tool_call_id: null,
-    tool_status: null, parent_id: null, attachments: null, reasoning_content: null, reasoning_details: null,
+    tool_status: null, parent_id: draft.parentId ?? null, attachments: null, reasoning_content: null, reasoning_details: null,
     prompt: draft.prompt,
   };
 }

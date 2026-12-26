@@ -404,7 +404,7 @@ the next nested provider request. Completion observers cannot rewrite that
 text or status. For model-invoked prompts the before-store hook and durable
 nested tool result now precede the completion observer. This does not cover
 nested agent/prompt tool result hooks, provider-native functions,
-direct named prompt trace, nested incremental streaming, or completion hooks
+direct named prompt trace, broader nested stream parity, or completion hooks
 across Stop/handoff.
 
 [Message lineage](https://standardagentspec.org/0.2.0/specification/threads/messages/)
@@ -415,10 +415,29 @@ checks reasoning text/details and nested message lifecycle hooks, matches the
 same stored records on depth-filtered HTTP and WebSocket reads, and verifies
 exact records after restart. Root context and handler delivery exclude nested
 rows; the independent nested provider context still uses its existing request
-assembly. This does not verify streaming deltas of nested models, direct
-named invocations, cancellation/recovery of partially written model-invoked traces,
+assembly. This does not verify direct named invocations, all recovery boundaries
+of partially written model-invoked traces,
 recursive deletion of traces, or nested context reconstruction from the
 stored records.
+
+[Thread stream depth and message identity](https://standardagentspec.org/0.2.0/specification/threads/client-api/#16-thread-stream)
+now cover assistant-side model-invoked prompts with a durable calling
+message and no secret-valued thread environment at dispatch. A workerd
+fixture parks a depth-two provider between deltas. Four concurrent sockets
+verify depth and reasoning opt-in, the pending ID and parent, generation
+order, and the same completed ID and timestamp in HTTP history after
+restart. The producing prompt's message hooks still run on the committed
+record, not for individual chunks. A provider error or cooperative Stop
+after a depth-one delta closes the same partial record as failed.
+Direct named invocation without lineage and side-B model turns remain
+on the generated-response path. Nested prompts with secret-valued thread
+environment also retain that path rather than add raw live secret deltas;
+a fixture verifies a literal secret is masked in stored and streamed records
+without publishing nested chunks.
+This is not a streaming redaction guarantee: split/dynamically changed
+secrets, provider-native stream parity, interrupted storage/handoff,
+multi-delta queued delivery and pending-draft recovery after restart
+remain unverified. The client API is still fixture-only.
 
 [Tool choice `none`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)
 is sent with unchanged definitions. Both streamed and generated responses
@@ -488,7 +507,9 @@ producing package and observe their committed record; a separate fixture with
 no prompt hooks resolves the owner agent's fallback in its own package,
 while the provider remains foreign. This does not establish recovery within
 an individual nested tool effect, post-result hook replay, direct named
-invocation lineage, or nested streaming chunks.
+invocation lineage, or interrupted queued incremental streaming. A separate
+foreign queued prompt fixture checks the pending and completed record and
+one content chunk under its committed claim, with owner lifecycle hooks.
 
 The fixture also exercises authenticated HTTP Stop. Stop signals only an active
 execution, settles it as idle with `aborted_by_user`, leaves the thread open,
@@ -730,7 +751,7 @@ delivery.
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and transitive scoped discovery (direct GET/POST with local paths covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Named queued handoff between model steps and an untouched successor are verified without a crash. Named queued prompt recovery at the nested provider boundary, schema rejection, and originating package scope are verified. Test queued handoff recovery, broader nested effect recovery, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
-| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, direct named invocation traces and nested chunk delivery, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
+| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 

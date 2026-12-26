@@ -2088,15 +2088,106 @@ test("model-invoked nested prompts retain parent message lineage and decoded dep
     assert.equal(records[4].tool_status, "success");
     for (const c of [c0, c2]) await frameUntil(c, f => f.type === "message_data" && f.depth === 0 && f.data.content === "fixture done");
     assert(!c0.frames.some(f => f.type === "message_data" && f.depth > 0));
-    assert.deepEqual(c2.frames.filter(f => f.type === "message_data" && f.depth > 0).map(f => f.message_id), records.map(m => m.id));
+    assert.deepEqual(c2.frames.filter(f => f.type === "message_data" && f.depth > 0 && f.data.status === "completed").map(f => f.message_id), records.map(m => m.id));
     const http = await endpoint(id, "/messages?depth=2&includeSilent=true", owner);
-    for (const f of c2.frames.filter(f => f.type === "message_data" && f.depth > 0))
+    for (const f of c2.frames.filter(f => f.type === "message_data" && f.depth > 0 && f.data.status === "completed"))
       assert.deepEqual(f.data, http.body.messages.find(m => m.id === f.message_id));
   } finally { c0.ws.close(1000); c2.ws.close(1000); }
   await mf.dispose();
   mf = await start(dir);
   const reopened = await post("/threads/status", id);
   assert.deepEqual(reopened.body.messages.filter(m => m.depth > 0), records);
+});
+
+test("nested provider chunks carry their durable depth and parent lineage", async () => {
+  const id = await make("subprompt_probe"), owner = { token: "fixture-owner" };
+  assert.equal((await endpoint(id, "/test/subprompt", { ...owner, method: "POST" })).status, 200);
+  const clients = [];
+  let record;
+  try {
+    for (const query of ["?reasoning=true", "?depth=1&reasoning=true", "?depth=2", "?depth=2&reasoning=true"])
+      clients.push(connect(await upgrade(id, query, owner)));
+    const [root, one, visible, reasoning] = clients;
+    assert.equal((await endpoint(id, "/messages", { ...owner, method: "POST",
+      data: { role: "user", content: JSON.stringify({ name: "subprompt_relay", question: "stream trace input" }) } })).status, 202);
+    const first = await frameUntil(visible, f => f.type === "message_chunk" && f.depth === 2);
+    assert.equal(first.chunk, "fixture ");
+    const mid = first.message_id;
+    const pending = visible.frames.find(f => f.type === "message_data" && f.message_id === mid);
+    assert.equal(pending.data.status, "pending");
+    assert.equal(pending.data.depth, 2);
+    const before = await endpoint(id, "/messages?depth=2", owner);
+    assert(!before.body.messages.some(m => m.id === mid), "first delta precedes final persistence");
+    const parent = before.body.messages.find(m => m.id === pending.data.parent_id);
+    assert.equal(parent.depth, 1);
+    assert(parent.tool_calls.includes("subprompt_vision"));
+    assert.equal((await endpoint(id, "/test/continue-stream", { ...owner, method: "POST" })).status, 200);
+    for (const c of [visible, reasoning]) {
+      const completed = await frameUntil(c, f => f.type === "message_data" && f.message_id === mid && f.data.status === "completed");
+      assert.deepEqual(c.frames.filter(f => f.type === "message_chunk" && f.message_id === mid).map(f => f.chunk), ["fixture ", "read"]);
+      assert.equal(completed.data.created_at, pending.data.created_at);
+      assert.equal(completed.data.parent_id, parent.id);
+      assert.equal(completed.data.reasoning_content, "fixture nested reasoning");
+      assert.equal(completed.data.content, "fixture read");
+      assert.equal(completed.data.metadata.traceHook, "subprompt_vision");
+      record = completed.data;
+    }
+    assert.deepEqual(reasoning.frames.filter(f => f.type === "reasoning_chunk" && f.message_id === mid).map(f => f.chunk), ["fixture nested ", "reasoning"]);
+    assert(!visible.frames.some(f => f.type === "reasoning_chunk"));
+    for (const c of clients) await frameUntil(c, f => f.type === "message_data" && f.depth === 0 && f.data.content === "fixture done");
+    assert(!root.frames.some(f => f.depth > 0));
+    assert(!one.frames.some(f => f.depth > 1));
+    const history = await endpoint(id, "/messages?depth=2", owner);
+    assert.deepEqual(history.body.messages.filter(m => m.id === mid), [record]);
+    assert.deepEqual(JSON.parse(record.reasoning_details), [{ type: "encrypted", id: "trace-detail", data: "fixture nested opaque" }]);
+    assert.equal((await endpoint(id, "/test/subprompt", owner)).body.length, 1);
+  } finally { for (const c of clients) c.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await endpoint(id, "/messages?depth=2", owner);
+  assert.deepEqual(reopened.body.messages.filter(m => m.id === record.id), [record]);
+});
+
+test("a failed or stopped nested stream settles the same draft without replay", async () => {
+  const owner = { token: "fixture-owner" };
+  for (const stop of [false, true]) {
+    const id = await make("subprompt_probe");
+    const c = connect(await upgrade(id, "?depth=1&reasoning=true", owner));
+    try {
+      assert.equal((await endpoint(id, "/messages", { ...owner, method: "POST",
+        data: { role: "user", content: JSON.stringify({ name: "subprompt_vision",
+          question: stop ? "stream trace input" : "failed stream trace input" }) } })).status, 202);
+      const first = await frameUntil(c, f => f.type === "message_chunk" && f.depth === 1);
+      const pending = c.frames.find(f => f.type === "message_data" && f.message_id === first.message_id);
+      assert.equal((await endpoint(id, stop ? "/stop" : "/test/continue-stream", { ...owner, method: "POST" })).status, 200);
+      const failed = await frameUntil(c, f => f.type === "message_data" && f.message_id === first.message_id && f.data.status === "failed");
+      assert.equal(failed.data.parent_id, pending.data.parent_id);
+      assert.equal(failed.data.content, "fixture ");
+      assert.equal(failed.data.created_at, pending.data.created_at);
+      const status = await frameUntil(c, f => f.type === "thread_status" && f.status.state === "idle" && f.status.reason != null);
+      if (stop) assert.equal(status.status.reason, "aborted_by_user");
+      const history = await endpoint(id, "/messages?depth=1", owner);
+      assert.deepEqual(history.body.messages.filter(m => m.id === first.message_id), [failed.data]);
+      assert.equal((await endpoint(id, "/test/subprompt", owner)).body.length, 1);
+    } finally { c.ws.close(1000); }
+  }
+});
+
+test("nested prompts with secret env retain the redacted nonstreaming path", async () => {
+  const id = await make("subprompt_probe"), owner = { token: "fixture-owner" };
+  assert.equal((await endpoint(id, "/test/subprompt?secret=true", { ...owner, method: "POST" })).status, 200);
+  const c = connect(await upgrade(id, "?depth=1&reasoning=true", owner));
+  try {
+    const final = await turn(id, JSON.stringify({ name: "subprompt_vision", question: "secret stream trace input" }),
+      s => s.status.state === "idle" && s.messages.some(m => m.depth === 0 && m.content === "fixture done"));
+    await frameUntil(c, f => f.type === "message_data" && f.depth === 0 && f.data.content === "fixture done");
+    const nested = final.messages.find(m => m.depth === 1 && m.role === "assistant");
+    assert.equal(nested.content, "fixture nested private: [redacted:NESTED_STREAM_FIXTURE]");
+    assert(!c.frames.some(f => f.depth === 1 && (f.type === "message_chunk" || f.type === "reasoning_chunk")));
+    assert(!JSON.stringify(c.frames).includes("synthetic-only-nested-stream-value"));
+    assert(!JSON.stringify(final.messages).includes("synthetic-only-nested-stream-value"));
+    assert.equal((await endpoint(id, "/test/subprompt", owner)).body.length, 1);
+  } finally { c.ws.close(1000); }
 });
 
 test("nested runtime functions use their prompt's lifecycle hooks and redact provider results in workerd", async () => {
@@ -2632,10 +2723,14 @@ test("queued foreign prompt without hooks falls back to the owning agent's names
     assert.equal(parentResult.content, rows[1].content);
     assert(!done.messages.some(m => m.content?.startsWith("handler:")), "nested input must not wake the owner handler");
     for (const row of rows) {
-      const frame = await frameUntil(c, f => f.type === "message_data" && f.message_id === row.id);
+      const frame = await frameUntil(c, f => f.type === "message_data" && f.message_id === row.id && f.data.status === "completed");
       assert.equal(frame.depth, 1);
       assert.deepEqual(frame.data, { ...row, attachments: row.attachments ?? null, silent: Boolean(row.silent) });
     }
+    const pending = c.frames.find(f => f.type === "message_data" && f.message_id === rows[1].id && f.data.status === "pending");
+    assert.equal(pending.data.parent_id, claim.id);
+    assert.deepEqual(c.frames.filter(f => f.type === "message_chunk" && f.message_id === rows[1].id)
+      .map(f => [f.depth, f.chunk]), [[1, rows[1].content]]);
     const observed = await endpoint(id, "/foreign/queue-prompt", owner);
     assert.deepEqual(observed.body, [{ input: { question: "queued prompt fallback" }, model: "secondary-model", thread: id.thread }]);
   } finally { c.ws.close(1000); }
