@@ -1,3 +1,4 @@
+import { queuedPromptRecordPatch } from "./queued-prompt-record-patch.mjs";
 import { subpromptRecordPatch } from "./subprompt-record-patch.mjs";
 import { scopedBootstrapDeclarations, scopedBootstrapPatch } from "./scoped-bootstrap-patch.mjs";
 import { childResultPatch } from "./child-result-patch.mjs";
@@ -577,6 +578,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = scopedBootstrapPatch(part, source, replace);
     source = queuedClaimPatch(part, source, replace);
     source = subpromptRecordPatch(part, source, replace);
+    source = queuedPromptRecordPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");

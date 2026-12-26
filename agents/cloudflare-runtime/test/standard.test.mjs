@@ -2563,6 +2563,12 @@ test("workerd recovers a named queued prompt in its original package without rep
   assert.equal(claimed.length, 1);
   assert(!started.messages.some(message => message.role === "tool"));
   const callId = JSON.parse(claimed[0].tool_calls)[0].id;
+  const partial = started.messages.filter(message => message.depth > 0);
+  assert.equal(partial.length, 1, "the already claimed prompt has a durable initial record");
+  assert.deepEqual([partial[0].parent_id, partial[0].depth, partial[0].role, partial[0].content],
+    [claimed[0].id, 1, "user", '{"question":"queued prompt park"}']);
+  assert.equal(partial[0].metadata.queuedTraceModel, "secondary-model");
+  assert.equal(partial[0].metadata.queuedTracePrompt, "probe_prompt");
   const observed = question => ({ input: { question }, model: "secondary-model", thread: id.thread });
   const readTrace = async () => (await endpoint(id, "/foreign/queue-prompt", owner)).body;
   assert.deepEqual(await readTrace(), [observed("queued prompt park")]);
@@ -2570,8 +2576,8 @@ test("workerd recovers a named queued prompt in its original package without rep
   mf = await start(dir);
   assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
   const done = await waitFor(id, body => body.status.state === "idle" &&
-    body.messages.filter(message => message.role === "tool").length === 3);
-  const results = done.messages.filter(message => message.role === "tool");
+    body.messages.filter(message => message.role === "tool" && message.depth === 0).length === 3);
+  const results = done.messages.filter(message => message.role === "tool" && message.depth === 0);
   assert.deepEqual(results.map(message => [message.name, message.tool_status]),
     [["probe_prompt", "error"], ["probe_prompt", "error"], ["probe_prompt", "success"]]);
   assert.equal(results[0].tool_call_id, callId);
@@ -2580,6 +2586,23 @@ test("workerd recovers a named queued prompt in its original package without rep
   assert.equal(results[2].content, "secondary:queued prompt next\n\nTool calls:\nrecord({}) → recorded-in-secondary");
   assert.deepEqual(done.messages.filter(message => message.metadata?.queued_tool).map(message => JSON.parse(message.tool_calls)[0].id),
     results.map(message => message.tool_call_id));
+  const drafts = done.messages.filter(message => message.metadata?.queued_tool);
+  const nested = done.messages.filter(message => message.depth > 0);
+  assert.deepEqual(nested.slice(0, 1), partial);
+  assert.equal(nested.length, 5);
+  assert(!nested.some(message => message.parent_id === drafts[1].id), "invalid schema creates no nested trace");
+  assert.deepEqual(nested.slice(1).map(message => [message.parent_id, message.depth, message.role, message.content]), [
+    [drafts[2].id, 1, "user", '{"question":"queued prompt next"}'],
+    [drafts[2].id, 1, "assistant", null],
+    [drafts[2].id, 1, "tool", "recorded-in-secondary"],
+    [drafts[2].id, 1, "assistant", "secondary:queued prompt next"],
+  ]);
+  assert.equal(JSON.parse(nested[2].tool_calls)[0].id, nested[3].tool_call_id);
+  assert(nested.every(m => m.metadata.queuedTraceModel === "secondary-model" && m.metadata.queuedTracePrompt === "probe_prompt"));
+  const readIds = async () => (await endpoint(id, "/foreign/queue-prompt?records", owner)).body;
+  assert.deepEqual(await readIds(), nested.map(m => m.id));
+  const page = await endpoint(id, "/messages?depth=1&includeSilent=true", owner);
+  assert.deepEqual(page.body.messages.filter(m => m.depth === 1).map(m => m.id), nested.map(m => m.id));
   const expectedTrace = [observed("queued prompt park"), observed("queued prompt next"),
     { toolResult: "recorded-in-secondary", model: "secondary-model", thread: id.thread }];
   assert.deepEqual(await readTrace(), expectedTrace);
@@ -2587,7 +2610,35 @@ test("workerd recovers a named queued prompt in its original package without rep
   mf = await start(dir);
   const recovered = (await post("/threads/status", id)).body;
   assert.deepEqual(recovered.messages, done.messages);
+  assert.deepEqual(await readIds(), nested.map(m => m.id));
   assert.deepEqual(await readTrace(), expectedTrace);
+});
+
+test("queued foreign prompt without hooks falls back to the owning agent's namespace", async () => {
+  const id = await make("handler_probe"), owner = { token: "fixture-owner" };
+  const c = connect(await upgrade(id, "?depth=1&includeSilent=true", owner));
+  try {
+    assert.equal((await endpoint(id, "/foreign/queue-fallback", { ...owner, method: "POST" })).status, 200);
+    const done = await waitFor(id, body => body.status.state === "idle" &&
+      body.messages.some(m => m.role === "tool" && m.depth === 0));
+    const claim = done.messages.find(m => m.metadata?.queued_tool);
+    const rows = done.messages.filter(m => m.depth === 1);
+    assert.equal(rows.length, 2);
+    assert(rows.every(m => m.parent_id === claim.id && m.prompt === "fallback_prompt" &&
+      m.metadata.fallbackModel === "scripted" && m.metadata.fallbackOwner === "handler_probe"));
+    assert.equal(rows[0].content, '{"question":"queued prompt fallback"}');
+    assert.equal(rows[1].content, "secondary:queued prompt fallback");
+    const parentResult = done.messages.find(m => m.role === "tool" && m.depth === 0);
+    assert.equal(parentResult.content, rows[1].content);
+    assert(!done.messages.some(m => m.content?.startsWith("handler:")), "nested input must not wake the owner handler");
+    for (const row of rows) {
+      const frame = await frameUntil(c, f => f.type === "message_data" && f.message_id === row.id);
+      assert.equal(frame.depth, 1);
+      assert.deepEqual(frame.data, { ...row, attachments: row.attachments ?? null, silent: Boolean(row.silent) });
+    }
+    const observed = await endpoint(id, "/foreign/queue-prompt", owner);
+    assert.deepEqual(observed.body, [{ input: { question: "queued prompt fallback" }, model: "secondary-model", thread: id.thread }]);
+  } finally { c.ws.close(1000); }
 });
 
 test("workerd records an interrupted queued tool once and executes its untouched successors", async () => {

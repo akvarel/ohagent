@@ -16,8 +16,26 @@ const privateProbe = defineAgent({ name: "private_probe", description: "Internal
   sideA: { prompt: "probe_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Foreign prompt with same local name",
   prompt: "SECOND package system", model: "scripted", includeChat: true, tools: ["record"],
+  hooks: ["queued_prompt_trace_before", "queued_prompt_trace_after"],
   requiredSchema: z.object({ task: z.string().optional(), question: z.string().trim().min(1).optional(),
     paths: z.union([z.string(), z.array(z.string())]).optional() }) });
+const fallbackPrompt = definePrompt({ name: "fallback_prompt", toolDescription: "Test owner hook fallback",
+  prompt: "SECOND package system", model: "scripted", requiredSchema: z.object({ question: z.string().trim() }) });
+const traceBefore = defineHook({ id: "queued_prompt_trace_before", hook: "before_create_message",
+  async execute(state, message, context) {
+    if ((message.depth ?? 0) === 0) return message;
+    const model = await state.loadModel("scripted");
+    return { ...message, metadata: { ...message.metadata, queuedTraceModel: (model as { model?: unknown }).model,
+      queuedTracePrompt: context.source.kind === "prompt" ? context.source.promptName : "wrong" } };
+  } });
+const traceAfter = defineHook({ id: "queued_prompt_trace_after", hook: "after_create_message",
+  async execute(state, message) {
+    if ((message.depth ?? 0) === 0) return;
+    const saved = await state.getMessage(message.id);
+    if (saved?.metadata?.queuedTraceModel !== "secondary-model") throw Error("Missing scoped persisted trace");
+    const ids = await state.getValue("queued-prompt-record-ids") as string[] | null;
+    await state.setValue("queued-prompt-record-ids", [...(ids ?? []), message.id]);
+  } });
 const model = defineModel({ name: "scripted", model: "secondary-model", capabilities: { supportsImages: true }, provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -101,9 +119,9 @@ export const secondaryFixture: PackedModule = {
   __meta: { packageId: "@fixtures/secondary", version: "1.0.0", entryAgents: ["probe", "probe_b"], packedAt: 0,
     parentHooks: { probe: requires } },
   agents: { probe: async () => probe, probe_b: async () => probeB, private_probe: async () => privateProbe },
-  prompts: { probe_prompt: async () => prompt },
+  prompts: { probe_prompt: async () => prompt, fallback_prompt: async () => fallbackPrompt },
   models: { scripted: async () => model },
-  hooks: { foreign_before_system: async () => beforeHook, foreign_system: async () => hook },
+  hooks: { foreign_before_system: async () => beforeHook, foreign_system: async () => hook, queued_prompt_trace_before: async () => traceBefore, queued_prompt_trace_after: async () => traceAfter },
   tools: { record: async () => record, queue_prompt_caller: async () => queuePromptCaller },
   effects: { private_effect: async () => privateEffect },
   threadEndpoints: {
@@ -112,10 +130,14 @@ export const secondaryFixture: PackedModule = {
       state.queueTool("ohagent-standard-fixture/record", {});
       return Response.json({ queued: true });
     }),
+    "foreign/queue-fallback.post": async () => defineThreadEndpoint((_req, state) => {
+      state.queueTool("fallback_prompt", { question: "queued prompt fallback" });
+      return Response.json({ queued: true });
+    }),
     "foreign/queue-prompt.post": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json(await state.invokeTool("queue_prompt_caller", {}))),
-    "foreign/queue-prompt.get": async () => defineThreadEndpoint(async (_req, state) =>
-      Response.json(await state.getValue("queued-prompt-observed"))),
+    "foreign/queue-prompt.get": async () => defineThreadEndpoint(async (req, state) =>
+      Response.json(await state.getValue(new URL(req.url).searchParams.has("records") ? "queued-prompt-record-ids" : "queued-prompt-observed"))),
     "foreign/global.get": async () => defineThreadEndpoint(async (_req, state) => {
       let visible = true;
       try { await state.loadAgent("~global/local_probe"); } catch { visible = false; }

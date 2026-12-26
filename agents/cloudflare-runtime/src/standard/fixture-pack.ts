@@ -200,7 +200,12 @@ const fixtureMessageCommit = defineHook({
 });
 // Deliberately create known-depth records independently of nested prompt execution.
 const fixtureDepth = defineHook({ id: "fixture_depth", hook: "before_create_message",
-  async execute(_state, message) {
+  async execute(state, message, context) {
+    if ((message.depth ?? 0) > 0 && message.prompt === "fallback_prompt") {
+      const model = await state.loadModel("scripted");
+      return { ...message, metadata: { ...message.metadata, fallbackModel: (model as { model?: unknown }).model,
+        fallbackOwner: context.source.kind === "agent" ? context.source.agentName : "wrong" } };
+    }
     if (message.role === "assistant" && typeof message.content === "string") {
       const match = /^depth-fixture:([12]):(visible|silent)$/.exec(message.content);
       if (match) return { ...message, depth: Number(match[1]), silent: match[2] === "silent" };

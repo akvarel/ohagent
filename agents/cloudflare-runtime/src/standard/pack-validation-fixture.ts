@@ -29,7 +29,12 @@ export async function packValidationFixture(scenario: string) {
       return Response.json({ accepted: false, error: String(error) }, { status: 422 });
     }
   } else if (scenario === "missing-parent-hook") {
-    remote = { ...secondaryFixture, hooks: {} };
+    // Remove only the two required parent hooks. Keep the prompt's own
+    // lifecycle hooks installed so this fixture reaches parent validation.
+    const hooks = { ...secondaryFixture.hooks };
+    delete hooks.foreign_before_system;
+    delete hooks.foreign_system;
+    remote = { ...secondaryFixture, hooks };
   } else if (["invalid-parent-hook-type", "invalid-parent-hook-body", "user-parent-hook"].includes(scenario)) {
     const hook = scenario === "user-parent-hook" ? "user_value_changed" :
       scenario === "invalid-parent-hook-type" ? "not_a_hook_type" : "after_system_message";
