@@ -473,8 +473,19 @@ record with the recovered failed run status on its reconnecting socket.
 No partial raw output is stored by the recovery marker and the provider
 observations do not increase. Recovery is an authority bookkeeping write rather than a
 replay of the message creation hooks. This does not cover every failure
-around first-marker persistence or post-settlement hooks. Recorded Stop recovery
-is covered at the boundaries described below.
+around post-settlement hooks. Recorded Stop recovery is covered at the
+boundaries described below. A first-marker fault fixture now throws after
+the marker write but before its SQLite transaction commits, for both a root
+and a model-invoked nested prompt. No pending or final assistant identity
+or raw content/reasoning is exposed for that failed write; the nested caller
+receives the error. The primary provider is observed once, the configured
+fallback is not invoked, and recovery neither invents a failed record nor
+replays the provider. The next independent stream succeeds after restart
+and remains in history after a second restart. An ordinary pre-stream
+provider failure demonstrates that the same configured fallback works; a
+local negative-control run with the persistence-failure guard removed
+incorrectly invokes that fallback. This verifies the specified transaction
+cut, not arbitrary storage or provider failure semantics.
 The client API is still fixture-only.
 
 [Tool choice `none`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)

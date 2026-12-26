@@ -38,7 +38,9 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
         : last?.content === "nested required native" ? "required native" : null;
       const name = nestedCommand ? "tool_choice_required" : "tool_choice_none";
       return { finishReason: "tool_calls", usage, content: null, toolCalls: [{ id: "fixture-choice-nested", name,
-        arguments: { command: nestedCommand ?? (last?.content === "nested native report" ? "report native tool" : "propose tool") } }] };
+        arguments: { command: nestedCommand ?? (last?.content === "nested native report" ? "report native tool"
+          : last?.content === "nested marker write failure" ? "marker write failure"
+          : last?.content === "nested healthy plain" ? "plain response" : "propose tool") } }] };
     }
     const state = context?.state;
     if (!state) throw Error("Missing tool choice fixture state");
@@ -56,8 +58,11 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
         return { finishReason: "tool_calls", usage, content: "fixture discarded misleading finish label" };
       return { finishReason: "stop", usage, content: "fixture discarded required text", reasoning: "fixture discarded reasoning" };
     }
+    if (last?.content === "transport failure fixture") throw Error("Synthetic pre-stream transport failure");
     if (last?.role === "tool" || last?.content === "plain response")
       return { finishReason: "stop", usage, content: "fixture choice plain response" };
+    if (last?.content === "marker write failure")
+      return { finishReason: "stop", usage, content: "fixture unpublished content", reasoning: "fixture unpublished reasoning" };
     if (last?.content === "report native tool")
       return { finishReason: "stop", usage, content: "unexpected native completion",
         providerTools: [{ id: "fixture-native-result", name: "fixture-native", status: "completed" }] };

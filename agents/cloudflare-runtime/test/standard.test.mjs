@@ -2363,6 +2363,66 @@ test("Stop accepted around eviction settles the published stream without replay"
   }
 });
 
+test("first model marker write failure rolls back before publication without fallback", async () => {
+  const owner = { token: "fixture-owner" }, submit = { ...owner, method: "POST" };
+  const expected = { wrote: false, fallback: false, requests: [{ toolChoice: "none", tools: ["tool_choice_record"] }] };
+  // Positive control: the same configured fallback really runs on an ordinary
+  // error before the provider stream has begun.
+  const control = await make("tool_choice_closed");
+  const fallback = await turn(control, "transport failure fixture",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "unexpected choice fallback"));
+  assert.equal(fallback.messages.filter(m => m.role === "assistant").length, 1);
+  assert.deepEqual((await endpoint(control, "/test/tool-choice", owner)).body, { ...expected, fallback: true });
+  for (const nested of [false, true]) {
+    const id = await make(nested ? "tool_choice_parent" : "tool_choice_closed");
+    const c = connect(await upgrade(id, "?depth=1&reasoning=true", owner));
+    let before;
+    try {
+      assert.equal((await endpoint(id, "/messages", { ...submit, data: { role: "user",
+        content: nested ? "nested marker write failure" : "marker write failure" } })).status, 202);
+      const end = await waitFor(id, s => nested
+        ? s.status.state === "idle" && s.messages.some(m => m.content === "fixture choice parent finished")
+        : s.status.state === "failed");
+      await frameUntil(c, f => f.type === "thread_status" && f.status.state === (nested ? "idle" : "failed"));
+      if (nested) {
+        await frameUntil(c, f => f.type === "message_data" && f.data.content === "fixture choice parent finished");
+        const tool = end.messages.find(m => m.role === "tool");
+        assert.equal(tool.tool_status, "error");
+        assert.match(tool.content, /Injected first model marker transaction failure/);
+        assert.equal(end.messages.filter(m => m.depth === 1 && m.role === "user").length, 1);
+      }
+      // No pending or final model identity from the failed transaction is
+      // exposed, nor any partial content/reasoning or fallback response.
+      assert(!end.messages.some(m => m.role === "assistant" && m.depth === (nested ? 1 : 0)));
+      const relevant = f => f.depth === (nested ? 1 : 0) &&
+        (f.type === "message_chunk" || f.type === "reasoning_chunk" ||
+          (f.type === "message_data" && f.data.role === "assistant"));
+      assert(!c.frames.some(relevant));
+      assert(!JSON.stringify(end.messages).includes("fixture unpublished"));
+      assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, expected);
+      before = end.messages;
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir);
+    // Let recovery inspect the records. It must not synthesize a failed
+    // assistant for a marker whose transaction never committed.
+    assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+    await sleep(100);
+    assert.deepEqual((await endpoint(id, "/messages?depth=1", owner)).body.messages, before);
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body, expected);
+    const next = await turn(id, nested ? "nested healthy plain" : "plain response",
+      s => s.status.state === "idle" && s.messages.some(m => m.role === "assistant" &&
+        m.depth === (nested ? 1 : 0) && m.content === "fixture choice plain response"));
+    const completed = next.messages.find(m => m.role === "assistant" && m.depth === (nested ? 1 : 0));
+    assert.equal(completed.status, "completed");
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
+      { ...expected, requests: [...expected.requests, ...expected.requests] });
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await endpoint(id, "/messages?depth=1", owner)).body.messages, next.messages);
+  }
+});
+
 test("model draft final write and marker clearance roll back together", async () => {
   await mf.dispose();
   mf = await start(dir, false, false, true);

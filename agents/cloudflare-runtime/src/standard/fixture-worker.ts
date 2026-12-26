@@ -35,6 +35,14 @@ const host = standardHost(new Map([
         throw Error("Injected message write failure");
       }
     },
+    afterFixtureModelDraftWrite(draft, messages) {
+      // Throw after writing the marker but before the surrounding SQLite
+      // transaction commits. The synthetic user message selects this cut.
+      const source = messages.filter(m => m.role === "user" &&
+        m.depth === draft.depth && m.parent_id === draft.parent_id).at(-1);
+      if (draft.prompt === "tool_choice_none" && source?.content === "marker write failure")
+        throw Error("Injected first model marker transaction failure");
+    },
     beforeFixtureModelSettlement(message) {
       if (message.content === "visible rollback answer") throw Error("Injected model settlement transaction failure");
     },

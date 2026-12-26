@@ -40,7 +40,8 @@ export class SqliteThreadStore {
     private readonly beforeFixtureQueueCommit?: (content: string) => void,
     readonly pauseFixtureChildMessageAfterCommit?: (content: string) => Promise<void> | undefined,
     readonly pauseFixtureChildResultAfterCommit?: (content: string) => Promise<void> | undefined,
-    private readonly beforeFixtureModelSettlement?: (message: Message) => void) {
+    private readonly beforeFixtureModelSettlement?: (message: Message) => void,
+    private readonly afterFixtureModelDraftWrite?: (draft: Message, messages: readonly Message[]) => void) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -185,6 +186,7 @@ export class SqliteThreadStore {
       if (this.deletionRoot(id)) throw Error("Thread is being deleted");
       if (this.get<Message | null>(id, "model_draft", null)) throw Error("Unsettled model draft");
       this.put(id, "model_draft", draft);
+      if (this.afterFixtureModelDraftWrite) this.afterFixtureModelDraftWrite(draft, this.loadMessages(id));
     });
   }
   saveModelSettlement(id: string, messages: Message[], message: Message) {
