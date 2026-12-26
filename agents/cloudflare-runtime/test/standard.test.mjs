@@ -2503,6 +2503,38 @@ test("nested prompts with secret env retain the redacted nonstreaming path", asy
   } finally { c.ws.close(1000); }
 });
 
+test("nested continuation keeps one assistant exchange and honors reasoning include", async () => {
+  const owner = { token: "fixture-owner" };
+  const details = [{ type: "encrypted", id: "fixture-opaque-id", data: "fixture-opaque-data", format: "fixture-v1" }];
+  const providerCalls = ["first", "second"].map(value => ({ id: "fixture-reason-" + value,
+    name: "reasoning_echo", arguments: { value }, extraContent: { token: "fixture-" + value } }));
+  for (const include of [true, false]) for (const transport of ["stream", "generate"]) {
+    const id = await make("tool_order_probe");
+    const final = await turn(id, "run nested reasoning " + (include ? "keep " : "omit ") + transport,
+      s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture reasoning parent done"));
+    const request = await endpoint(id, "/test/nested-reasoning", owner);
+    assert.deepEqual(request.body.map(r => r.transport), [transport, transport]);
+    const second = request.body[1].messages;
+    assert.deepEqual(second.map(m => m.role), ["system", "user", "assistant", "tool", "tool"]);
+    assert.deepEqual(second[2], { role: "assistant", content: "fixture one assistant", toolCalls: providerCalls,
+      ...(include && transport === "stream" ? { reasoning: "fixture reasoning text" } : {}),
+      ...(include ? { reasoningDetails: details } : {}) });
+    assert.deepEqual(second.slice(3), ["first", "second"].map(value => ({
+      role: "tool", toolCallId: "fixture-reason-" + value, toolName: "reasoning_echo", content: value })));
+    const caller = final.messages.find(m => m.depth === 1 && m.tool_calls);
+    assert.equal(caller.content, "fixture one assistant");
+    assert.equal(caller.reasoning_content, transport === "stream" ? "fixture reasoning text" : null);
+    assert.deepEqual(JSON.parse(caller.reasoning_details), details, "include false does not erase stored reasoning");
+    assert.deepEqual(JSON.parse(caller.tool_calls).map(c => c.id), providerCalls.map(c => c.id));
+    assert.deepEqual(final.messages.filter(m => m.depth === 1 && m.role === "tool").map(m => [m.tool_call_id, m.content]),
+      [["fixture-reason-first", "first"], ["fixture-reason-second", "second"]]);
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await endpoint(id, "/messages?depth=1", owner)).body.messages, final.messages);
+    assert.deepEqual((await endpoint(id, "/test/nested-reasoning", owner)).body, request.body);
+  }
+});
+
 test("nested runtime functions use their prompt's lifecycle hooks and redact provider results in workerd", async () => {
   const id = await make("tool_order_probe");
   const owner = { token: "fixture-owner" };

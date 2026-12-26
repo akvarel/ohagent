@@ -76,6 +76,13 @@ export function subpromptRecordPatch(part, source, replace) {
                 throw error;
             }
             if (!canContinue()) break;`);
+  source = replace(source, `            if (response.reasoning) {
+                messages.push({ role: 'assistant', content: response.content ?? null, reasoning: response.reasoning });
+            }
+            else if (response.content) {
+                messages.push({ role: 'assistant', content: response.content });
+            }
+`, "");
   source = replace(source, `            const calls = response.toolCalls ?? [];
             if (!calls.length)
                 break;`, `            const calls = response.toolCalls ?? [];
@@ -84,8 +91,23 @@ export function subpromptRecordPatch(part, source, replace) {
                 tool_calls: calls.length ? toolCallJson(calls.map(call => ({ ...call, arguments: JSON.parse(redactJson(call.arguments)) }))) : null,
                 reasoning_content: response.reasoning == null ? null : thread.redact(response.reasoning),
                 reasoning_details: response.reasoningDetails?.length ? redactJson(response.reasoningDetails) : null }, draft);
+            // One provider response is one assistant message, followed by its
+            // complete ordered tool results. In particular, keep the reasoning
+            // and provider tool-call extensions on the same assistant exchange.
+            const assistant = { role: 'assistant', content: parent ? parent.content : response.content ?? null,
+                ...(calls.length ? { toolCalls: structuredClone(calls) } : {}) };
+            if (prompt.reasoning?.include !== false) {
+                const reasoning = parent ? parent.reasoning_content : thread.redact(response.reasoning ?? '');
+                const details = parent ? parseJson(parent.reasoning_details, null) :
+                    response.reasoningDetails?.length ? JSON.parse(redactJson(response.reasoningDetails)) : null;
+                if (reasoning != null && reasoning !== '') assistant.reasoning = reasoning;
+                if (Array.isArray(details) && details.length) assistant.reasoningDetails = details;
+            }
+            messages.push(assistant);
             if (!calls.length)
                 break;`);
+  source = replace(source, `                messages.push({ role: 'assistant', content: null, toolCalls: [{ id: call.id, name: call.name, arguments: call.arguments }] });
+`, "");
   source = replace(source, "this.runToolSpec(thread, target, call.arguments, execution, side)",
     "this.runToolSpec(thread, target, call.arguments, execution, side, parent ?? undefined)");
   source = replace(source, `                    // There is no before-store hook: this result is not written

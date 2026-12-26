@@ -17,13 +17,27 @@ export const toolOrderAgent = defineAgent({ name: "tool_order_probe", descriptio
   sideA: { prompt: "tool_order_prompt", stopOnResponse: true, maxSteps: 3 }, sideB: { human: true } });
 export const toolOrderPrompt = definePrompt({ name: "tool_order_prompt", model: "tool_order_model",
   toolDescription: "Inspect ordered tool calls", prompt: "Fixture tool order", includeChat: true,
-  tools: ["tool_order_throw", "tool_order_follow", "tool_order_nested"],
+  tools: ["tool_order_throw", "tool_order_follow", "tool_order_nested", "nested_reasoning_keep", "nested_reasoning_omit"],
   hooks: ["order_started", "order_before", "order_failure", "order_success", "order_done", "order_filter"] });
 
 export const orderNested = definePrompt({ name: "tool_order_nested", model: "tool_order_model",
   toolDescription: "Inspect nested ordered tool calls", prompt: "Fixture nested tool order",
   includeChat: false, requiredSchema: z.object({}), tools: ["tool_order_throw", "tool_order_nested_follow"],
   hooks: ["order_nested_start", "order_before", "order_nested_error", "order_nested_ok", "order_nested_done"] });
+function reasoningPrompt(include: boolean) {
+  return definePrompt({ name: include ? "nested_reasoning_keep" : "nested_reasoning_omit",
+    model: "tool_order_model", toolDescription: "Synthetic reasoning continuation",
+    prompt: "Fixture nested reasoning", includeChat: false,
+    reasoning: { include }, requiredSchema: z.object({}),
+    tools: ["reasoning_echo"] });
+}
+export const nestedReasoningKeep = reasoningPrompt(true);
+export const nestedReasoningOmit = reasoningPrompt(false);
+export const reasoningEcho = defineTool({ description: "Return a synthetic label", args: z.object({ value: z.string() }),
+  async execute(_state, { value }) { return { status: "success", result: value }; } });
+export const reasoningInspect = defineThreadEndpoint(async (_req, state) =>
+  Response.json(await state.getValue("nested-reasoning-requests")));
+
 export const orderNestedFollow = defineTool({ description: "Return a local fixture value", args: z.object({}),
   async execute(state) {
     await trace(state, "execute:" + successId);
@@ -113,11 +127,31 @@ export const orderFilter = defineHook({ id: "order_filter", hook: "filter_messag
 
 export const toolOrderModel = defineModel({ name: "tool_order_model", model: "tool-order-fixture",
   provider: (_config, context) => {
-    async function generate(req: ProviderRequest): Promise<ProviderResponse> {
+    async function generate(req: ProviderRequest, transport = "generate"): Promise<ProviderResponse> {
       const state = context?.state;
       if (!state) throw Error("Fixture missing thread state");
       const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
       const results = req.messages.filter(message => message.role === "tool");
+      if (req.messages[0]?.content === "Fixture nested reasoning") {
+        const observed = (await state.getValue("nested-reasoning-requests") as unknown[] | null) ?? [];
+        await state.setValue("nested-reasoning-requests", [...observed, { transport, messages: req.messages }]);
+        if (results.length) return { finishReason: "stop", usage, content: "fixture nested reasoning done" };
+        const opaque = (await state.getValue("nested-reasoning-opaque")) === true;
+        return { finishReason: "tool_calls", usage, content: "fixture one assistant",
+          ...(opaque ? {} : { reasoning: "fixture reasoning text" }),
+          reasoningDetails: [{ type: "encrypted", id: "fixture-opaque-id", data: "fixture-opaque-data", format: "fixture-v1" }],
+          toolCalls: ["first", "second"].map(value => ({ id: "fixture-reason-" + value,
+            name: "reasoning_echo", arguments: { value }, extraContent: { token: "fixture-" + value } })) };
+      }
+      const latest = req.messages.at(-1)?.content;
+      if (results.some(m => m.toolCallId === "fixture-reason-parent"))
+        return { finishReason: "stop", usage, content: "fixture reasoning parent done" };
+      if (typeof latest === "string" && latest.startsWith("run nested reasoning ")) {
+        if (latest.endsWith("generate")) await state.setEnv(key, "fixture-unused-secret", { type: "secret" });
+        await state.setValue("nested-reasoning-opaque", latest.endsWith("generate"));
+        return { finishReason: "tool_calls", usage, content: null,
+          toolCalls: [{ id: "fixture-reason-parent", name: latest.includes("omit") ? "nested_reasoning_omit" : "nested_reasoning_keep", arguments: {} }] };
+      }
       const nested = req.messages[0]?.content === "Fixture nested tool order";
       if (nested && results.length) {
         await trace(state, "nested:provider:results");
@@ -157,7 +191,6 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
         await state.setValue("tool-order-projection", req.messages);
         return { finishReason: "stop", usage, content: "fixture lost tool pairs" };
       }
-      const latest = req.messages.at(-1)?.content;
       await state.setValue("tool-order-interleave", latest === "fixture interleave");
       await state.setValue("tool-order-hide-success", latest === "fixture filter result");
       await trace(state, "provider:calls");
@@ -167,7 +200,7 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
       ] };
     }
     return { name: "Fixture", specificationVersion: "1", generate,
-      async stream(req) { return fixtureProviderStream(await generate(req)); } };
+      async stream(req) { return fixtureProviderStream(await generate(req, "stream")); } };
   } });
 
 export const toolOrderInspect = defineThreadEndpoint(async (_req, state) => {

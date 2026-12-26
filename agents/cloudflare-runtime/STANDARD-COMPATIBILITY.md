@@ -427,6 +427,22 @@ assembly. This does not verify direct named invocations, all recovery boundaries
 of partially written model-invoked traces, or nested context reconstruction from the
 stored records.
 
+For [reasoning continuation](https://standardagentspec.org/0.2.0/specification/threads/messages/#13-reasoning),
+a nested prompt now projects one assistant response with the entire ordered
+tool-call batch, followed by its corresponding results, rather than a separate
+assistant row per tool. The current assistant's reasoning text and opaque
+details stay on that response, using the persisted message when available.
+The SDK's per-call `extraContent` stays with each call in this in-memory
+exchange. With `reasoning.include: false`, neither reasoning field is sent in
+that continuation, without erasing the durable record. A workerd provider
+fixture observes both streaming and generated nested responses and both
+include settings (including detail-only output), verifies the two results
+and exact assistant request, and checks stored history after restart.
+This covers continuation through the same fixture model. Cross-provider
+reasoning format compatibility, fallback provenance, persistence/projection
+of provider-specific call extensions across sessions, and broader context
+hook interaction are still open.
+
 [Message deletion](https://standardagentspec.org/0.2.0/specification/threads/messages/#6-deleting-messages)
 uses the persisted calling order and the conversation's depth and parent
 ID to correlate tool results instead of interpreting a provider call ID as

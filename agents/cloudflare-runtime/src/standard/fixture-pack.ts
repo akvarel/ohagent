@@ -7,7 +7,7 @@ import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpr
   subpromptWithTools, subpromptWithoutTools, nestedHistorySystem, nestedHistoryFilter, nestedHistoryPrefilter, nestedTraceCreate, nestedTraceCreated, nestedTraceIds } from "./fixture-subprompt";
 import { orderBefore, orderDone, orderFailure, orderFilter, orderFollow, orderNested, orderNestedDone, orderNestedError,
   orderNestedFollow, orderNestedOk, orderNestedStart, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
-  toolOrderInspect, toolOrderModel, toolOrderPrompt } from "./fixture-tool-order";
+  toolOrderInspect, toolOrderModel, toolOrderPrompt, nestedReasoningKeep, nestedReasoningOmit, reasoningEcho, reasoningInspect } from "./fixture-tool-order";
 import { immediateChild, immediateChildPrompt, immediateInspection, immediateModel, immediateParent,
   immediateParentPrompt, immediateUpdate } from "./fixture-immediate";
 import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook, defineThreadEndpoint, defineController } from "@standardagents/spec";
@@ -346,7 +346,8 @@ export const fixturePack: PackedModule = {
     subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,
     subprompt_with_tools: async () => subpromptWithTools, subprompt_without_tools: async () => subpromptWithoutTools,
     probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
-    tool_order_prompt: async () => toolOrderPrompt, tool_order_nested: async () => orderNested, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
+    tool_order_prompt: async () => toolOrderPrompt, tool_order_nested: async () => orderNested,
+    nested_reasoning_keep: async () => nestedReasoningKeep, nested_reasoning_omit: async () => nestedReasoningOmit, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
     immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt,
     scoped_bootstrap_parent_prompt: async () => scopedParentPrompt, scoped_bootstrap_child_prompt: async () => scopedChildPrompt },
   models: { tool_choice_model: async () => choiceModel, tool_choice_fallback: async () => choiceFallback, handoff_fixture_model: async () => handoffFixtureModel, subprompt_router_model: async () => subpromptRouterModel,
@@ -355,7 +356,7 @@ export const fixturePack: PackedModule = {
     scoped_bootstrap_model: async () => scopedModel },
   tools: { tool_choice_record: async () => choiceRecord, arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
     queue_handoff: async () => queueHandoff, queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,
-    tool_order_throw: async () => orderThrow, tool_order_follow: async () => orderFollow, tool_order_nested_follow: async () => orderNestedFollow,
+    reasoning_echo: async () => reasoningEcho, tool_order_throw: async () => orderThrow, tool_order_follow: async () => orderFollow, tool_order_nested_follow: async () => orderNestedFollow,
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
     transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },
   hooks: { handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
@@ -376,6 +377,7 @@ export const fixturePack: PackedModule = {
     "test/immediate-object.patch": async () => immediateUpdate,
     "test/tool-choice.get": async () => choiceInspect,
     "test/tool-order.get": async () => toolOrderInspect,
+    "test/nested-reasoning.get": async () => reasoningInspect,
     "test/nested-handoff.get": async () => handoffNestedTrace,
     "test/subprompt.get": async () => subpromptObserved,
     "test/subprompt.post": async () => subpromptSeed,
