@@ -26,6 +26,32 @@ const model = defineModel({ name: "scripted", model: "secondary-model", capabili
     if (req.messages.some(m => m.role === "system" && JSON.stringify(m.content).includes("foreign-hook-verified")))
       throw Error("Parent requirement leaked after ownership transfer");
     const last = req.messages.at(-1);
+    if (last?.role === "user" && typeof last.content === "string" && last.content.startsWith('{"question":"queued prompt ')) {
+      const input = JSON.parse(last.content);
+      const state = context?.state;
+      if (!state) throw Error("Missing queued prompt state");
+      const calls = (await state.getValue("queued-prompt-observed") as unknown[] | null) ?? [];
+      await state.setValue("queued-prompt-observed", [...calls, { input, model: req.model, thread: state.threadId }]);
+      if (input.question === "queued prompt park") {
+        await state.injectMessage({ role: "assistant", content: "queued-prompt:provider-entered" });
+        await new Promise<void>(resolve => {
+          if (req.signal?.aborted) resolve();
+          else req.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }
+      if (input.question === "queued prompt next") {
+        return { finishReason: "tool_calls", usage, content: null,
+          toolCalls: [{ id: "queued-prompt-private-record", name: "record", arguments: {} }] };
+      }
+      return { finishReason: "stop", usage, content: "secondary:" + input.question };
+    }
+    if (last?.role === "tool" && last.toolCallId === "queued-prompt-private-record") {
+      const state = context?.state;
+      if (!state) throw Error("Missing queued prompt state");
+      const calls = (await state.getValue("queued-prompt-observed") as unknown[] | null) ?? [];
+      await state.setValue("queued-prompt-observed", [...calls, { toolResult: last.content, model: req.model, thread: state.threadId }]);
+      return { finishReason: "stop", usage, content: "secondary:queued prompt next" };
+    }
     if (last?.role === "user" && (JSON.stringify(last.content).includes("Handoff:") || Array.isArray(last.content))) {
       return { finishReason: "stop", usage, content: JSON.stringify({ fixture: "handoff-target",
         thread: context?.state?.threadId, agent: context?.state?.agentId, input: last,
@@ -42,6 +68,13 @@ const model = defineModel({ name: "scripted", model: "secondary-model", capabili
 } });
 const record = defineTool({ description: "Foreign private record implementation", args: z.object({}),
   async execute() { return { status: "success", result: "recorded-in-secondary" }; } });
+const queuePromptCaller = defineTool({ description: "Queue the private prompt by its declared name", args: z.object({}),
+  uses: ["probe_prompt"], async execute(state) {
+    state.queueTool("probe_prompt", { question: "  queued prompt park  ", discarded: true });
+    state.queueTool("probe_prompt", { question: 42 });
+    state.queueTool("probe_prompt", { question: "  queued prompt next  ", discarded: true });
+    return { status: "success", result: "queued" };
+  } });
 const beforeHook = defineHook({
   id: "foreign_before_system", hook: "after_system_message",
   async execute(state, message, context) {
@@ -71,7 +104,7 @@ export const secondaryFixture: PackedModule = {
   prompts: { probe_prompt: async () => prompt },
   models: { scripted: async () => model },
   hooks: { foreign_before_system: async () => beforeHook, foreign_system: async () => hook },
-  tools: { record: async () => record },
+  tools: { record: async () => record, queue_prompt_caller: async () => queuePromptCaller },
   effects: { private_effect: async () => privateEffect },
   threadEndpoints: {
     "foreign/queue.post": async () => defineThreadEndpoint((_req, state) => {
@@ -79,6 +112,10 @@ export const secondaryFixture: PackedModule = {
       state.queueTool("ohagent-standard-fixture/record", {});
       return Response.json({ queued: true });
     }),
+    "foreign/queue-prompt.post": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json(await state.invokeTool("queue_prompt_caller", {}))),
+    "foreign/queue-prompt.get": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json(await state.getValue("queued-prompt-observed"))),
     "foreign/global.get": async () => defineThreadEndpoint(async (_req, state) => {
       let visible = true;
       try { await state.loadAgent("~global/local_probe"); } catch { visible = false; }

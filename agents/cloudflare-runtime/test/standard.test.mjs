@@ -2423,6 +2423,50 @@ test("a tool queued by a foreign endpoint retains its originating package after 
   ]);
 });
 
+test("workerd recovers a named queued prompt in its original package without replaying the provider", async () => {
+  const id = await make("handler_probe");
+  const owner = { token: "fixture-owner" };
+  await turn(id, "handler-crash-fixture", hasText("handler:before-interruption"));
+  const accepted = await endpoint(id, "/foreign/queue-prompt", { ...owner, method: "POST" });
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.body.status, "success", JSON.stringify(accepted));
+  assert.equal(accepted.body.result, "queued");
+  assert(!(await post("/threads/status", id)).body.messages.some(message => message.metadata?.queued_tool));
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const started = await waitFor(id, hasText("queued-prompt:provider-entered"));
+  const claimed = started.messages.filter(message => message.metadata?.queued_tool);
+  assert.equal(claimed.length, 1);
+  assert(!started.messages.some(message => message.role === "tool"));
+  const callId = JSON.parse(claimed[0].tool_calls)[0].id;
+  const observed = question => ({ input: { question }, model: "secondary-model", thread: id.thread });
+  const readTrace = async () => (await endpoint(id, "/foreign/queue-prompt", owner)).body;
+  assert.deepEqual(await readTrace(), [observed("queued prompt park")]);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  const done = await waitFor(id, body => body.status.state === "idle" &&
+    body.messages.filter(message => message.role === "tool").length === 3);
+  const results = done.messages.filter(message => message.role === "tool");
+  assert.deepEqual(results.map(message => [message.name, message.tool_status]),
+    [["probe_prompt", "error"], ["probe_prompt", "error"], ["probe_prompt", "success"]]);
+  assert.equal(results[0].tool_call_id, callId);
+  assert.equal(results[0].metadata?.queued_tool_outcome, "interrupted");
+  assert.match(results[1].content, /question/);
+  assert.equal(results[2].content, "secondary:queued prompt next\n\nTool calls:\nrecord({}) → recorded-in-secondary");
+  assert.deepEqual(done.messages.filter(message => message.metadata?.queued_tool).map(message => JSON.parse(message.tool_calls)[0].id),
+    results.map(message => message.tool_call_id));
+  const expectedTrace = [observed("queued prompt park"), observed("queued prompt next"),
+    { toolResult: "recorded-in-secondary", model: "secondary-model", thread: id.thread }];
+  assert.deepEqual(await readTrace(), expectedTrace);
+  await mf.dispose();
+  mf = await start(dir);
+  const recovered = (await post("/threads/status", id)).body;
+  assert.deepEqual(recovered.messages, done.messages);
+  assert.deepEqual(await readTrace(), expectedTrace);
+});
+
 test("workerd records an interrupted queued tool once and executes its untouched successors", async () => {
   const id = await make("handler_probe");
   const owner = { token: "fixture-owner" };
