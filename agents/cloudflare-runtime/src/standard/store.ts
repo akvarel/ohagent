@@ -229,6 +229,8 @@ export class SqliteThreadStore {
   saveMessageDeletion(id: string, messages: Message[], removed: ReadonlySet<string>) {
     this.storage.transactionSync(() => {
       this.saveMessages(id, messages);
+      const draft = this.get<Message | null>(id, "model_draft", null);
+      if (draft?.parent_id && removed.has(draft.parent_id)) this.put(id, "model_draft", null);
       const queue = this.loadQueue(id);
       const remaining = queue.filter(entry => entry.kind !== "message" || !removed.has(entry.id));
       if (remaining.length !== queue.length) this.saveQueue(id, remaining);

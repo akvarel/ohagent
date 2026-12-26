@@ -2202,6 +2202,52 @@ test("nested provider chunks carry their durable depth and parent lineage", asyn
   assert.deepEqual(reopened.body.messages.filter(m => m.id === record.id), [record]);
 });
 
+test("active message deletion fences the deleted nested stream and its late results", async () => {
+  const owner = { token: "fixture-owner" };
+  for (const root of [true, false]) {
+    const id = await make("subprompt_probe");
+    assert.equal((await endpoint(id, "/test/subprompt", { ...owner, method: "POST" })).status, 200);
+    const previous = await turn(id, JSON.stringify({ name: "subprompt_vision", question: "independent prior trace" }),
+      s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture done"));
+    const c = connect(await upgrade(id, "?depth=2&reasoning=true", owner));
+    let removed, pending, after;
+    try {
+      assert.equal((await endpoint(id, "/messages", { ...owner, method: "POST",
+        data: { role: "user", content: JSON.stringify({ name: "subprompt_relay", question: "stream trace input" }) } })).status, 202);
+      const delta = await frameUntil(c, f => f.type === "message_chunk" && f.depth === 2);
+      pending = c.frames.find(f => f.type === "message_data" && f.message_id === delta.message_id).data;
+      const before = (await endpoint(id, "/messages?depth=2", owner)).body.messages;
+      const parent = before.find(m => m.id === pending.parent_id);
+      const caller = before.find(m => m.id === parent.parent_id);
+      assert.equal(parent.depth, 1);
+      assert.equal(caller.depth, 0);
+      removed = root ? caller : parent;
+      assert.equal((await endpoint(id, "/messages/" + removed.id, { ...owner, method: "DELETE" })).status, 200);
+      const cut = (await endpoint(id, "/messages?depth=2", owner)).body.messages;
+      assert(!cut.some(m => m.id === removed.id || m.parent_id === removed.id));
+      for (const m of previous.messages) assert.deepEqual(cut.find(x => x.id === m.id), m);
+      assert.equal((await endpoint(id, "/test/continue-stream", { ...owner, method: "POST" })).status, 200);
+      const end = await waitFor(id, s => s.status.state === "idle" || s.status.state === "failed");
+      assert(!end.messages.some(m => m.id === pending.id || m.parent_id === removed.id || m.parent_id === pending.parent_id));
+      assert(!end.messages.some(m => m.tool_call_id === JSON.parse(removed.tool_calls)[0].id));
+      assert.equal(end.status.state, "idle");
+      await frameUntil(c, f => f.type === "thread_status" && f.status.state === "idle");
+      assert(!c.frames.some(f => f.message_id === pending.id &&
+        (f.data?.status === "completed" || f.data?.status === "failed" || f.chunk === "read" || f.chunk === "reasoning")));
+      assert.equal((await endpoint(id, "/test/subprompt", owner)).body.length, 2, "no model replay of the deleted branch");
+      for (const m of previous.messages) assert.deepEqual(end.messages.find(x => x.id === m.id), m);
+      after = end.messages;
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await endpoint(id, "/messages?depth=2", owner)).body.messages, after);
+    const next = await turn(id, JSON.stringify({ name: "subprompt_vision", question: "independent next trace" }),
+      s => s.status.state === "idle" && s.messages.length > after.length && s.messages.at(-1)?.content === "fixture done");
+    assert.equal((await endpoint(id, "/test/subprompt", owner)).body.length, 3);
+    assert(!next.messages.some(m => m.id === pending.id || m.parent_id === removed.id));
+  }
+});
+
 test("workerd recovery settles the published root and nested draft identities without replay", async () => {
   const owner = { token: "fixture-owner" };
   for (const nested of [false, true]) {

@@ -1,3 +1,4 @@
+import { activeDeletionPatch } from "./active-deletion-patch.mjs";
 import { queuedPromptRecordPatch } from "./queued-prompt-record-patch.mjs";
 import { subpromptRecordPatch } from "./subprompt-record-patch.mjs";
 import { scopedBootstrapDeclarations, scopedBootstrapPatch } from "./scoped-bootstrap-patch.mjs";
@@ -581,6 +582,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = queuedClaimPatch(part, source, replace);
     source = subpromptRecordPatch(part, source, replace);
     source = queuedPromptRecordPatch(part, source, replace);
+    source = activeDeletionPatch(part, source, replace);
     if (part === "thread") {
       source = replace(source, `        } else {
             this.store.saveMessages(this.data.id, next);
