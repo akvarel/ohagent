@@ -22,9 +22,17 @@ export function queuedClaimPatch(part, source, replace) {
             const entry = tools[i];
             if (entry.kind === 'tool') await this.executeQueuedTool(entry);
         }`, `        for (const entry of tools) {
-            if (this.abort.signal.aborted) break;
+            if (this.abort.signal.aborted || this.handoffRequested) break;
             if (entry.kind === 'tool') await this.executeQueuedTool(entry);
         }`);
+  // A named queued handoff can change ownership between two model steps.
+  // Stop before assembling context with the old prompt or tool aliases;
+  // untouched queue entries stay durable for the next execution.
+  source = replace(source, `            await this.drainQueuedTools();
+            const request =`, `            await this.drainQueuedTools();
+            if (this.handoffRequested)
+                return { kind: 'turn', reason: this.endReason ?? 'forced_human_turn' };
+            const request =`);
   source = replace(source, `    async executeScopedQueuedTool(entry) {
         await this.thread.persist({`, `    async executeScopedQueuedTool(entry) {
         const draft = await this.thread.persist({`);

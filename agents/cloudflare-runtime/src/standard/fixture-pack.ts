@@ -41,7 +41,7 @@ const grandchildAgent = defineAgent({ name: "grandchild_probe", description: "Sy
   sideA: { prompt: "probe_prompt", stopOnResponse: true }, sideB: { human: true } });
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Synthetic probe",
   prompt: "Deterministic standard agent fixture", model: "scripted", includeChat: true,
-  tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe"], hooks: ["fixture_system"] });
+  tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe", "queue_handoff"], hooks: ["fixture_system"] });
 const model = defineModel({ name: "scripted", model: "scripted", provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -54,7 +54,8 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
     const foreignAlias = namedTools.find(t => t.startsWith("packed_probe_"));
     if (!foreignAlias || !namedTools.includes("probe")) throw Error("Tool alias collision");
     const foreign = input.includes("spawn-foreign");
-    const name = input.includes("handoff-foreign") ? foreignAlias
+    const name = input.includes("queue-handoff-foreign") ? "queue_handoff"
+      : input.includes("handoff-foreign") ? foreignAlias
       : input.includes("loop-probe") || input.includes("arithmetic") ? "arithmetic"
       : (foreign || input.includes("spawn-child")) ? "subagent_create"
       : input.includes("check-scope") ? "scope_probe"
@@ -62,7 +63,8 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
     if (name) return { finishReason: "tool_calls", usage, content: null,
       toolCalls: [{ id: crypto.randomUUID(), name, arguments: name === "subagent_create"
         ? { agent: foreign ? "foreign_worker" : "worker", name: foreign ? "foreign-child" : "fixture-child", arguments: { task: "child input" } }
-        : name === "arithmetic" ? { loop: input.includes("loop-probe") } : {} }] };
+        : name === "arithmetic" ? { loop: input.includes("loop-probe") }
+        : name === "queue_handoff" ? { successor: input.includes("with-successor") } : {} }] };
     return { finishReason: "stop", usage, content: "fixture-ok" };
   }
   return { name: "Fixture", specificationVersion: "1", generate, async stream(request) {
@@ -113,6 +115,16 @@ const recall = defineTool({ description: "Read a persisted value and file", args
   } });
 const probeTool = defineTool({ description: "Local tool whose name matches a foreign agent", args: z.object({}),
   async execute() { return { status: "success", result: "local-probe" }; } });
+const queueHandoff = defineTool({ description: "Queue a named synthetic handoff", args: z.object({ successor: z.boolean() }),
+  uses: ["@fixtures/secondary/probe", "queue_target"],
+  async execute(state, args) {
+    state.queueTool("@fixtures/secondary/probe", { task: "queued handoff" });
+    if (args.successor) {
+      state.queueTool("queue_target", { label: "after-handoff" });
+      return { status: "success", result: JSON.stringify({ flow: state.execution!.flowId }) };
+    }
+    return { status: "success", result: "queued handoff accepted" };
+  } });
 const queueTarget = defineTool({ description: "Synthetic queued target", args: z.object({ label: z.string() }),
   async execute(state, args) {
     if (args.label === "park") {
@@ -123,6 +135,8 @@ const queueTarget = defineTool({ description: "Synthetic queued target", args: z
         else signal.addEventListener("abort", () => resolve(), { once: true });
       });
     }
+    if (args.label === "after-handoff")
+      return { status: "success", result: JSON.stringify({ flow: state.execution!.flowId, agent: state.agentId }) };
     return { status: "success", result: "queued:" + args.label };
   } });
 const emptyQueueCaller = defineTool({ description: "Synthetic tool without dependencies", args: z.object({}), uses: [],
@@ -311,7 +325,7 @@ export const fixturePack: PackedModule = {
     tool_order_model: async () => toolOrderModel, perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel,
     scoped_bootstrap_model: async () => scopedModel },
   tools: { tool_choice_record: async () => choiceRecord, arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
-    queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,
+    queue_handoff: async () => queueHandoff, queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,
     tool_order_throw: async () => orderThrow, tool_order_follow: async () => orderFollow, tool_order_nested_follow: async () => orderNestedFollow,
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
     transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },

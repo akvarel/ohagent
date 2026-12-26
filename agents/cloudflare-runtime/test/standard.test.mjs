@@ -1389,6 +1389,46 @@ test("cross-package handoff uses a unique tool alias and keeps the original thre
   assert.equal(createdAgain.body.thread, parent.thread);
 });
 
+test("queued named handoff stops the source prompt before another model step", async () => {
+  const id = await make();
+  const transferred = await turn(id, "queue-handoff-foreign", body =>
+    hasText("Handed off to probe.")(body) && body.status.state !== "running");
+  assert.equal(transferred.status.state, "idle", JSON.stringify(transferred));
+  assert.equal(transferred.status.reason, "forced_human_turn");
+  const calls = transferred.messages.filter(message => message.metadata?.queued_tool);
+  assert.equal(calls.length, 1);
+  const result = transferred.messages.find(message => message.role === "tool" && message.name === "@fixtures/secondary/probe");
+  assert(result, JSON.stringify(transferred));
+  assert.equal(result.tool_status, "success");
+  assert.equal(result.tool_call_id, JSON.parse(calls[0].tool_calls)[0].id);
+  assert.equal(transferred.messages.at(-1).id, result.id, "no model request in the old turn after handoff");
+  assert.equal(transferred.children.length, 0);
+  await mf.dispose();
+  mf = await start(dir);
+  const recovered = (await post("/threads/status", id)).body;
+  assert.deepEqual(recovered.messages, transferred.messages);
+  const resumed = await turn(id, "continue after queued handoff", hasText("secondary-ok"));
+  assert(hasText("recorded-in-secondary")(resumed));
+  assert.equal(resumed.messages.filter(message => message.metadata?.queued_tool).length, 1);
+  assert.equal(resumed.messages.filter(message => message.content === "Handed off to probe.").length, 1);
+
+  const withSuccessor = await make();
+  const completed = await turn(withSuccessor, "queue-handoff-foreign-with-successor", body =>
+    hasText("secondary-ok")(body) && body.status.state === "idle");
+  const source = completed.messages.find(message => message.role === "tool" && message.name === "queue_handoff");
+  const next = completed.messages.find(message => message.role === "tool" && message.name === "queue_target");
+  assert(source && next, JSON.stringify(completed));
+  const sourceFlow = JSON.parse(source.content).flow;
+  const successor = JSON.parse(next.content);
+  assert(sourceFlow && successor.flow);
+  assert.notEqual(successor.flow, sourceFlow, "the successor gets a new execution");
+  assert.equal(successor.agent, "@fixtures/secondary/probe");
+  const queued = completed.messages.filter(message => message.metadata?.queued_tool);
+  assert.deepEqual(queued.map(message => JSON.parse(message.tool_calls)[0].function.name), ["@fixtures/secondary/probe", "queue_target"]);
+  assert.equal(JSON.parse(queued[1].tool_calls)[0].id, next.tool_call_id);
+  assert.equal(completed.messages.filter(message => message.content === "Handed off to probe.").length, 1);
+});
+
 test("direct handoff activates namespaced parent hooks before ownership changes", async () => {
   const parent = await make("handoff_only");
   const isSnapshot = message => message.content?.startsWith('{"fixture":"handoff"');
