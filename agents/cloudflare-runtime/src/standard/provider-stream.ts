@@ -25,7 +25,7 @@ export function requiredToolOutcome(request: ProviderRequest, response: Provider
 }
 
 export type ModelDraft = {
-  id: string; createdAt: number; prompt: string; depth?: number; parentId?: string; published: boolean; content: string; reasoning: string;
+  id: string; createdAt: number; prompt: string; depth?: number; parentId?: string; published: boolean; persistenceFailed?: boolean; content: string; reasoning: string;
 };
 
 export function modelDraftRecord(draft: ModelDraft): Message {
@@ -53,10 +53,10 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
       else reasoning += chunk.delta;
       if (publish) {
         const first = !draft.published;
-        draft.published = true;
         draft.content = content;
         draft.reasoning = reasoning;
         publish(chunk.type === "content-delta" ? "content" : "reasoning", chunk.delta, first);
+        draft.published = true;
       }
     } else if (chunk.type === "tool-call-start") {
       if (calls.has(chunk.id)) throw Error("Duplicate streamed tool ID");

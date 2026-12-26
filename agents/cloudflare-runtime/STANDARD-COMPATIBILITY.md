@@ -314,6 +314,14 @@ on the socket and absent from HTTP history. Visible deltas reach both sockets;
 transient reasoning deltas reach only the opted-in socket, whereas finalized
 reasoning and opaque reasoning details reach both and match HTTP after reconnect.
 A failed partial stream settles the same draft without retrying published output.
+The first published delta now has a durable identity-only marker. The final
+message write and marker clearance are one SQLite transaction. If the
+execution is lost, the recovery pump settles that ID as failed without
+reconstructing raw partial text or reasoning, or retrying the provider.
+A workerd fault after the final message write but before clearance rolls
+back the full transaction; a renewed recovery alarm survives restart
+without a new client turn. Recovery emits a single failed record; after a
+subsequent successful stream and restart, completed history is unchanged.
 Broader nested-prompt message projection and built-in/provider-specific
 streaming parity are still open.
 
@@ -449,8 +457,16 @@ a fixture verifies a literal secret is masked in stored and streamed records
 without publishing nested chunks.
 This is not a streaming redaction guarantee: split/dynamically changed
 secrets, provider-native stream parity, interrupted storage/handoff,
-multi-delta queued delivery and pending-draft recovery after restart
-remain unverified. The client API is still fixture-only.
+multi-delta queued delivery and live deletion/termination during streaming
+remain unverified. A root and depth-two fixture now interrupt a parked
+provider after the first published delta, restart workerd, and recover the
+original pending ID, parent, depth, timestamp and prompt as one failed
+record with the recovered failed run status on its reconnecting socket.
+No partial raw output is stored by the recovery marker and the provider
+observations do not increase. Recovery is an authority bookkeeping write rather than a
+replay of the message creation hooks. This does not cover every failure
+around first-marker persistence, post-settlement hooks or Stop recovery.
+The client API is still fixture-only.
 
 [Tool choice `none`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)
 is sent with unchanged definitions. Both streamed and generated responses

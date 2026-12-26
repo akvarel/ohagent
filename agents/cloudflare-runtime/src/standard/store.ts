@@ -39,7 +39,8 @@ export class SqliteThreadStore {
     readonly pauseFixtureHandoffAfterCommit?: (content: string) => Promise<void> | undefined,
     private readonly beforeFixtureQueueCommit?: (content: string) => void,
     readonly pauseFixtureChildMessageAfterCommit?: (content: string) => Promise<void> | undefined,
-    readonly pauseFixtureChildResultAfterCommit?: (content: string) => Promise<void> | undefined) {
+    readonly pauseFixtureChildResultAfterCommit?: (content: string) => Promise<void> | undefined,
+    private readonly beforeFixtureModelSettlement?: (message: Message) => void) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -177,6 +178,48 @@ export class SqliteThreadStore {
   saveMessages(id: string, messages: Message[]) {
     this.beforeFixtureMessageWrite?.(messages);
     this.put(id, "messages", messages);
+  }
+  // Persist only the published identity, never raw live provider deltas.
+  beginModelDraft(id: string, draft: Message) {
+    this.storage.transactionSync(() => {
+      if (this.deletionRoot(id)) throw Error("Thread is being deleted");
+      if (this.get<Message | null>(id, "model_draft", null)) throw Error("Unsettled model draft");
+      this.put(id, "model_draft", draft);
+    });
+  }
+  saveModelSettlement(id: string, messages: Message[], message: Message) {
+    this.storage.transactionSync(() => {
+      const draft = this.get<Message | null>(id, "model_draft", null);
+      if (draft && draft.id !== message.id) throw Error("Model draft identity changed");
+      if (draft) {
+        // The published lineage is authoritative across final-message hooks.
+        message.depth = draft.depth;
+        message.parent_id = draft.parent_id;
+        message.created_at = draft.created_at;
+      }
+      this.saveMessages(id, messages);
+      if (draft) {
+        this.beforeFixtureModelSettlement?.(message);
+        this.put(id, "model_draft", null);
+      }
+    });
+  }
+  recoverModelDraft(id: string, messages: Message[], outcome: "interrupted" | "aborted") {
+    if (this.deletionRoot(id)) return null;
+    const draft = this.get<Message | null>(id, "model_draft", null);
+    if (!draft) return null;
+    // The final message and marker are atomically settled. Keep this check
+    // for old/partially migrated records; never create a duplicate or orphan.
+    const exists = messages.some(message => message.id === draft.id);
+    const parentExists = !draft.parent_id || messages.some(message => message.id === draft.parent_id);
+    const failed: Message | null = !exists && parentExists ? { ...draft, status: "failed",
+      metadata: { ...draft.metadata, model_draft_outcome: outcome } } : null;
+    this.storage.transactionSync(() => {
+      if (failed) this.saveMessages(id, [...messages, failed]);
+      this.put(id, "model_draft", null);
+    });
+    if (failed) messages.push(failed);
+    return failed;
   }
   #ackQueuedMessage(id: string, messageId: string) {
     const queue = this.loadQueue(id);

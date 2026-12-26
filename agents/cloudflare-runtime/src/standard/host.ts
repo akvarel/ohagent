@@ -28,6 +28,7 @@ export interface StandardEndpointIngress {
   managedAdmin?(caller: ThreadUser, env: StandardEnv): boolean | Promise<boolean>;
   pauseFixtureHandlerClaim?(message: Message, env: StandardEnv): Promise<void> | undefined;
   beforeFixtureMessageWrite?(messages: readonly Message[]): void;
+  beforeFixtureModelSettlement?(message: Message): void;
   beforeFixtureHandoffCommit?(content: string): void;
   beforeFixtureQueueCommit?(content: string): void;
   pauseFixtureChildMessageAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
@@ -120,6 +121,8 @@ class CloudRuntime extends Runtime {
     const store = this.store as unknown as SqliteThreadStore;
     if (store.deletionRoot(thread.threadId)) return;
     const stopped = this.hasRecordedStop(thread);
+    const settledDraft = store.recoverModelDraft(thread.threadId, thread.messages, stopped ? "aborted" : "interrupted");
+    if (settledDraft) this.notify({ type: "message", threadId: thread.threadId, message: settledDraft });
     this.finishQueuedTool(thread, stopped ? "aborted" : "interrupted");
     const recovered = store.finishHandler(thread.threadId, thread.messages, stopped ? "aborted" : "interrupted");
     if (!recovered) return;
@@ -206,7 +209,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         ingress?.testClientApi && ingress.pauseFixtureChildMessageAfterCommit
           ? content => ingress.pauseFixtureChildMessageAfterCommit?.(content, env) : undefined,
         ingress?.testClientApi && ingress.pauseFixtureChildResultAfterCommit
-          ? content => ingress.pauseFixtureChildResultAfterCommit?.(content, env) : undefined);
+          ? content => ingress.pauseFixtureChildResultAfterCommit?.(content, env) : undefined,
+        ingress?.testClientApi ? ingress.beforeFixtureModelSettlement : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }
@@ -299,6 +303,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             : { state: "failed", since: Date.now() * 1000, reason: "execution_lost" };
           this.#store.save(row);
           thread.data.status = row.status;
+          runtime.notify({ type: "status", threadId: row.id, status: row.status });
         }
         await runtime.drainDueEffects(thread);
         const first = this.#store.loadQueue(row.id)[0];
@@ -311,6 +316,10 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         for (const row of this.#store.list()) {
           if (row.terminated || this.#store.deletionRoot(row.id)) continue;
           if (this.#store.loadQueue(row.id).length) next = Math.min(next, Date.now() + 1);
+          // A failed settlement may leave work even after the execution
+          // settled and the input queue emptied. Preserve a recovery wake.
+          if (this.#store.get<Message | null>(row.id, "model_draft", null))
+            next = Math.min(next, Date.now() + (ingress?.testClientApi ? ingress.fixtureRecoveryAlarmMs?.(this.env) ?? 30_000 : 30_000));
           for (const eff of this.#store.loadEffects(row.id)) next = Math.min(next, Math.ceil(eff.scheduledAt / 1000));
         }
         if (Number.isFinite(next)) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next));

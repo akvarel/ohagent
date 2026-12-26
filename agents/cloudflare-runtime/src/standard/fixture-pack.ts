@@ -70,8 +70,12 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
   return { name: "Fixture", specificationVersion: "1", generate, async stream(request) {
     const last = request.messages.at(-1);
     const input = last?.role === "user" ? JSON.stringify(last.content) : "";
-    if (!input.includes("stream-reply-fixture") && !input.includes("stream-error-fixture") && !input.includes("stream-stop-fixture"))
+    if (!input.includes("stream-reply-fixture") && !input.includes("stream-error-fixture") && !input.includes("stream-stop-fixture") && !input.includes("stream-settle-failure-fixture"))
       return fixtureProviderStream(await generate(request));
+    if (input.includes("stream-stop-fixture") || input.includes("stream-settle-failure-fixture")) {
+      const n = await context?.state?.getValue("stream-recovery-count") as number | null;
+      await context?.state?.setValue("stream-recovery-count", (n ?? 0) + 1);
+    }
     return (async function* (): AsyncGenerator<ProviderStreamChunk> {
       yield { type: "reasoning-delta", delta: "check " };
       yield { type: "content-delta", delta: "visible " };
@@ -88,7 +92,7 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
         if (Date.now() >= until) throw Error("Stream fixture gate timed out");
         await new Promise(resolve => setTimeout(resolve, 10));
       }
-      yield { type: "content-delta", delta: "answer" };
+      yield { type: "content-delta", delta: input.includes("stream-settle-failure-fixture") ? "rollback answer" : "answer" };
       yield { type: "reasoning-delta", delta: "done" };
       yield { type: "finish", finishReason: "stop", usage: { promptTokens: 7, completionTokens: 8, totalTokens: 15 },
         reasoningDetails: [{ type: "encrypted", id: "fixture-detail", data: "fixture-opaque" }] };
@@ -402,6 +406,8 @@ export const fixturePack: PackedModule = {
       await state.setValue("continue-handler", true);
       return Response.json({ ok: true });
     }),
+    "test/stream-recovery.get": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json(await state.getValue("stream-recovery-count"))),
     "test/continue-stream.post": async () => defineThreadEndpoint(async (_req, state) => {
       await state.setValue("continue-model-stream", true);
       return Response.json({ ok: true });

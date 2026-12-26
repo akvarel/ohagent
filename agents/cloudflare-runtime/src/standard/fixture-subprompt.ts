@@ -98,6 +98,12 @@ function reader(name: string, supportsImages: boolean) {
         return (async function* (): AsyncGenerator<ProviderStreamChunk> {
           yield { type: "content-delta", delta: "fixture " };
           yield { type: "reasoning-delta", delta: "fixture nested " };
+          if (JSON.stringify(request.messages.at(-1)?.content).includes("parked stream trace input")) {
+            await new Promise<void>(resolve => {
+              if (request.signal?.aborted) resolve();
+              else request.signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          }
           const until = Date.now() + 3000;
           while (!await context?.state?.getValue("continue-model-stream")) {
             request.signal?.throwIfAborted();

@@ -35,6 +35,9 @@ const host = standardHost(new Map([
         throw Error("Injected message write failure");
       }
     },
+    beforeFixtureModelSettlement(message) {
+      if (message.content === "visible rollback answer") throw Error("Injected model settlement transaction failure");
+    },
     beforeFixtureHandoffCommit(content) {
       if (content === "Handoff: rollback") throw Error("Injected handoff transaction failure");
     },

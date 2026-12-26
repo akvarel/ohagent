@@ -2202,6 +2202,94 @@ test("nested provider chunks carry their durable depth and parent lineage", asyn
   assert.deepEqual(reopened.body.messages.filter(m => m.id === record.id), [record]);
 });
 
+test("workerd recovery settles the published root and nested draft identities without replay", async () => {
+  const owner = { token: "fixture-owner" };
+  for (const nested of [false, true]) {
+    const id = await make(nested ? "subprompt_probe" : "probe");
+    if (nested) assert.equal((await endpoint(id, "/test/subprompt", { ...owner, method: "POST" })).status, 200);
+    const c = connect(await upgrade(id, "?depth=2&reasoning=true", owner));
+    let pending;
+    try {
+      const input = nested ? JSON.stringify({ name: "subprompt_relay", question: "parked stream trace input" }) : "stream-stop-fixture";
+      assert.equal((await endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content: input } })).status, 202);
+      const delta = await frameUntil(c, f => f.type === "message_chunk" && f.depth === (nested ? 2 : 0));
+      pending = c.frames.find(f => f.type === "message_data" && f.message_id === delta.message_id).data;
+      assert.equal(pending.status, "pending");
+      const history = await endpoint(id, "/messages?depth=2", owner);
+      assert(!history.body.messages.some(m => m.id === pending.id));
+      if (nested) assert(history.body.messages.some(m => m.id === pending.parent_id && m.depth === 1));
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir);
+    const reconnected = connect(await upgrade(id, "?depth=2&reasoning=true", owner));
+    let recovered;
+    try {
+      await frameUntil(reconnected, f => f.type === "thread_status");
+      assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+      const final = await waitFor(id, s => s.status.state === "failed" && s.status.reason === "execution_lost");
+      recovered = final.messages.find(m => m.id === pending.id);
+      assert(recovered, "the published ID must settle after eviction");
+      assert.equal(recovered.status, "failed");
+      assert.equal(recovered.depth, pending.depth);
+      assert.equal(recovered.parent_id, pending.parent_id);
+      assert.equal(recovered.prompt, pending.prompt);
+      assert.equal(recovered.created_at, pending.created_at);
+      assert.equal(recovered.content, null, "partial raw content must not be reconstructed");
+      assert.equal(recovered.reasoning_content, null);
+      const settled = await frameUntil(reconnected, f => f.type === "message_data" && f.message_id === pending.id && f.data.status === "failed");
+      assert.deepEqual(settled.data, recovered);
+      const lost = await frameUntil(reconnected, f => f.type === "thread_status" && f.status.reason === "execution_lost");
+      assert.deepEqual(lost.status, final.status);
+      assert(!reconnected.frames.some(f => f.type === "message_chunk" || f.type === "reasoning_chunk"));
+      const readback = await endpoint(id, "/messages?depth=2", owner);
+      assert.deepEqual(readback.body.messages.filter(m => m.id === pending.id), [recovered]);
+      const count = await endpoint(id, nested ? "/test/subprompt" : "/test/stream-recovery", owner);
+      assert.equal(nested ? count.body.length : count.body, 1);
+    } finally { reconnected.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await endpoint(id, "/messages?depth=2", owner)).body.messages.filter(m => m.id === pending.id), [recovered]);
+  }
+});
+
+test("model draft final write and marker clearance roll back together", async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make(), owner = { token: "fixture-owner" };
+  const c = connect(await upgrade(id, "", owner));
+  let mid;
+  try {
+    assert.equal((await endpoint(id, "/messages", { ...owner, method: "POST",
+      data: { role: "user", content: "stream-settle-failure-fixture" } })).status, 202);
+    mid = (await frameUntil(c, f => f.type === "message_chunk")).message_id;
+    assert.equal((await endpoint(id, "/test/continue-stream", { ...owner, method: "POST" })).status, 200);
+    await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+    const before = await endpoint(id, "/messages", owner);
+    assert(!before.body.messages.some(m => m.id === mid), "fault after final write rolls back its record");
+    assert(!c.frames.some(f => f.type === "message_data" && f.message_id === mid && f.data.status === "completed"));
+  } finally { c.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  // No thread endpoint or new input starts a pump. The existing recovery
+  // alarm must survive the final-write failure and wake the restarted object.
+  const failed = await waitFor(id, s => s.messages.some(m => m.id === mid && m.status === "failed"), { timeout: 8000 });
+  assert.deepEqual(failed.messages.filter(m => m.id === mid).map(m => [m.status, m.content, m.metadata.model_draft_outcome]),
+    [["failed", null, "interrupted"]]);
+  assert.equal((await endpoint(id, "/test/stream-recovery", owner)).body, 1);
+  // A normal new stream settles successfully and must not leave a stale marker.
+  const next = await turn(id, "stream-reply-fixture", s => s.status.state === "idle" && hasText("visible answer")(s));
+  const result = next.messages.find(m => m.content === "visible answer");
+  assert.equal(result.status, "completed");
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+  await sleep(100);
+  const final = await endpoint(id, "/messages", owner);
+  assert.deepEqual(final.body.messages.filter(m => m.id === result.id), [result]);
+  assert.equal(final.body.messages.filter(m => m.id === mid).length, 1);
+  assert.equal((await endpoint(id, "/test/stream-recovery", owner)).body, 1);
+});
+
 test("a failed or stopped nested stream settles the same draft without replay", async () => {
   const owner = { token: "fixture-owner" };
   for (const stop of [false, true]) {

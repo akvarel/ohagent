@@ -581,6 +581,17 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = queuedClaimPatch(part, source, replace);
     source = subpromptRecordPatch(part, source, replace);
     source = queuedPromptRecordPatch(part, source, replace);
+    if (part === "thread") {
+      source = replace(source, `        } else {
+            this.store.saveMessages(this.data.id, next);
+        }
+        this.messages.push(message);`, `        } else if (presentation && acceptedId) {
+            this.store.saveModelSettlement(this.data.id, next, message);
+        } else {
+            this.store.saveMessages(this.data.id, next);
+        }
+        this.messages.push(message);`);
+    }
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");

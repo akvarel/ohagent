@@ -34,7 +34,17 @@ export function streamPatch(part, source, replace) {
                         },
                     };
                     const publish = required ? undefined : (kind, chunk, first) => {
-                        if (first) this.notify({ type: 'message', threadId: thread.threadId, message: modelDraftRecord(draft) });
+                        if (first) {
+                            const record = modelDraftRecord(draft);
+                            try {
+                                thread.store.beginModelDraft(thread.threadId, record);
+                            } catch (error) {
+                                draft.persistenceFailed = true;
+                                throw error;
+                            }
+                            draft.published = true;
+                            this.notify({ type: 'message', threadId: thread.threadId, message: record });
+                        }
                         this.notify({ type: 'model_chunk', threadId: thread.threadId,
                             messageId: draft.id, depth: draft.depth ?? 0, kind, chunk });
                     };
@@ -74,7 +84,7 @@ export function streamPatch(part, source, replace) {
                     }
                     return response;`);
   source = replace(source, "                    lastError = error;",
-    "                    if (error instanceof ProviderToolChoiceError || draft?.published || request.signal?.aborted) throw error;\n                    lastError = error;");
+    "                    if (error instanceof ProviderToolChoiceError || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw error;\n                    lastError = error;");
   source = replace(source, `            let response;
             try {
                 response = await this.runtime.callModel(this.thread, prompt, request);`, `            let response;
