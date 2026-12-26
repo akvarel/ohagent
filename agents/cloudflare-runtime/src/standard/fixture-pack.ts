@@ -29,7 +29,7 @@ const agent = defineAgent({ name: "probe", description: "Synthetic proof of tran
       { agent: "child_probe", as: "worker", maxInstances: 2, initUserMessageProperty: "task" },
       { agent: "@fixtures/secondary/probe", as: "foreign_worker", maxInstances: 1, initUserMessageProperty: "task" },
     ] }, sideB: { human: true } });
-const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler", hooks: ["fixture_message_commit", "fixture_queued_result"],
+const handlerAgent = defineAgent({ name: "handler_probe", description: "Synthetic handler", hooks: ["fixture_message_commit", "fixture_queued_result", "fixture_depth"],
   sideA: { handler: "mirror", subagents: [
     { agent: "child_probe", as: "immediate_child", immediate: true, optional: "IMMEDIATE_FIXTURE" },
   ] }, sideB: { human: true } });
@@ -198,6 +198,15 @@ const fixtureMessageCommit = defineHook({
     }
   },
 });
+// Deliberately create known-depth records independently of nested prompt execution.
+const fixtureDepth = defineHook({ id: "fixture_depth", hook: "before_create_message",
+  async execute(_state, message) {
+    if (message.role === "assistant" && typeof message.content === "string") {
+      const match = /^depth-fixture:([12]):(visible|silent)$/.exec(message.content);
+      if (match) return { ...message, depth: Number(match[1]), silent: match[2] === "silent" };
+    }
+    return message;
+  } });
 const fixtureQueuedResult = defineHook({
   id: "fixture_queued_result", hook: "tool_call_done",
   async execute(state, _call, result) {
@@ -241,6 +250,12 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
     if (input.content === "queue-tool-fixture") {
       const result = await state.invokeTool("queue_caller", {});
       await state.injectMessage({ role: "assistant", content: "queue-caller:" + result.result });
+    }
+    if (input.content === "depth-filter-fixture") {
+      for (const depth of [1, 2]) for (const visibility of ["visible", "silent"]) {
+        await state.injectMessage({ role: "assistant", content: `depth-fixture:${depth}:${visibility}` });
+      }
+      state.emit("depth-fixture", { completed: true });
     }
     if (input.content === "silent-reply") state.emit("mirror", { fixture: true });
     if (input.content === "read-immediate-fixture") {
@@ -330,7 +345,7 @@ export const fixturePack: PackedModule = {
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
     transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },
   hooks: { handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
-    fixture_queued_result: async () => fixtureQueuedResult, snapshot_system: async () => snapshotSystem,
+    fixture_queued_result: async () => fixtureQueuedResult, fixture_depth: async () => fixtureDepth, snapshot_system: async () => snapshotSystem,
     order_started: async () => orderStarted, order_before: async () => orderBefore, order_failure: async () => orderFailure,
     order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter,
     order_nested_start: async () => orderNestedStart, order_nested_error: async () => orderNestedError,

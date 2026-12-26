@@ -1896,6 +1896,83 @@ test("stream tickets are exact-path, authenticated, single-use and durable", asy
   assert.equal(otherTenant.status, 403);
 });
 
+test("stream ticket expiry and original caller survive authority restart", async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make("handler_probe");
+  const before = Date.now();
+  const issued = await streamTicket(streamPath(id));
+  assert.equal(issued.status, 200);
+  const { ticket, expires_in } = await issued.json();
+  const after = Date.now();
+  const name = "ohagent.standard.stream-ticket-authority.v1";
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const hash = createHash("sha256").update(ticket).digest("hex");
+  const [row] = await db.exec("SELECT token,path,expires,caller FROM sa_stream_tickets WHERE token=?", hash);
+  assert.equal(row.token, hash);
+  assert.equal(row.path, streamPath(id));
+  assert.equal(expires_in, 45);
+  assert(row.expires >= before + expires_in * 1000 && row.expires <= after + expires_in * 1000);
+  assert.equal(JSON.parse(row.caller).id, "owner");
+  // Advance only this durable fixture's expiry boundary, rather than a
+  // wall-clock sleep in every CI run. The HTTP redemption still uses real time.
+  await db.exec("UPDATE sa_stream_tickets SET expires=? WHERE token=?", Date.now() - 1, hash);
+  await mf.dispose();
+  mf = await start(dir);
+  const expired = await upgrade(id, "?ticket=" + ticket, { token: "fixture-owner" });
+  assert.equal(expired.status, 401);
+  assert.equal((await expired.json()).error.code, "unauthenticated");
+  const visitor = await (await streamTicket(streamPath(id), "fixture-visitor")).json();
+  const denied = await upgrade(id, "?ticket=" + visitor.ticket, { token: "fixture-owner" });
+  assert.equal(denied.status, 403, "a ticket cannot inherit the bearer caller's permissions");
+  await denied.json();
+  const fresh = await (await streamTicket(streamPath(id))).json();
+  const c = connect(await upgrade(id, "?ticket=" + fresh.ticket, { token: "fixture-visitor" }));
+  try { assert.equal((await frameUntil(c, f => f.type === "thread_status")).status.state, "idle"); }
+  finally { c.ws.close(1000); }
+});
+
+test("stream depth and silent filters match HTTP history without filtering status or events", async () => {
+  const id = await make("handler_probe"), owner = { token: "fixture-owner" };
+  const specs = ["", "?depth=1", "?depth=1&includeSilent=true", "?depth=2&includeSilent=true"];
+  const clients = [];
+  try {
+    for (const query of specs) clients.push(connect(await upgrade(id, query, owner)));
+    for (const c of clients) await frameUntil(c, f => f.type === "thread_status");
+    const result = await turn(id, "depth-filter-fixture", s => s.status.state === "idle" && hasText("handler:depth-filter-fixture")(s));
+    const expected = [[], ["depth-fixture:1:visible"], ["depth-fixture:1:visible", "depth-fixture:1:silent"],
+      ["depth-fixture:1:visible", "depth-fixture:1:silent", "depth-fixture:2:visible", "depth-fixture:2:silent"]];
+    assert.equal(result.messages.filter(m => m.depth > 0).length, 4);
+    for (const [index, c] of clients.entries()) {
+      await frameUntil(c, f => f.type === "message_data" && f.data.content === "handler:depth-filter-fixture");
+      const event = await frameUntil(c, f => f.type === "event" && f.eventType === "depth-fixture");
+      assert.deepEqual(event.data, { completed: true });
+      assert(c.frames.some(f => f.type === "thread_status" && f.status.state === "running"));
+      const history = await endpoint(id, "/messages" + specs[index], owner);
+      assert.equal(history.status, 200);
+      const records = c.frames.filter(f => f.type === "message_data" && f.depth > 0);
+      assert.deepEqual(records.map(f => f.data.content), expected[index]);
+      assert.deepEqual(history.body.messages.filter(m => m.depth > 0).map(m => m.content), expected[index]);
+      for (const frame of records) {
+        assert.equal(frame.depth, frame.data.depth);
+        assert.equal(frame.message_id, frame.data.id);
+        assert.deepEqual(frame.data, history.body.messages.find(m => m.id === frame.message_id));
+      }
+    }
+  } finally { for (const c of clients) c.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const persisted = await endpoint(id, "/messages?depth=2&includeSilent=true", owner);
+  assert.equal(persisted.body.messages.filter(m => m.depth > 0).length, 4);
+  const c = connect(await upgrade(id, "?depth=2&includeSilent=true", owner));
+  try {
+    await frameUntil(c, f => f.type === "thread_status");
+    c.ws.send("stream_ping");
+    await frameUntil(c, f => f === "stream_pong");
+    assert.deepEqual(c.frames.map(f => f.type ?? f), ["thread_status", "stream_pong"], "no historical replay");
+  } finally { c.ws.close(1000); }
+});
+
 test("stream emits first status, pending, settled, events and filtered message data with private heartbeat", async () => {
   const id = await make("handler_probe");
   const c1 = connect(await upgrade(id, "", { token: "fixture-owner" }));
