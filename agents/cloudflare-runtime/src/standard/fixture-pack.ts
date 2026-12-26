@@ -79,6 +79,11 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
     return (async function* (): AsyncGenerator<ProviderStreamChunk> {
       yield { type: "reasoning-delta", delta: "check " };
       yield { type: "content-delta", delta: "visible " };
+      if (input.includes("stream-stop-fixture-noncooperative")) {
+        // Hold the provider after publication and deliberately ignore AbortSignal
+        // so the test can restart before the accepted Stop settles.
+        await new Promise<void>(() => {});
+      }
       if (input.includes("stream-stop-fixture")) {
         const signal = request.signal!;
         await new Promise((_, reject) => {

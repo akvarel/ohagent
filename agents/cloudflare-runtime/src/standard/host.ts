@@ -315,7 +315,10 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         let next = Infinity;
         for (const row of this.#store.list()) {
           if (row.terminated || this.#store.deletionRoot(row.id)) continue;
-          if (this.#store.loadQueue(row.id).length) next = Math.min(next, Date.now() + 1);
+          if (this.#store.loadQueue(row.id).length ||
+              (row.status.state === "running" && !runtime.isBusy(row.id) &&
+                this.#store.get<number | null>(row.id, "user_stop_since", null) === row.status.since))
+            next = Math.min(next, Date.now() + 1);
           // A failed settlement may leave work even after the execution
           // settled and the input queue emptied. Preserve a recovery wake.
           if (this.#store.get<Message | null>(row.id, "model_draft", null))
@@ -459,11 +462,15 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           ? endpointError(423, "thread_terminated", "Thread cannot accept work")
           : endpointError(503, "thread_deleting", "Thread is being deleted");
       if (stop) {
-        if (record.status.state === "running" && this.#runtime?.isBusy(threadId)) {
-          // Save the request for this run before signaling. A later run
-          // has a different start timestamp and never inherits the stop.
+        if (record.status.state === "running" && !record.terminated) {
+          // The durable running record can outlive its in-memory execution.
+          // Bind Stop to that exact run even when this object was evicted.
+          // A later execution has its own timestamp and clears the marker.
+          const busy = this.#runtime?.isBusy(threadId);
           this.#store.put(threadId, "user_stop_since", record.status.since);
-          this.#runtime.abortByUser(threadId);
+          if (busy) this.#runtime!.abortByUser(threadId);
+          else await this.#kick();
+          await this.ctx.storage.sync();
         }
         return Response.json({ status: "stopped" });
       }

@@ -473,7 +473,8 @@ record with the recovered failed run status on its reconnecting socket.
 No partial raw output is stored by the recovery marker and the provider
 observations do not increase. Recovery is an authority bookkeeping write rather than a
 replay of the message creation hooks. This does not cover every failure
-around first-marker persistence, post-settlement hooks or Stop recovery.
+around first-marker persistence or post-settlement hooks. Recorded Stop recovery
+is covered at the boundaries described below.
 The client API is still fixture-only.
 
 [Tool choice `none`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)
@@ -553,14 +554,25 @@ invocation lineage, or interrupted queued incremental streaming. A separate
 foreign queued prompt fixture checks the pending and completed record and
 one content chunk under its committed claim, with owner lifecycle hooks.
 
-The fixture also exercises authenticated HTTP Stop. Stop signals only an active
+The fixture also exercises authenticated HTTP Stop. Stop signals an active
 execution, settles it as idle with `aborted_by_user`, leaves the thread open,
 and does not emit a new frame or store a message on an idle repeat. Tests cover
 a canceled provider stream, a cooperative handler, a handler awaiting a QuickJS
-guest, and delivery of a later queued message. Package-side synchronous code or external side effects that do
-not obey the abort signal cannot be rolled back by Stop. Recovery of a recorded
-stop across a crash still needs explicit fault-injection coverage. The fixture
-is not a deployment profile.
+guest, and delivery of a later queued message. Package-side synchronous code or
+external side effects that do not obey the abort signal cannot be rolled back.
+A workerd restart fixture parks a deliberately noncooperative provider after
+its first published delta and queues an independent successor. When Stop is
+accepted before eviction, the existing alarm recovers the exact run; when
+requested after eviction but before recovery, Stop now binds to the durable
+running record and wakes recovery instead of returning a false success.
+Both paths settle the published identity once with null content/reasoning
+and an aborted outcome, publish the idle aborted status before successor
+execution, preserve the queued successor's ID and leave the thread open.
+Neither path replays the interrupted provider; another restart and a later
+independent turn show that the stop does not leak into later executions.
+Denied Stop and an idle repeat remain harmless. This does not cover every
+stop/settlement storage failure, cancellation race, nested or external effect.
+The fixture is not a deployment profile.
 
 The fixture now lists executable package entry agents and supports creating,
 listing, reading and updating client-managed threads. The identity resolver
@@ -793,7 +805,7 @@ delivery.
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and transitive scoped discovery (direct GET/POST with local paths covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Named queued handoff between model steps and an untouched successor are verified without a crash. Named queued prompt recovery at the nested provider boundary, schema rejection, and originating package scope are verified. Test queued handoff recovery, broader nested effect recovery, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
-| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and additional active message deletion boundaries, stop recovery and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
+| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and additional active message deletion boundaries, other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 

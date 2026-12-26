@@ -2298,6 +2298,71 @@ test("workerd recovery settles the published root and nested draft identities wi
   }
 });
 
+test("Stop accepted around eviction settles the published stream without replay", async () => {
+  const owner = { token: "fixture-owner" }, submit = { ...owner, method: "POST" };
+  for (const beforeRestart of [false, true]) {
+    await mf.dispose();
+    // In the first case no watchdog can win the race with a new Stop request.
+    // In the second the recorded Stop must be recovered by the existing alarm.
+    mf = await start(dir, false, false, beforeRestart);
+    const id = await make(), c = connect(await upgrade(id, "?reasoning=true", owner));
+    let pending, queued, running;
+    try {
+      assert.equal((await endpoint(id, "/messages", { ...submit,
+        data: { role: "user", content: "stream-stop-fixture-noncooperative" } })).status, 202);
+      const delta = await frameUntil(c, f => f.type === "message_chunk");
+      pending = c.frames.find(f => f.type === "message_data" && f.message_id === delta.message_id).data;
+      assert.equal(pending.status, "pending");
+      running = (await post("/threads/status", id)).body.status;
+      assert.equal(running.state, "running");
+      queued = await endpoint(id, "/messages", { ...submit,
+        data: { role: "user", content: "successor after Stop recovery" } });
+      assert.equal(queued.status, 202);
+      if (beforeRestart) {
+        assert.deepEqual(await endpoint(id, "/stop", submit), { status: 200, body: { status: "stopped" } });
+        assert.deepEqual((await post("/threads/status", id)).body.status, running,
+          "Stop is accepted but the noncooperative provider has not settled");
+      }
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir, false, false, beforeRestart);
+    const reconnect = connect(await upgrade(id, "?reasoning=true", owner));
+    let recovered, final;
+    try {
+      await frameUntil(reconnect, f => f.type === "thread_status");
+      if (!beforeRestart) {
+        assert.deepEqual((await post("/threads/status", id)).body.status, running);
+        assert.equal((await endpoint(id, "/stop", { token: "fixture-visitor", method: "POST" })).status, 403);
+        assert.deepEqual(await endpoint(id, "/stop", submit), { status: 200, body: { status: "stopped" } });
+      }
+      final = await waitFor(id, s => s.status.state === "idle" &&
+        s.messages.some(m => m.id === queued.body.messageId) && s.messages.some(m => m.content === "fixture-ok"), { timeout: 8000 });
+      recovered = final.messages.find(m => m.id === pending.id);
+      assert(recovered, "published identity settled");
+      assert.deepEqual([recovered.status, recovered.content, recovered.reasoning_content, recovered.created_at,
+        recovered.depth, recovered.parent_id, recovered.prompt, recovered.metadata.model_draft_outcome],
+        ["failed", null, null, pending.created_at, pending.depth, pending.parent_id, pending.prompt, "aborted"]);
+      const stopped = await frameUntil(reconnect, f => f.type === "thread_status" && f.status.reason === "aborted_by_user");
+      assert.equal(stopped.status.state, "idle");
+      const settled = await frameUntil(reconnect, f => f.type === "message_data" && f.message_id === pending.id && f.data.status === "failed");
+      assert.deepEqual(settled.data, recovered);
+      assert(!reconnect.frames.some(f => f.message_id === pending.id && (f.type === "message_chunk" || f.type === "reasoning_chunk")));
+      assert(!reconnect.frames.some(f => f.type === "thread_status" && f.status.reason === "execution_lost"));
+      assert.equal(final.messages.filter(m => m.id === queued.body.messageId).length, 1);
+      assert.equal(final.terminated, null);
+      assert.equal((await endpoint(id, "/test/stream-recovery", owner)).body, 1);
+      assert.deepEqual(await endpoint(id, "/stop", submit), { status: 200, body: { status: "stopped" } });
+    } finally { reconnect.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await endpoint(id, "/messages", owner)).body.messages, final.messages);
+    const next = await turn(id, "independent turn after recovered stop",
+      s => s.status.state === "idle" && s.messages.filter(m => m.content === "fixture-ok").length === 2);
+    assert.equal(next.messages.filter(m => m.id === pending.id).length, 1);
+    assert.equal((await endpoint(id, "/test/stream-recovery", owner)).body, 1);
+  }
+});
+
 test("model draft final write and marker clearance roll back together", async () => {
   await mf.dispose();
   mf = await start(dir, false, false, true);
