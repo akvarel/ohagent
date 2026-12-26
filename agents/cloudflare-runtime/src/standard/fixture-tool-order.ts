@@ -24,7 +24,7 @@ export const orderNested = definePrompt({ name: "tool_order_nested", model: "too
   toolDescription: "Inspect nested ordered tool calls", prompt: "Fixture nested tool order",
   includeChat: false, requiredSchema: z.object({}), tools: ["tool_order_throw", "tool_order_nested_follow"],
   hooks: ["order_nested_start", "order_before", "order_nested_error", "order_nested_ok", "order_nested_done"] });
-export const orderNestedFollow = defineTool({ description: "Return a local fixture value without a stored tool row", args: z.object({}),
+export const orderNestedFollow = defineTool({ description: "Return a local fixture value", args: z.object({}),
   async execute(state) {
     await trace(state, "execute:" + successId);
     return { status: "success", result: "fixture result: " + await state.env(key) };
@@ -52,7 +52,8 @@ export const orderNestedDone = defineHook({ id: "order_nested_done", hook: "tool
     const { messages } = await state.getMessages();
     const text = result.result ?? result.error ?? "";
     const expected = text.startsWith("nested handled ") && text.includes("[redacted:" + key + "]") &&
-      !messages.some(message => message.tool_call_id === call.id);
+      messages.some(message => message.depth === 1 && message.tool_call_id === call.id &&
+        message.tool_status === result.status && message.content === text);
     await trace(state, "nested:done:" + call.id + ":" + (expected ? result.status : "unexpected"));
     // Observers cannot rewrite what the next provider receives.
     result.result = "ignored observer mutation";

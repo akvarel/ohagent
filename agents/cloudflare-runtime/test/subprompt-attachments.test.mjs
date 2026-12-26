@@ -53,7 +53,7 @@ test("workerd projects only selected thread-local attachments into sub-prompt to
         const status = await request("/threads/status", id);
         assert.equal(status.status, 200);
         body = status.body;
-        if (body.messages.filter(m => m.role === "assistant" && m.content === "fixture done").length === count) {
+        if (body.messages.filter(m => m.depth === 0 && m.role === "assistant" && m.content === "fixture done").length === count) {
           return body.messages.filter(m => m.role === "tool").at(-1)?.content;
         }
         await sleep(20);

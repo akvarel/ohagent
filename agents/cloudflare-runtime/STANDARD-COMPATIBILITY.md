@@ -307,8 +307,7 @@ A second fixture uses a trusted message hook to create known-depth visible
 and silent records at depths 1 and 2. Four concurrent sockets receive exactly
 their HTTP history selection, while status and application events reach every
 socket. The recorded depths and IDs survive restart and a reconnect receives
-no replay. This checks message-data filtering, not native nested prompt
-persistence or nested model chunk delivery.
+no replay. This checks message-data filtering independently of native prompt execution.
 With the client fixture enabled, assistant turns consume the Standard provider
 stream. A workerd test gates the second provider delta until the first is visible
 on the socket and absent from HTTP history. Visible deltas reach both sockets;
@@ -326,8 +325,7 @@ model, and a plain initial user message when attachments are omitted. Named
 prompt tools preserve the configuration through another nested call after restart.
 A malformed path, directory, or file that exists only in another thread fails
 the call before provider invocation; no URL is fetched. This does not verify
-provider-native document inputs, nested trace persistence or the full nested
-context and hook lifecycle.
+provider-native document inputs or the full nested context and hook lifecycle.
 
 [Prompt input validation §5.2](https://standardagentspec.org/0.2.0/specification/prompts/#52-schema-usage)
 uses the parsed tool arguments for both initial text and attachment selection.
@@ -345,8 +343,8 @@ tool exchanges, not the nested prompt's in-memory exchanges. The two-sided
 workerd fixture checks hook transformations without history edits, a silent
 input that becomes eligible only on the next assembly, and a completed
 same-side call/result across restart. It excludes the unfinished calling tool
-and the other side's tool data and reasoning. Full nested execution provenance,
-trace persistence and tool lifecycle hooks remain open.
+and the other side's tool data and reasoning. Full nested execution provenance, direct and queued named prompt traces,
+and the full tool lifecycle remain open.
 
 A workerd fault-injection test rejects the first durable write of an accepted
 queue message. The live cache cannot mark it present until SQLite saves it.
@@ -403,10 +401,24 @@ completion hooks. The first call can throw and the second still runs. Start
 and done events carry their respective call IDs and status; literal stored
 secret values in result/error text are masked after result hooks and before
 the next nested provider request. Completion observers cannot rewrite that
-text or status. The nested exchanges are in memory: only the parent tool
-result is a stored row and runs its before-store hook. This does not cover
-nested agent/prompt tool result hooks, provider-native functions, nested
-history/streaming parity, or completion hooks across Stop/handoff.
+text or status. For model-invoked prompts the before-store hook and durable
+nested tool result now precede the completion observer. This does not cover
+nested agent/prompt tool result hooks, provider-native functions, direct or
+queued named prompt trace, nested incremental streaming, or completion hooks
+across Stop/handoff.
+
+[Message lineage](https://standardagentspec.org/0.2.0/specification/threads/messages/)
+for model-invoked prompt tools now records validated initial input, local file
+references, assistant calls and responses, and returned tool records with the
+calling message ID and incremented depth. Workerd traverses two prompt levels,
+checks reasoning text/details and nested message lifecycle hooks, matches the
+same stored records on depth-filtered HTTP and WebSocket reads, and verifies
+exact records after restart. Root context and handler delivery exclude nested
+rows; the independent nested provider context still uses its existing request
+assembly. This does not verify streaming deltas of nested models, direct and
+queued named invocations, cancellation/recovery of partially written traces,
+recursive deletion of traces, or nested context reconstruction from the
+stored records.
 
 [Tool choice `none`](https://standardagentspec.org/0.2.0/specification/prompts/#42-tool-choice-behavior)
 is sent with unchanged definitions. Both streamed and generated responses
@@ -672,7 +684,7 @@ references in the original thread, no later source tools or model requests,
 and a durable target owner and input after restart. A separate input naming
 another thread's file leaves the original owner in place and the source
 prompts finish normally with the validation error. This does not establish
-nested trace persistence, queued handoffs, or all source/target hook timing.
+complete trace settlement across a handoff, queued handoffs with mapped input, or all source/target hook timing.
 
 A [queue recovery](https://standardagentspec.org/0.2.0/infrastructure/runtime/#9-queue-and-delivery-semantics)
 fixture parks the source turn after the ownership-and-input transaction,
@@ -710,7 +722,7 @@ delivery.
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and transitive scoped discovery (direct GET/POST with local paths covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Named queued handoff between model steps and an untouched successor are verified without a crash. Named queued prompt recovery at the nested provider boundary, schema rejection, and originating package scope are verified. Test queued handoff recovery, broader nested effect recovery, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
-| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, nested prompt depth persistence/chunk delivery, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
+| [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection, stop recovery and broader cancellation, provider-specific stream parity, nested named invocation traces and nested chunk delivery, and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 

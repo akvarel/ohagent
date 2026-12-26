@@ -2056,6 +2056,49 @@ test("ordered tool failures stay in the turn with committed and redacted results
   });
 });
 
+test("model-invoked nested prompts retain parent message lineage and decoded depth records", async () => {
+  const id = await make("subprompt_probe"), owner = { token: "fixture-owner" };
+  assert.equal((await endpoint(id, "/test/subprompt", { ...owner, method: "POST" })).status, 200);
+  const c0 = connect(await upgrade(id, "", owner));
+  const c2 = connect(await upgrade(id, "?depth=2&includeSilent=true", owner));
+  let records;
+  try {
+    const final = await turn(id, JSON.stringify({ name: "subprompt_relay", question: "  TRACE INPUT  " }),
+      s => s.status.state === "idle" && s.messages.some(m => m.depth === 0 && m.content === "fixture done"));
+    const rootCall = final.messages.find(m => m.depth === 0 && m.tool_calls?.includes("subprompt_relay"));
+    const relayCall = final.messages.find(m => m.depth === 1 && m.tool_calls?.includes("subprompt_vision"));
+    assert(rootCall && relayCall, "both actual calling messages must be persisted");
+    records = final.messages.filter(m => m.depth > 0);
+    assert.deepEqual(records.map(m => [m.depth, m.role, m.prompt]), [
+      [1, "user", "subprompt_relay"], [1, "assistant", "subprompt_relay"],
+      [2, "user", "subprompt_vision"], [2, "assistant", "subprompt_vision"],
+      [1, "tool", "subprompt_relay"], [1, "assistant", "subprompt_relay"],
+    ]);
+    for (const m of records) assert.equal(m.parent_id, m.depth === 1 ? rootCall.id : relayCall.id);
+    assert.equal(records[0].content, "trace input");
+    assert.equal(records[2].content, "trace input");
+    assert.deepEqual(records[2].attachments.map(a => [a.path, a.mimeType, a.size]), [["/one.png", "image/png", 3]]);
+    assert.equal(records[3].content, "fixture read");
+    assert.equal(records[3].reasoning_content, "fixture nested reasoning");
+    assert.deepEqual(JSON.parse(records[3].reasoning_details), [{ type: "encrypted", id: "trace-detail", data: "fixture nested opaque" }]);
+    assert.deepEqual(records.map(m => m.metadata.traceHook ?? null), [null, null, "subprompt_vision", "subprompt_vision", null, null]);
+    const hookIds = await endpoint(id, "/test/nested-trace-ids", owner);
+    assert.deepEqual(hookIds.body, [records[2].id, records[3].id]);
+    assert.equal(records[4].tool_call_id, JSON.parse(relayCall.tool_calls)[0].id);
+    assert.equal(records[4].tool_status, "success");
+    for (const c of [c0, c2]) await frameUntil(c, f => f.type === "message_data" && f.depth === 0 && f.data.content === "fixture done");
+    assert(!c0.frames.some(f => f.type === "message_data" && f.depth > 0));
+    assert.deepEqual(c2.frames.filter(f => f.type === "message_data" && f.depth > 0).map(f => f.message_id), records.map(m => m.id));
+    const http = await endpoint(id, "/messages?depth=2&includeSilent=true", owner);
+    for (const f of c2.frames.filter(f => f.type === "message_data" && f.depth > 0))
+      assert.deepEqual(f.data, http.body.messages.find(m => m.id === f.message_id));
+  } finally { c0.ws.close(1000); c2.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = await post("/threads/status", id);
+  assert.deepEqual(reopened.body.messages.filter(m => m.depth > 0), records);
+});
+
 test("nested runtime functions use their prompt's lifecycle hooks and redact provider results in workerd", async () => {
   const id = await make("tool_order_probe");
   const owner = { token: "fixture-owner" };
@@ -2063,14 +2106,17 @@ test("nested runtime functions use their prompt's lifecycle hooks and redact pro
   try {
     const state = await turn(id, "run nested tools", body =>
       hasText("fixture finished nested tools")(body) && body.status.state === "idle");
-    const rows = state.messages.filter(row => row.role === "tool");
-    assert.deepEqual(rows.map(row => row.tool_call_id), ["fixture-nested"], "only the parent result is persisted");
+    const rows = state.messages.filter(row => row.role === "tool" && row.depth === 0);
+    assert.deepEqual(rows.map(row => row.tool_call_id), ["fixture-nested"], "root tool result stays at depth zero");
+    const inner = state.messages.filter(row => row.role === "tool" && row.depth === 1);
+    assert.deepEqual(inner.map(row => [row.tool_call_id, row.tool_status]), [["fixture-failure", "error"], ["fixture-success", "success"]]);
+    assert(inner.every(row => row.content.includes("[redacted:TOOL_FIXTURE_SECRET]")));
     const inspection = await endpoint(id, "/test/tool-order", owner);
     assert.equal(inspection.status, 200);
     assert.deepEqual(inspection.body.trace, [
       "parent:provider:call", "start:fixture-nested", "nested:provider:calls",
-      "nested:start:fixture-failure", "execute:fixture-failure", "nested:failure:fixture-failure", "nested:done:fixture-failure:error",
-      "nested:start:fixture-success", "execute:fixture-success", "nested:success:fixture-success", "nested:done:fixture-success:success",
+      "nested:start:fixture-failure", "execute:fixture-failure", "before:fixture-failure", "nested:failure:fixture-failure", "nested:done:fixture-failure:error",
+      "nested:start:fixture-success", "execute:fixture-success", "before:fixture-success", "nested:success:fixture-success", "nested:done:fixture-success:success",
       "nested:provider:results", "before:fixture-nested", "success:fixture-nested", "done:fixture-nested:success", "parent:provider:results",
     ]);
     const expected = [

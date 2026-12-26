@@ -19,7 +19,19 @@ export const subpromptRelay = definePrompt({ name: "subprompt_relay", toolDescri
   prompt: "subprompt relay", model: "subprompt_router_model", includeChat: false, requiredSchema: args,
   tools: [config("subprompt_vision")] });
 export const subpromptVision = definePrompt({ name: "subprompt_vision", toolDescription: "Read a synthetic image",
-  prompt: "vision fixture", model: "subprompt_vision_model", includeChat: false, requiredSchema: args });
+  prompt: "vision fixture", model: "subprompt_vision_model", includeChat: false, requiredSchema: args, hooks: ["nested_trace_create", "nested_trace_created"] });
+export const nestedTraceCreate = defineHook({ id: "nested_trace_create", hook: "before_create_message",
+  async execute(_state, message, context) {
+    return { ...message, metadata: { ...message.metadata, traceHook: context.source.kind === "prompt" ? context.source.promptName : "wrong" } };
+  } });
+export const nestedTraceCreated = defineHook({ id: "nested_trace_created", hook: "after_create_message",
+  async execute(state, message, context) {
+    if (context.source.kind !== "prompt" || context.source.promptName !== "subprompt_vision" ||
+        !(await state.getMessage(message.id))) throw Error("Missing committed nested trace record");
+    const ids = await state.getValue("nested-trace-created") as string[] | null;
+    await state.setValue("nested-trace-created", [...(ids ?? []), message.id]);
+  } });
+export const nestedTraceIds = defineThreadEndpoint(async (_req, state) => Response.json(await state.getValue("nested-trace-created")));
 export const subpromptText = definePrompt({ name: "subprompt_text", toolDescription: "Read without vision",
   prompt: "text fixture", model: "subprompt_text_model", includeChat: false, requiredSchema: args });
 export const subpromptStripped = definePrompt({ name: "subprompt_stripped", toolDescription: "Observe the validated selected property",
@@ -72,7 +84,10 @@ function reader(name: string, supportsImages: boolean) {
       if (!state) throw Error("Missing synthetic provider context");
       const history = (await state.getValue("subprompt-observed") as ProviderRequest["messages"][] | null) ?? [];
       await state.setValue("subprompt-observed", [...history, request.messages]);
-      return { finishReason: "stop", usage, content: "fixture read" };
+      return { finishReason: "stop", usage, content: "fixture read",
+        ...(JSON.stringify(request.messages.at(-1)?.content).includes("trace input") ? {
+          reasoning: "fixture nested reasoning", reasoningDetails: [{ type: "encrypted" as const, id: "trace-detail", data: "fixture nested opaque" }],
+        } : {}) };
     }) });
 }
 export const subpromptVisionModel = reader("subprompt_vision_model", true);

@@ -4,7 +4,7 @@ import { handoffFixtureBase, handoffFixtureModel, handoffFixturePrompt, handoffN
   handoffNestedRelay, handoffNestedRoot, handoffNestedTrace, handoffOnly, handoffReverse, handoffReversePrompt, handoffWrongSurface } from "./fixture-handoff";
 import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpromptText, subpromptRouterModel,
   subpromptVisionModel, subpromptTextModel, subpromptObserved, subpromptSeed, subpromptStripped,
-  subpromptWithTools, subpromptWithoutTools, nestedHistorySystem, nestedHistoryFilter, nestedHistoryPrefilter } from "./fixture-subprompt";
+  subpromptWithTools, subpromptWithoutTools, nestedHistorySystem, nestedHistoryFilter, nestedHistoryPrefilter, nestedTraceCreate, nestedTraceCreated, nestedTraceIds } from "./fixture-subprompt";
 import { orderBefore, orderDone, orderFailure, orderFilter, orderFollow, orderNested, orderNestedDone, orderNestedError,
   orderNestedFollow, orderNestedOk, orderNestedStart, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
   toolOrderInspect, toolOrderModel, toolOrderPrompt } from "./fixture-tool-order";
@@ -352,10 +352,11 @@ export const fixturePack: PackedModule = {
     order_nested_ok: async () => orderNestedOk, order_nested_done: async () => orderNestedDone,
     snapshot_filter: async () => snapshotFilter, snapshot_prefilter: async () => snapshotPrefilter,
     nested_history_system: async () => nestedHistorySystem, nested_history_filter: async () => nestedHistoryFilter,
-    nested_history_prefilter: async () => nestedHistoryPrefilter },
+    nested_history_prefilter: async () => nestedHistoryPrefilter, nested_trace_create: async () => nestedTraceCreate, nested_trace_created: async () => nestedTraceCreated },
   handlers: { mirror: async () => mirror, transfer_sender: async () => transferSender },
   effects: { tick: async () => tick, alarm_queue: async () => alarmQueue },
   threadEndpoints: {
+    "test/nested-trace-ids.get": async () => nestedTraceIds,
     "test/scoped-attachment-fixture.post": async () => scopedAttachmentFixture,
     "test/immediate-object.get": async () => immediateInspection,
     "test/immediate-object.patch": async () => immediateUpdate,
