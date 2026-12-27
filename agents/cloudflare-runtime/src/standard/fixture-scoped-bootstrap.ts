@@ -47,7 +47,7 @@ export const scopedChildPrompt = definePrompt({ name: "scoped_bootstrap_child_pr
     { name: "FIXTURE_SCOPED_DEFAULT", type: "secret", description: "Synthetic value with a prompt default", required: true, scoped: true },
     { name: "FIXTURE_SCOPED_OPTIONAL", type: "secret", description: "Optional synthetic value", required: false, scoped: true },
     { name: "FIXTURE_NOT_SCOPED", type: "secret", description: "Unrelated synthetic requirement", required: true },
-  ], env: { FIXTURE_SCOPED_DEFAULT: "fixture-bootstrap-default-value" } });
+  ], env: { FIXTURE_SCOPED_DEFAULT: "fixture-bootstrap-default-value", FIXTURE_NOT_SCOPED: "fixture-ordinary-default" } });
 export const scopedModel = defineModel({ name: "scoped_bootstrap_model", model: "scoped-fixture", provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };

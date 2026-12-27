@@ -1391,6 +1391,49 @@ test("cross-package handoff uses a unique tool alias and keeps the original thre
   assert.equal(createdAgain.body.thread, parent.thread);
 });
 
+test("required root prompt variables gate context and provider until resolved", async () => {
+  const id = await make("required_env_probe"), owner = { token: "fixture-owner" };
+  const initial = await endpoint(id, "/test/required-env", owner);
+  assert.deepEqual(initial.body, { hooks: 0, calls: 0, observed: null });
+  const firstSocket = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await post("/threads/message", { ...id, content: "missing both" })).status, 202);
+    const event = await frameUntil(firstSocket, f => f.type === "event" && f.eventType === "required_variables_missing");
+    assert.deepEqual(event.data, { names: ["FIXTURE_ROOT_A", "FIXTURE_ROOT_Z"] });
+  } finally { firstSocket.ws.close(1000); }
+  const first = await waitFor(id, state =>
+    state.status.state !== "running" && state.messages.some(m => m.content === "missing both"));
+  assert.equal(first.status.state, "failed", JSON.stringify(first));
+  assert.equal(first.status.reason, "required_variables_missing");
+  assert.deepEqual(first.messages.map(m => m.role), ["user"]);
+  assert.deepEqual((await endpoint(id, "/test/required-env", owner)).body, initial.body);
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/test/required-env", { ...owner, method: "POST", data: { text: "" } })).status, 200);
+    assert.equal((await post("/threads/message", { ...id, content: "missing one" })).status, 202);
+    const event = await frameUntil(c, f => f.type === "event" && f.eventType === "required_variables_missing");
+    assert.deepEqual(event.data, { names: ["FIXTURE_ROOT_Z"] });
+  } finally { c.ws.close(1000); }
+  const second = await waitFor(id, state => state.status.state === "failed" && hasText("missing one")(state));
+  assert.equal(second.status.reason, "required_variables_missing");
+  assert.deepEqual(second.messages.map(m => m.role), ["user", "user"]);
+  assert.deepEqual((await endpoint(id, "/test/required-env", owner)).body, initial.body);
+  const secret = "synthetic-required-secret-value-1234";
+  assert.equal((await endpoint(id, "/test/required-env", { ...owner, method: "POST", data: { secret } })).status, 200);
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = (await post("/threads/status", id)).body;
+  assert.deepEqual(reopened.messages, second.messages);
+  assert.deepEqual(reopened.status, second.status);
+  const result = await turn(id, "all supplied", state => state.status.state === "idle" && hasText("required-env-done")(state));
+  assert.deepEqual(result.messages.map(m => m.role), ["user", "user", "user", "assistant"]);
+  assert(!JSON.stringify(result).includes(secret));
+  assert.deepEqual((await endpoint(id, "/test/required-env", owner)).body, {
+    hooks: 1, calls: 1, observed: { emptyResolved: true, secretResolved: true, agentDefault: true,
+      promptDefault: true, threadWins: true, instanceResolved: true, optionalMissing: true, secretInPrompt: false },
+  });
+});
+
 test("named queued lifecycle calls reach hidden children without exposing them to the model", async () => {
   const parent = await make("lifecycle_queue_probe");
   const completed = await turn(parent, "lifecycle-queue", state =>
@@ -3835,7 +3878,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "@ohagent/standardagent-portability-fixture/portable_probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/lifecycle_queue_handler", "ohagent-standard-fixture/lifecycle_queue_probe", "ohagent-standard-fixture/perspectives_probe",
-    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
+    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/required_env_probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
     "ohagent-standard-fixture/tool_choice_parent",
     "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
