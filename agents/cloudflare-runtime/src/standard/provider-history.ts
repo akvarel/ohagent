@@ -5,7 +5,8 @@ type Results = Map<string, ProviderToolMessage>;
 // Providers need one contiguous tool exchange per assistant request. A
 // trusted tool or hook can inject input before its result, so the persisted
 // chronology can differ from this provider-only view.
-export function pairToolResults(history: readonly ProviderMessage[]): ProviderMessage[] {
+export function pairToolResults(history: readonly ProviderMessage[],
+  derive?: (original: ProviderAssistantMessage, projected: ProviderAssistantMessage) => void): ProviderMessage[] {
   const groups = new Map<ProviderAssistantMessage, Results>();
   const pending = new Map<string, { name: string; results: Results }>();
   const visible: ProviderMessage[] = [];
@@ -30,14 +31,18 @@ export function pairToolResults(history: readonly ProviderMessage[]): ProviderMe
     const results = groups.get(message)!;
     const { toolCalls, ...textOnly } = message;
     const answered = toolCalls.filter(call => results.has(call.id));
-    if (answered.length)
-      return [{ ...textOnly, toolCalls: answered }, ...answered.map(call => results.get(call.id)!)];
+    if (answered.length) {
+      const projected = { ...textOnly, toolCalls: answered };
+      derive?.(message, projected);
+      return [projected, ...answered.map(call => results.get(call.id)!)];
+    }
 
     // Omit unanswered calls without undoing a history filter or manufacturing
     // results for work that was stopped. Preserve any visible assistant text.
     // The pinned runtime can also produce content parts for an attachment.
     const content: unknown = textOnly.content;
     const visibleText = typeof content === "string" ? content.trim() !== "" : Array.isArray(content) && content.length > 0;
+    if (visibleText) derive?.(message, textOnly);
     return visibleText ? [textOnly] : [];
   });
 }

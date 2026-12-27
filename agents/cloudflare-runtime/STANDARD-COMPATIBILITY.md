@@ -449,10 +449,28 @@ the primary. Both stream and generate prove that the primary retains its own
 details and extensions, neither provider receives the other's, and both
 durable details remain after restart. Before the fix the fallback received
 the primary's opaque data. This is conservative nested-loop isolation, not
-general provider-format negotiation: cloned or modified prefilter rows and
-inherited caller rows have no verified origin. Root history across sessions,
-provider-specific call-extension persistence and broader hook interaction
-remain open.
+general provider-format negotiation: cloned or modified prefilter rows
+remain unverifiable unless provenance can be established.
+
+Root model responses now commit a private, keyed fingerprint of the actual
+configured model/provider and a bound source-message snapshot in the same
+SQLite transaction as the final record (and published marker settlement).
+The fingerprint uses the qualified model, package revision, model ID, factory
+source, resolved connection slots, provider protocol/name and effective
+provider options; it does not expose credentials or rely on provider-returned
+metadata. The projection preserves only attributable details, including across
+restart when that fingerprint matches; changed source rows, unknown legacy
+origins, or mismatched dispatch configuration omit opaque details while
+retaining portable text and the stored record. Deletion removes the private
+origin with its message. Workerd forces root primary → fallback → primary,
+then restarts twice with unchanged and changed connection slots: only the
+matching primary retains its details, and both recorded details remain
+unchanged. The existing two-sided restart and nested tests also pass.
+This establishes local configured-provider attribution, not proof of
+an upstream router's actual backend or cross-provider format conversion.
+Dynamic createFetch configurations do not get durable fingerprints.
+Root provider-specific call-extension persistence, broader hook interaction
+and more fault-injection cases remain open.
 
 [Message deletion](https://standardagentspec.org/0.2.0/specification/threads/messages/#6-deleting-messages)
 uses the persisted calling order and the conversation's depth and parent

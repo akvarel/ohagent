@@ -2566,6 +2566,50 @@ test("nested model fallback receives only compatible opaque continuation data", 
   }
 });
 
+test("root history retains attributable reasoning across fallback and workerd restart", async () => {
+  const owner = { token: "fixture-owner" };
+  const id = await make("tool_order_probe");
+  const final = await turn(id, "run root reasoning fallback",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture nested reasoning done"));
+  const request = (await endpoint(id, "/test/nested-reasoning", owner)).body;
+  assert.deepEqual(request.map(r => r.fallback ?? false), [false, false, true, false]);
+  const continued = request[1].messages.find(m => m.role === "assistant");
+  assert.equal(continued.reasoningDetails[0].data, "fixture-opaque-data");
+  const fallbackInput = request[2].messages.find(m => m.role === "assistant");
+  const { reasoningDetails, ...portable } = continued;
+  assert.deepEqual(fallbackInput, portable);
+  assert.deepEqual(request[2].messages.filter(m => m.role === "tool"), request[1].messages.filter(m => m.role === "tool"));
+  const assistants = request[3].messages.filter(m => m.role === "assistant");
+  assert.deepEqual(assistants[0], continued);
+  assert.equal(assistants[1].reasoning, "fixture fallback reasoning");
+  assert.equal(assistants[1].reasoningDetails, undefined);
+  const saved = final.messages.filter(m => m.depth === 0 && m.tool_calls);
+  assert.deepEqual(saved.map(m => JSON.parse(m.reasoning_details)[0].data), ["fixture-opaque-data", "fixture-fallback-data"]);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual((await endpoint(id, "/messages", owner)).body.messages, final.messages);
+  await turn(id, "root reasoning after restart",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture root resumed root reasoning after restart"));
+  const resumedObservation = (await endpoint(id, "/test/nested-reasoning", owner)).body.at(-1);
+  assert.equal(resumedObservation.route, "https://original.invalid");
+  const resumed = resumedObservation.messages;
+  const primary = resumed.find(m => m.content === "fixture one assistant");
+  const fallback = resumed.find(m => m.content === "fixture fallback assistant");
+  assert.equal(primary.reasoningDetails[0].data, "fixture-opaque-data");
+  assert.equal(fallback.reasoningDetails, undefined);
+  assert.equal(fallback.reasoning, "fixture fallback reasoning");
+  await mf.dispose();
+  mf = await start(dir);
+  const changed = await turn(id, "root reasoning after route change",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture root resumed root reasoning after route change"));
+  const changedObservation = (await endpoint(id, "/test/nested-reasoning", owner)).body.at(-1);
+  assert.equal(changedObservation.route, "https://changed.invalid");
+  const changedPrimary = changedObservation.messages.find(m => m.content === "fixture one assistant");
+  assert.equal(changedPrimary.reasoningDetails, undefined);
+  assert.equal(changedPrimary.reasoning, primary.reasoning);
+  assert.deepEqual(changed.messages.filter(m => m.depth === 0 && m.tool_calls), saved);
+});
+
 test("nested runtime functions use their prompt's lifecycle hooks and redact provider results in workerd", async () => {
   const id = await make("tool_order_probe");
   const owner = { token: "fixture-owner" };

@@ -88,7 +88,7 @@ async function loadPacked(pack: VerifiedPack, isGlobal = false) {
 
 type Installed = Awaited<ReturnType<typeof loadPacked>>;
 type Category = typeof CATEGORIES[number];
-type Scope = Registry & { scopeForAgent(name: string): Scope; qualify(name: string): string };
+type Scope = Registry & { revision: string; scopeForAgent(name: string): Scope; qualify(name: string): string };
 
 class Lookup<T> extends Map<string, T> {
   constructor(values: Iterable<readonly [string, T]>, private readonly resolve: (name: string) => T | undefined) {
@@ -153,6 +153,7 @@ export async function registerCatalog(packs: ReadonlyMap<string, PackedModule>,
     if (!project) throw Error("Package namespace not installed");
     const view = {
       sources: project.registry.sources,
+      revision: project.version,
       qualify(ref: string) { const [explicit, short] = parseQualifiedName(ref); return (explicit ?? id) + "/" + short; },
       scopeForAgent(ref: string) {
         if (!view.agents.has(ref)) throw Error("Agent is not visible from this package");

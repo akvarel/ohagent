@@ -1,3 +1,4 @@
+import { rootReasoningProvenancePatch } from "./root-reasoning-provenance-patch.mjs";
 import { nestedReasoningProvenancePatch } from "./nested-reasoning-provenance-patch.mjs";
 import { activeDeletionPatch } from "./active-deletion-patch.mjs";
 import { queuedPromptRecordPatch } from "./queued-prompt-record-patch.mjs";
@@ -596,6 +597,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         }
         this.messages.push(message);`);
     }
+    source = rootReasoningProvenancePatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");

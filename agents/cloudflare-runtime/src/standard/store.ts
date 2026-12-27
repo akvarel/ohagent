@@ -1,5 +1,5 @@
 import { toolResultParents } from "./message-lineage";
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
 import type { Message, ScheduledEffect } from "@standardagents/spec";
 import type { CreateThreadInput, QueueEntry, QueuedMessage, QueuedTool, ThreadRecord } from "./.engine/store.js";
@@ -180,6 +180,45 @@ export class SqliteThreadStore {
     this.beforeFixtureMessageWrite?.(messages);
     this.put(id, "messages", messages);
   }
+  // Private, keyed provenance. The digest never exposes provider credentials
+  // or creates a new plaintext copy of the message's opaque reasoning.
+  providerIdentity(parts: unknown) {
+    return createHmac("sha256", this.key)
+      .update(JSON.stringify(["provider-origin-v1", parts])).digest("hex");
+  }
+  providerConfigFingerprint(parts: unknown) {
+    try {
+      // A function or other non-JSON slot cannot establish a stable origin.
+      const encoded = JSON.stringify(parts, (_name, value) => {
+        if (["function", "symbol", "bigint"].includes(typeof value) ||
+            typeof value === "number" && !Number.isFinite(value)) throw Error("Non-JSON provider configuration");
+        return value;
+      });
+      return this.providerIdentity(["configuration", encoded]);
+    } catch { return undefined; }
+  }
+  providerSourceSnapshot(message: Message) {
+    return this.providerIdentity(["source", message.id, message.role, message.depth, message.parent_id,
+      message.content, message.tool_calls, message.name, message.tool_call_id, message.attachments,
+      message.reasoning_content, message.reasoning_details]);
+  }
+  providerOrigin(id: string, message: Message) {
+    const records = this.get<Record<string, { fingerprint: string; snapshot: string }>>(id, "provider_origins", {});
+    const origin = Object.hasOwn(records, message.id) ? records[message.id] : undefined;
+    return origin?.snapshot === this.providerSourceSnapshot(message) ? origin.fingerprint : undefined;
+  }
+  saveProviderMessage(id: string, messages: Message[], message: Message, draft: boolean,
+    fingerprint: string, originalSnapshot: string) {
+    this.storage.transactionSync(() => {
+      if (draft) this.saveModelSettlement(id, messages, message);
+      else this.saveMessages(id, messages);
+      if (message.reasoning_details && originalSnapshot === this.providerSourceSnapshot(message)) {
+        const records = this.get<Record<string, { fingerprint: string; snapshot: string }>>(id, "provider_origins", {});
+        this.put(id, "provider_origins", { ...records,
+          [message.id]: { fingerprint, snapshot: originalSnapshot } });
+      }
+    });
+  }
   // Persist only the published identity, never raw live provider deltas.
   beginModelDraft(id: string, draft: Message) {
     this.storage.transactionSync(() => {
@@ -231,6 +270,9 @@ export class SqliteThreadStore {
   saveMessageDeletion(id: string, messages: Message[], removed: ReadonlySet<string>) {
     this.storage.transactionSync(() => {
       this.saveMessages(id, messages);
+      const origins = this.get<Record<string, unknown>>(id, "provider_origins", {});
+      const retained = Object.fromEntries(Object.entries(origins).filter(([messageId]) => !removed.has(messageId)));
+      if (Object.keys(retained).length !== Object.keys(origins).length) this.put(id, "provider_origins", retained);
       const draft = this.get<Message | null>(id, "model_draft", null);
       if (draft?.parent_id && removed.has(draft.parent_id)) this.put(id, "model_draft", null);
       const queue = this.loadQueue(id);
