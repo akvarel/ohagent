@@ -61,6 +61,10 @@ const host = standardHost(new Map([
       if (content === "transfer-queue-rollback" || content === "transfer-init-queue-rollback") throw Error("Injected cross-thread queue write failure");
       if (content.endsWith("\n\nfixture return rollback")) throw Error("Injected return queue write failure");
     },
+    pauseFixtureQueuedHandoffAfterResult(name, env) {
+      if ((env as { FIXTURE_PAUSE_QUEUED_HANDOFF_RESULT?: string }).FIXTURE_PAUSE_QUEUED_HANDOFF_RESULT === "yes" &&
+          name === "@fixtures/secondary/probe") return new Promise<void>(() => {});
+    },
     pauseFixtureHandoffAfterCommit(content, env) {
       if ((env as { FIXTURE_PAUSE_HANDOFF?: string }).FIXTURE_PAUSE_HANDOFF === "yes" &&
           (content === "Handoff: accepted" || content === "")) return new Promise<void>(() => {});

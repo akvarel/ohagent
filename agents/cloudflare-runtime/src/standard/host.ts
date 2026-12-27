@@ -36,6 +36,7 @@ export interface StandardEndpointIngress {
   pauseFixtureChildMessageAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
   pauseFixtureChildResultAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
   pauseFixtureHandoffAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
+  pauseFixtureQueuedHandoffAfterResult?(name: string, env: StandardEnv): Promise<void> | undefined;
   fixtureRecoveryAlarmMs?(env: StandardEnv): number | undefined;
   deferFixtureScopedKick?(env: StandardEnv): boolean;
   failFixtureDeletionAfterFence?(req: Request): boolean;
@@ -130,7 +131,12 @@ class CloudRuntime extends Runtime {
     const stopped = this.hasRecordedStop(thread);
     const settledDraft = store.recoverModelDraft(thread.threadId, thread.messages, stopped ? "aborted" : "interrupted");
     if (settledDraft) this.notify({ type: "message", threadId: thread.threadId, message: settledDraft });
-    const handoffStatus = this.finishQueuedTool(thread, stopped ? "aborted" : "interrupted", true);
+    let handoffStatus = this.finishQueuedTool(thread, stopped ? "aborted" : "interrupted", true);
+    const postResultStatus = store.recoverQueuedHandoffStatus(thread.threadId);
+    if (postResultStatus) {
+      thread.data.status = handoffStatus = postResultStatus;
+      this.notify({ type: "status", threadId: thread.threadId, status: postResultStatus });
+    }
     const recovered = store.finishHandler(thread.threadId, thread.messages, stopped ? "aborted" : "interrupted");
     if (!recovered) return handoffStatus;
     if (!stopped) console.error(JSON.stringify({ origin: "standard-runtime", type: "handler_interrupted",
@@ -220,7 +226,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           ? content => ingress.pauseFixtureChildResultAfterCommit?.(content, env) : undefined,
         ingress?.testClientApi ? ingress.beforeFixtureModelSettlement : undefined,
         ingress?.testClientApi ? ingress.afterFixtureModelDraftWrite : undefined,
-        ingress?.testClientApi ? ingress.afterFixtureProviderOriginWrite : undefined);
+        ingress?.testClientApi ? ingress.afterFixtureProviderOriginWrite : undefined,
+        ingress?.testClientApi && ingress.pauseFixtureQueuedHandoffAfterResult
+          ? name => ingress.pauseFixtureQueuedHandoffAfterResult?.(name, env) : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }
@@ -332,7 +340,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             next = Math.min(next, Date.now() + 1);
           // A failed settlement may leave work even after the execution
           // settled and the input queue emptied. Preserve a recovery wake.
-          if (this.#store.get<Message | null>(row.id, "model_draft", null))
+          if (this.#store.get<Message | null>(row.id, "model_draft", null) ||
+              this.#store.get(row.id, "queued_handoff_settlement", null))
             next = Math.min(next, Date.now() + (ingress?.testClientApi ? ingress.fixtureRecoveryAlarmMs?.(this.env) ?? 30_000 : 30_000));
           for (const eff of this.#store.loadEffects(row.id)) next = Math.min(next, Math.ceil(eff.scheduledAt / 1000));
         }

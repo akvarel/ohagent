@@ -50,6 +50,11 @@ export function queuedClaimPatch(part, source, replace) {
                     entry.side, null, this.thread.activePrompt, this.runtime.globalToolSpec(entry.name));
         } finally {
             this.runtime.finishQueuedTool(this.thread, this.userAborted ? 'aborted' : 'interrupted');
+        }
+        const pause = this.handoffRequested && this.thread.store.pauseFixtureQueuedHandoffAfterResult?.(entry.name);
+        if (pause) {
+            this.runtime.emit(this.thread, 'fixture_after_queued_handoff_result', { toolCallId: entry.id });
+            await pause;
         }`);
   // tool_call_started hooks may await; a Stop during that wait must not
   // launch a tool. Preserve the existing result/error pipeline otherwise.

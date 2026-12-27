@@ -10,7 +10,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
 let mf, dir, num = 0;
-async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff, deferScopedKick = false) {
+async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff, deferScopedKick = false, pauseQueuedHandoffResult = false) {
   const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
   assert(wasm, "Wasm must be statically bundled");
   return new Miniflare({
@@ -25,7 +25,8 @@ async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shor
         FIXTURE_PAUSE_HANDLER_CLAIM: pauseHandlerClaim ? "yes" : "no",
         FIXTURE_PAUSE_HANDOFF: pauseHandoff ? "yes" : "no",
         FIXTURE_SHORT_WATCHDOG: shortWatchdog ? "yes" : "no",
-        FIXTURE_DEFER_SCOPED_KICK: deferScopedKick ? "yes" : "no" },
+        FIXTURE_DEFER_SCOPED_KICK: deferScopedKick ? "yes" : "no",
+        FIXTURE_PAUSE_QUEUED_HANDOFF_RESULT: pauseQueuedHandoffResult ? "yes" : "no" },
     }),
     resourcePersistencePath: root,
     unsafeInspectDurableObjects: shortWatchdog,
@@ -1453,7 +1454,7 @@ test("workerd recovers a committed queued handoff as its original claim without 
       prior = persisted.messages;
       claim = await readKind("queued_tool_in_flight");
       assert.equal(claim.name, "@fixtures/secondary/probe");
-      assert.deepEqual(claim.handoff, { target: "@fixtures/secondary/probe", content: "Handed off to probe." });
+      assert.deepEqual(claim.handoff, { target: "@fixtures/secondary/probe", content: "Handed off to probe.", sourceSince: persisted.status.since });
       draft = prior.find(m => m.id === claim.draftId);
       assert.equal(JSON.parse(draft.tool_calls)[0].id, claim.id);
       assert(!prior.some(m => m.tool_call_id === claim.id));
@@ -1505,6 +1506,67 @@ test("workerd recovers a committed queued handoff as its original claim without 
     assert.deepEqual(later.messages.filter(m => m.tool_call_id === claim.id), results);
     assert.equal(later.messages.filter(m => m.content === "recorded-in-secondary").length, 1);
   }
+});
+
+test("workerd settles a queued handoff after its result and claim are committed", { timeout: 25000 }, async () => {
+  for (const stop of [false, true]) {
+    await mf.dispose();
+    mf = await start(dir, false, false, true, false, true);
+    const id = await make(), owner = { token: "fixture-owner" };
+    const name = JSON.stringify([id.tenant, id.tree]);
+    async function readKind(kind) {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+      return row ? JSON.parse(row.payload) : null;
+    }
+    const c = connect(await upgrade(id, "", owner));
+    let saved, result, oldStatus;
+    try {
+      assert.equal((await post("/threads/message", { ...id, content: "queue-handoff-foreign" })).status, 202);
+      const paused = await frameUntil(c, f => f.type === "event" && f.eventType === "fixture_after_queued_handoff_result");
+      const persisted = (await post("/threads/status", id)).body;
+      saved = persisted.messages;
+      oldStatus = persisted.status;
+      assert.equal(oldStatus.state, "running");
+      result = saved.find(m => m.tool_call_id === paused.data.toolCallId);
+      assert.equal(result.tool_status, "success");
+      assert.equal(result.content, "Handed off to probe.");
+      assert.equal(result.metadata.queued_tool_outcome, undefined, "already committed ordinary result");
+      assert.equal(await readKind("queued_tool_in_flight"), null);
+      assert.deepEqual(await readKind("queue"), []);
+      assert.equal((await readKind("thread")).agent_id, "@fixtures/secondary/probe");
+      assert.deepEqual(await readKind("queued_handoff_settlement"), { target: "@fixtures/secondary/probe",
+        sourceSince: oldStatus.since, claimId: result.tool_call_id });
+      if (stop) {
+        assert.deepEqual(await endpoint(id, "/stop", { ...owner, method: "POST" }), { status: 200, body: { status: "stopped" } });
+        assert.equal(await readKind("user_stop_since"), oldStatus.since);
+      }
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const recovered = await waitFor(id, state => state.status.state !== "running", { timeout: 8000, interval: 60 });
+    assert.equal(recovered.status.state, "idle");
+    assert.equal(recovered.status.reason, stop ? "aborted_by_user" : "forced_human_turn");
+    assert.deepEqual(recovered.messages, saved, "existing committed result is untouched");
+    assert.equal(await readKind("queued_tool_in_flight"), null);
+    assert.equal(await readKind("queued_handoff_settlement"), null);
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const resumed = await turn(id, "ordinary input after completed queued handoff", state =>
+      state.status.state === "idle" && hasText("secondary-ok")(state));
+    assert.deepEqual(resumed.messages.filter(m => m.tool_call_id === result.tool_call_id), [result]);
+    assert.equal(resumed.messages.filter(m => m.content === "recorded-in-secondary").length, 1);
+    assert.equal(await readKind("queued_handoff_settlement"), null);
+  }
+  // An ordinary completed source execution must retire its own settlement
+  // receipt, not carry it into the target's next generation.
+  const normal = await make();
+  const ordinary = await turn(normal, "queue-handoff-foreign", state =>
+    state.status.state === "idle" && hasText("Handed off to probe.")(state));
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name: JSON.stringify([normal.tenant, normal.tree]) });
+  const [record] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queued_handoff_settlement'", normal.thread);
+  assert.equal(JSON.parse(record.payload), null);
+  assert.equal(ordinary.status.reason, "forced_human_turn");
 });
 
 test("direct handoff activates namespaced parent hooks before ownership changes", async () => {
