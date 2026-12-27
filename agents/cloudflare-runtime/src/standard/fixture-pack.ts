@@ -6,7 +6,7 @@ import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpr
   subpromptVisionModel, subpromptTextModel, subpromptObserved, subpromptSeed, subpromptStripped,
   subpromptWithTools, subpromptWithoutTools, nestedHistorySystem, nestedHistoryFilter, nestedHistoryPrefilter, nestedTraceCreate, nestedTraceCreated, nestedTraceIds } from "./fixture-subprompt";
 import { orderBefore, orderDone, orderFailure, orderFilter, orderFollow, orderNested, orderNestedDone, orderNestedError,
-  orderNestedFollow, orderNestedOk, orderNestedStart, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
+  orderNestedFollow, orderNestedOk, orderNestedStart, orderStarted, orderSuccess, orderThrow, toolOrderAgent, rootExtensionAgent, rootExtensionPrompt, rootExtensionFilter,
   toolOrderInspect, toolOrderModel, toolOrderFallback, toolOrderPrompt, nestedReasoningKeep, nestedReasoningOmit, reasoningEcho, reasoningInspect } from "./fixture-tool-order";
 import { immediateChild, immediateChildPrompt, immediateInspection, immediateModel, immediateParent,
   immediateParentPrompt, immediateUpdate } from "./fixture-immediate";
@@ -330,14 +330,14 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "scoped_bootstrap_parent", "tool_order_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_mandatory", "tool_choice_parent"], packedAt: 0 },
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "scoped_bootstrap_parent", "tool_order_probe", "root_extension_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_mandatory", "tool_choice_parent"], packedAt: 0 },
   agents: { tool_choice_closed: async () => choiceNoneAgent, tool_choice_mandatory: async () => choiceRequiredAgent, tool_choice_parent: async () => choiceParentAgent,
     handoff_nested: async () => handoffNested, handoff_only: async () => handoffOnly, handoff_wrong_surface: async () => handoffWrongSurface,
     handoff_reverse: async () => handoffReverse,
     subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
     grandchild_probe: async () => grandchildAgent, transfer_parent: async () => transferParent, transfer_child: async () => transferChild,
     snapshot_probe: async () => snapshotAgent, perspectives_probe: async () => perspectivesAgent,
-    focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent,
+    focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent, root_extension_probe: async () => rootExtensionAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild,
     scoped_bootstrap_parent: async () => scopedParent, scoped_bootstrap_child: async () => scopedChild },
   prompts: { tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
@@ -346,7 +346,7 @@ export const fixturePack: PackedModule = {
     subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,
     subprompt_with_tools: async () => subpromptWithTools, subprompt_without_tools: async () => subpromptWithoutTools,
     probe_prompt: async () => prompt, transfer_prompt: async () => transferPrompt, snapshot_prompt: async () => snapshotPrompt,
-    tool_order_prompt: async () => toolOrderPrompt, tool_order_nested: async () => orderNested,
+    tool_order_prompt: async () => toolOrderPrompt, root_extension_prompt: async () => rootExtensionPrompt, tool_order_nested: async () => orderNested,
     nested_reasoning_keep: async () => nestedReasoningKeep, nested_reasoning_omit: async () => nestedReasoningOmit, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
     immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt,
     scoped_bootstrap_parent_prompt: async () => scopedParentPrompt, scoped_bootstrap_child_prompt: async () => scopedChildPrompt },
@@ -362,7 +362,7 @@ export const fixturePack: PackedModule = {
   hooks: { handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
     fixture_queued_result: async () => fixtureQueuedResult, fixture_depth: async () => fixtureDepth, snapshot_system: async () => snapshotSystem,
     order_started: async () => orderStarted, order_before: async () => orderBefore, order_failure: async () => orderFailure,
-    order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter,
+    order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter, root_extension_filter: async () => rootExtensionFilter,
     order_nested_start: async () => orderNestedStart, order_nested_error: async () => orderNestedError,
     order_nested_ok: async () => orderNestedOk, order_nested_done: async () => orderNestedDone,
     snapshot_filter: async () => snapshotFilter, snapshot_prefilter: async () => snapshotPrefilter,

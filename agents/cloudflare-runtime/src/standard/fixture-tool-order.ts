@@ -20,6 +20,17 @@ export const toolOrderPrompt = definePrompt({ name: "tool_order_prompt", model: 
   tools: ["tool_order_throw", "tool_order_follow", "tool_order_nested", "nested_reasoning_keep", "nested_reasoning_omit", "reasoning_echo"],
   hooks: ["order_started", "order_before", "order_failure", "order_success", "order_done", "order_filter"] });
 
+export const rootExtensionAgent = defineAgent({ name: "root_extension_probe", description: "Synthetic root extension history",
+  sideA: { prompt: "root_extension_prompt", stopOnResponse: true, maxSteps: 3 }, sideB: { human: true } });
+export const rootExtensionPrompt = definePrompt({ name: "root_extension_prompt", model: "tool_order_model",
+  toolDescription: "Inspect provider extensions", prompt: "Fixture root extension", includeChat: true,
+  includePastTools: true, reasoning: { include: false }, tools: ["reasoning_echo"], hooks: ["root_extension_filter"] });
+export const rootExtensionFilter = defineHook({ id: "root_extension_filter", hook: "filter_messages",
+  async execute(state, messages) {
+    return await state.getValue("root-extension-hide-first")
+      ? messages.filter(message => message.tool_call_id !== "fixture-reason-first") : messages;
+  } });
+
 export const orderNested = definePrompt({ name: "tool_order_nested", model: "tool_order_model",
   toolDescription: "Inspect nested ordered tool calls", prompt: "Fixture nested tool order",
   includeChat: false, requiredSchema: z.object({}), tools: ["tool_order_throw", "tool_order_nested_follow"],
@@ -133,11 +144,13 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
       if (!state) throw Error("Fixture missing thread state");
       const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
       const results = req.messages.filter(message => message.role === "tool");
-      const rootReasoning = req.messages.some(m => m.role === "user" && m.content === "run root reasoning fallback");
-      if (rootReasoning && ["root reasoning after restart", "root reasoning after route change"].includes(String(req.messages.at(-1)?.content))) {
+      const extensionOnly = req.messages.some(m => m.role === "user" && m.content === "run root extension fallback");
+      const rootReasoning = extensionOnly || req.messages.some(m => m.role === "user" && m.content === "run root reasoning fallback");
+      if (rootReasoning && ["root reasoning after restart", "root extension filtered resume", "root reasoning after route change"].includes(String(req.messages.at(-1)?.content))) {
         const observed = (await state.getValue("nested-reasoning-requests") as unknown[] | null) ?? [];
         await state.setValue("nested-reasoning-requests", [...observed, { transport, messages: req.messages, route: config.baseUrl }]);
         await state.setEnv("FIXTURE_REASONING_ROUTE", "https://changed.invalid", { type: "text" });
+        if (extensionOnly) await state.setValue("root-extension-hide-first", true);
         return { finishReason: "stop", usage, content: "fixture root resumed " + String(req.messages.at(-1)?.content) };
       }
       if (rootReasoning || req.messages[0]?.content === "Fixture nested reasoning") {
@@ -148,8 +161,8 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
         if (results.length) return { finishReason: "stop", usage, content: "fixture nested reasoning done" };
         const opaque = (await state.getValue("nested-reasoning-opaque")) === true;
         return { finishReason: "tool_calls", usage, content: "fixture one assistant",
-          ...(opaque ? {} : { reasoning: "fixture reasoning text" }),
-          reasoningDetails: [{ type: "encrypted", id: "fixture-opaque-id", data: "fixture-opaque-data", format: "fixture-v1" }],
+          ...(opaque || extensionOnly ? {} : { reasoning: "fixture reasoning text" }),
+          ...(extensionOnly ? {} : { reasoningDetails: [{ type: "encrypted" as const, id: "fixture-opaque-id", data: "fixture-opaque-data", format: "fixture-v1" }] }),
           toolCalls: ["first", "second"].map(value => ({ id: "fixture-reason-" + value,
             name: "reasoning_echo", arguments: { value }, extraContent: { token: "fixture-" + value } })) };
       }
@@ -226,7 +239,7 @@ export const toolOrderFallback = defineModel({ name: "tool_order_fallback", mode
   provider: (_config, context) => {
     async function generate(req: ProviderRequest, transport = "generate"): Promise<ProviderResponse> {
       const state = context?.state;
-      if (!state || (req.messages[0]?.content !== "Fixture nested reasoning" && !req.messages.some(m => m.role === "user" && m.content === "run root reasoning fallback"))) throw Error("Unexpected fallback");
+      if (!state || (req.messages[0]?.content !== "Fixture nested reasoning" && !req.messages.some(m => m.role === "user" && ["run root reasoning fallback", "run root extension fallback"].includes(String(m.content))))) throw Error("Unexpected fallback");
       const observed = (await state.getValue("nested-reasoning-requests") as unknown[] | null) ?? [];
       await state.setValue("nested-reasoning-requests", [...observed, { transport, fallback: true, messages: req.messages }]);
       return { finishReason: "tool_calls", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },

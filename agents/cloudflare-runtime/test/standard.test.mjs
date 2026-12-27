@@ -2576,8 +2576,8 @@ test("root history retains attributable reasoning across fallback and workerd re
   const continued = request[1].messages.find(m => m.role === "assistant");
   assert.equal(continued.reasoningDetails[0].data, "fixture-opaque-data");
   const fallbackInput = request[2].messages.find(m => m.role === "assistant");
-  const { reasoningDetails, ...portable } = continued;
-  assert.deepEqual(fallbackInput, portable);
+  const { reasoningDetails, toolCalls, ...portable } = continued;
+  assert.deepEqual(fallbackInput, { ...portable, toolCalls: toolCalls.map(({ extraContent, ...call }) => call) });
   assert.deepEqual(request[2].messages.filter(m => m.role === "tool"), request[1].messages.filter(m => m.role === "tool"));
   const assistants = request[3].messages.filter(m => m.role === "assistant");
   assert.deepEqual(assistants[0], continued);
@@ -2607,6 +2607,57 @@ test("root history retains attributable reasoning across fallback and workerd re
   const changedPrimary = changedObservation.messages.find(m => m.content === "fixture one assistant");
   assert.equal(changedPrimary.reasoningDetails, undefined);
   assert.equal(changedPrimary.reasoning, primary.reasoning);
+  assert.deepEqual(changed.messages.filter(m => m.depth === 0 && m.tool_calls), saved);
+});
+
+test("root tool extensions round-trip independently of reasoning and never cross provider origins", async () => {
+  const owner = { token: "fixture-owner" };
+  const id = await make("root_extension_probe");
+  const final = await turn(id, "run root extension fallback",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture nested reasoning done"));
+  const request = (await endpoint(id, "/test/nested-reasoning", owner)).body;
+  assert.deepEqual(request.map(r => r.fallback ?? false), [false, false, true, false]);
+  const continued = request[1].messages.find(m => m.role === "assistant");
+  const extensions = continued.toolCalls.map(c => c.extraContent);
+  assert.deepEqual(extensions, [{ token: "fixture-first" }, { token: "fixture-second" }]);
+  assert.equal(continued.reasoningDetails, undefined);
+  const portable = { ...continued, toolCalls: continued.toolCalls.map(({ extraContent, ...call }) => call) };
+  assert.deepEqual(request[2].messages.find(m => m.role === "assistant"), portable);
+  const assistants = request[3].messages.filter(m => m.role === "assistant");
+  assert.deepEqual(assistants[0], continued);
+  assert.equal(assistants[1].toolCalls[0].extraContent, undefined);
+  assert.equal(assistants[1].reasoning, undefined);
+  const saved = final.messages.filter(m => m.depth === 0 && m.tool_calls);
+  assert.equal(saved[0].reasoning_details, null);
+  assert(!JSON.stringify(final.messages).includes("fixture-fallback-token"));
+  assert(!JSON.stringify(saved[0]).includes("fixture-first"));
+  assert.deepEqual(JSON.parse(saved[0].tool_calls).map(c => Object.keys(c).sort()), [["function", "id", "type"], ["function", "id", "type"]]);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual((await endpoint(id, "/messages", owner)).body.messages, final.messages);
+  await turn(id, "root reasoning after restart",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture root resumed root reasoning after restart"));
+  const resumed = (await endpoint(id, "/test/nested-reasoning", owner)).body.at(-1).messages;
+  const primary = resumed.find(m => m.content === "fixture one assistant");
+  const fallback = resumed.find(m => m.content === "fixture fallback assistant");
+  assert.deepEqual(primary.toolCalls.map(c => c.extraContent), extensions);
+  assert.equal(fallback.toolCalls[0].extraContent, undefined);
+  assert.deepEqual(resumed.filter(m => m.role === "tool").map(m => [m.toolCallId, m.content]),
+    [["fixture-reason-first", "first"], ["fixture-reason-second", "second"], ["fixture-fallback-call", "fallback"]]);
+  await turn(id, "root extension filtered resume",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture root resumed root extension filtered resume"));
+  const filtered = (await endpoint(id, "/test/nested-reasoning", owner)).body.at(-1);
+  assert.equal(filtered.route, "https://original.invalid", "the current cached provider is unchanged");
+  assert.deepEqual(filtered.messages.find(m => m.content === "fixture one assistant").toolCalls,
+    [{ id: "fixture-reason-second", name: "reasoning_echo", arguments: { value: "second" }, extraContent: { token: "fixture-second" } }]);
+  assert(!filtered.messages.some(m => m.role === "tool" && m.toolCallId === "fixture-reason-first"));
+  await mf.dispose();
+  mf = await start(dir);
+  const changed = await turn(id, "root reasoning after route change",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture root resumed root reasoning after route change"));
+  const changedObservation = (await endpoint(id, "/test/nested-reasoning", owner)).body.at(-1);
+  assert.equal(changedObservation.route, "https://changed.invalid");
+  assert(changedObservation.messages.flatMap(m => m.toolCalls ?? []).every(c => c.extraContent === undefined));
   assert.deepEqual(changed.messages.filter(m => m.depth === 0 && m.tool_calls), saved);
 });
 
@@ -3367,7 +3418,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "local_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
-    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
+    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
     "ohagent-standard-fixture/tool_choice_parent",
     "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
@@ -3379,7 +3430,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
     ["ohagent-standard-fixture/focused_history_probe", "ohagent-standard-fixture/handler_probe",
       "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
-      "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
+      "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
       "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: 7 })).status, 400);

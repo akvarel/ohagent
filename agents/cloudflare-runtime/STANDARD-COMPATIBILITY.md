@@ -469,8 +469,19 @@ unchanged. The existing two-sided restart and nested tests also pass.
 This establishes local configured-provider attribution, not proof of
 an upstream router's actual backend or cross-provider format conversion.
 Dynamic createFetch configurations do not get durable fingerprints.
-Root provider-specific call-extension persistence, broader hook interaction
-and more fault-injection cases remain open.
+Root tool-call extensions (`ProviderToolCallPart.extraContent` in the SDK)
+now use the same source binding even if no reasoning was returned. JSON-object
+extensions are stored in a private authenticated-encrypted record as ordered
+slots, not exposed by the standard tool_calls schema or prefilter hooks.
+At dispatch, only the matching origin's unchanged projected call row receives
+its extensions. When pairing omits a call, the retained call object determines
+the original slot; IDs alone are not used to match metadata. A workerd provider
+fixture with reasoning disabled and no primary reasoning output verifies two
+distinct extensions, fallback omission, same-provider restart, selective
+result filtering and a changed connection slot. The public history has
+the same canonical calls and no extension. This does not verify each
+provider's native extension encodings, broader hook interaction or additional
+transaction fault injection.
 
 [Message deletion](https://standardagentspec.org/0.2.0/specification/threads/messages/#6-deleting-messages)
 uses the persisted calling order and the conversation's depth and parent

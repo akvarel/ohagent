@@ -1,7 +1,7 @@
 import { toolResultParents } from "./message-lineage";
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { Buffer } from "node:buffer";
-import type { Message, ScheduledEffect } from "@standardagents/spec";
+import type { Message, ProviderToolCallPart, ScheduledEffect } from "@standardagents/spec";
 import type { CreateThreadInput, QueueEntry, QueuedMessage, QueuedTool, ThreadRecord } from "./.engine/store.js";
 import { SqliteThreadFiles } from "./files";
 import type { ScopedFileBinding } from "./scoped-attachments";
@@ -24,6 +24,12 @@ export type ScopedBootstrapRequest = {
   sealedLaunch?: string;
   childThreadId?: string;
 };
+type ProviderOriginRecord = { fingerprint: string; snapshot: string; sealedExtensions?: string };
+type ProviderExtensions = Array<Record<string, unknown> | null>;
+function providerExtensionsAad(thread: string, message: string, origin: ProviderOriginRecord) {
+  return ["provider-extensions-v1", thread, message, origin.fingerprint, origin.snapshot];
+}
+
 const scopedBootstrapKind = "scoped_bootstrap_requests";
 function scopedLaunchAad(parent: string, request: ScopedBootstrapRequest) {
   return ["deferred-scoped-launch-v1", parent, request.id, request.parentAgent, request.side,
@@ -202,20 +208,51 @@ export class SqliteThreadStore {
       message.content, message.tool_calls, message.name, message.tool_call_id, message.attachments,
       message.reasoning_content, message.reasoning_details]);
   }
-  providerOrigin(id: string, message: Message) {
-    const records = this.get<Record<string, { fingerprint: string; snapshot: string }>>(id, "provider_origins", {});
+  // Preserve only JSON-object tool extensions, with null placeholders so the
+  // exact order of the canonical tool calls is never lost.
+  encodeProviderExtensions(calls: readonly ProviderToolCallPart[]) {
+    const extensions: ProviderExtensions = calls.map(call => {
+      const value = call.extraContent;
+      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+      try {
+        return JSON.parse(JSON.stringify(value, (_name, item) => {
+          if (["function", "symbol", "bigint", "undefined"].includes(typeof item) ||
+              typeof item === "number" && !Number.isFinite(item) ||
+              item && typeof item === "object" && !Array.isArray(item) &&
+                ![Object.prototype, null].includes(Object.getPrototypeOf(item)))
+            throw Error("Non-JSON tool extension");
+          return item;
+        })) as Record<string, unknown>;
+      } catch { return null; }
+    });
+    return extensions.some(extension => extension !== null) ? JSON.stringify(extensions) : undefined;
+  }
+  providerOrigin(id: string, message: Message, includeExtensions: boolean) {
+    const records = this.get<Record<string, ProviderOriginRecord>>(id, "provider_origins", {});
     const origin = Object.hasOwn(records, message.id) ? records[message.id] : undefined;
-    return origin?.snapshot === this.providerSourceSnapshot(message) ? origin.fingerprint : undefined;
+    if (!origin || origin.snapshot !== this.providerSourceSnapshot(message)) return undefined;
+    let extensions: ProviderExtensions | undefined;
+    if (includeExtensions && origin.sealedExtensions) {
+      try {
+        const decoded = JSON.parse(this.#open(providerExtensionsAad(id, message.id, origin), origin.sealedExtensions));
+        if (Array.isArray(decoded) && decoded.every(item => item === null ||
+            item && typeof item === "object" && !Array.isArray(item))) extensions = decoded;
+      } catch { /* An unverifiable extension must never reach a provider. */ }
+    }
+    return { fingerprint: origin.fingerprint, extensions };
   }
   saveProviderMessage(id: string, messages: Message[], message: Message, draft: boolean,
-    fingerprint: string, originalSnapshot: string) {
+    fingerprint: string, originalSnapshot: string, extensions?: string) {
     this.storage.transactionSync(() => {
       if (draft) this.saveModelSettlement(id, messages, message);
       else this.saveMessages(id, messages);
-      if (message.reasoning_details && originalSnapshot === this.providerSourceSnapshot(message)) {
-        const records = this.get<Record<string, { fingerprint: string; snapshot: string }>>(id, "provider_origins", {});
-        this.put(id, "provider_origins", { ...records,
-          [message.id]: { fingerprint, snapshot: originalSnapshot } });
+      if ((message.reasoning_details || extensions && message.tool_calls) &&
+          originalSnapshot === this.providerSourceSnapshot(message)) {
+        const records = this.get<Record<string, ProviderOriginRecord>>(id, "provider_origins", {});
+        const origin: ProviderOriginRecord = { fingerprint, snapshot: originalSnapshot };
+        if (extensions && message.tool_calls)
+          origin.sealedExtensions = this.#seal(providerExtensionsAad(id, message.id, origin), extensions);
+        this.put(id, "provider_origins", { ...records, [message.id]: origin });
       }
     });
   }
