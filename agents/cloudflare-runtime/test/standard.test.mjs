@@ -1506,7 +1506,7 @@ test("required root prompt variables gate context and provider until resolved", 
   assert(!JSON.stringify(result).includes(secret));
   assert.deepEqual((await endpoint(id, "/test/required-env", owner)).body, {
     hooks: 1, calls: 1, observed: { emptyResolved: true, secretResolved: true, agentDefault: true,
-      promptDefault: true, threadWins: true, instanceResolved: true, optionalMissing: true, secretInPrompt: false },
+      promptDefault: true, threadWins: true, instanceResolved: true, optionalMissing: true, secretInPrompt: false, defaultsInPrompt: false, textInPrompt: true },
   });
 });
 

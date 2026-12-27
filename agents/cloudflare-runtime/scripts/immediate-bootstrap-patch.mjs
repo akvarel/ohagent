@@ -15,9 +15,13 @@ export function declaredScopedEnv(agent) {
     source = replace(source, 'parseJson, redactEnvValues } from "./util.js";',
       'parseJson, redactEnvValues, declaredScopedEnv } from "./util.js";');
     source = replace(source, "    async resolveEnv(name) {", `    async promptEnv(name) {
-        if (this.data.runtimeOnlyEnv?.includes(name) || declaredScopedEnv(this.agent).has(name))
+        // Only explicitly classified, thread-local text may be rendered.
+        // Agent/prompt/instance defaults are secret even when executable
+        // code can resolve them. Scoped values remain runtime-only.
+        if (this.data.runtimeOnlyEnv?.includes(name) || declaredScopedEnv(this.agent).has(name)
+            || !Object.hasOwn(this.data.env, name) || this.data.envTypes[name] !== 'text')
             return undefined;
-        return this.env(name);
+        return this.data.env[name];
     }
     async resolveEnv(name) {`);
     source = replace(source, "    propagateEnv(name, value, seen) {", `    propagateEnv(name, value, seen) {

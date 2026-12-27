@@ -7,7 +7,12 @@ export const requiredEnvAgent = defineAgent({ name: "required_env_probe", descri
   sideA: { prompt: "required_env_prompt", stopOnResponse: true }, sideB: { human: true } });
 
 export const requiredEnvPrompt = definePrompt({ name: "required_env_prompt", toolDescription: "Required variable probe",
-  prompt: "Synthetic required environment fixture.", model: "required_env_model", includeChat: true,
+  prompt: [
+    { type: "text", content: "Synthetic required environment fixture. secret={{env.FIXTURE_ROOT_Z}} agent={{env.FIXTURE_AGENT_DEFAULT}} prompt={{env.FIXTURE_PROMPT_DEFAULT}} instance={{env.OPENAI_API_KEY}} text={{env.FIXTURE_PRECEDENCE}} structured secret=" },
+    { type: "env", property: "FIXTURE_ROOT_Z" },
+    { type: "text", content: " structured text=" },
+    { type: "env", property: "FIXTURE_PRECEDENCE" },
+  ], model: "required_env_model", includeChat: true,
   hooks: ["required_env_system"],
   env: { FIXTURE_PROMPT_DEFAULT: "prompt-default", FIXTURE_PRECEDENCE: "prompt-loses" },
   variables: [
@@ -43,6 +48,9 @@ export const requiredEnvModel = defineModel({ name: "required_env_model", model:
       instanceResolved: await value("OPENAI_API_KEY") === "synthetic-no-network",
       optionalMissing: await value("FIXTURE_OPTIONAL_MISSING") === undefined,
       secretInPrompt: Boolean(secret && JSON.stringify(req.messages).includes(secret)),
+      defaultsInPrompt: ["agent-default", "prompt-default", "synthetic-no-network"].some(x => JSON.stringify(req.messages).includes(x)),
+      textInPrompt: JSON.stringify(req.messages).includes("text=thread-wins structured secret=") &&
+        JSON.stringify(req.messages).includes("structured text=thread-wins"),
     });
     return { finishReason: "stop", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       content: "required-env-done" };

@@ -602,6 +602,18 @@ missing value, with no hook/provider calls in either case. After supplying
 the remaining secret and reopening durable storage, a new input completes
 once; the same fixture checks the thread/agent/prompt/instance precedence,
 optional missing value, and no secret in its request or public history.
+[Prompt content §2.1](https://standardagentspec.org/0.2.0/specification/prompts/#21-string-prompts)
+and [Thread environment §2.3](https://standardagentspec.org/0.2.0/specification/threads/#23-environment-variable-resolution)
+also constrain environment interpolation. Previously the built-in renderer
+inserted secret thread values and agent/prompt/instance defaults directly
+into the provider system message. Both inline and structured environment
+parts now permit only explicitly text-classified thread values, excluding
+scoped/runtime-only values regardless of classification. The same workerd
+fixture tests actual provider requests after restart: synthetic secret and
+all three non-thread defaults are absent, text is present in both forms,
+and executable code can still resolve each value. This does not sanitize
+arbitrary hook-authored system messages, static prompt literals, or other
+untrusted interpolation sources.
 The ordinary required variable in the scoped-child fixture now has a normal
 prompt default without being promoted into the scoped bootstrap request.
 This covers root prompt steps. Function tools now also validate their
