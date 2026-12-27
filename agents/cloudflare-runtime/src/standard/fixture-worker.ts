@@ -63,7 +63,7 @@ const host = standardHost(new Map([
     },
     pauseFixtureHandoffAfterCommit(content, env) {
       if ((env as { FIXTURE_PAUSE_HANDOFF?: string }).FIXTURE_PAUSE_HANDOFF === "yes" &&
-          content === "Handoff: accepted") return new Promise<void>(() => {});
+          (content === "Handoff: accepted" || content === "")) return new Promise<void>(() => {});
     },
     pauseFixtureChildMessageAfterCommit(content, env) {
       if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes" &&

@@ -1,6 +1,8 @@
 /** Apply Prompts §3.3 and fence source prompt loops after a same-thread handoff. */
 export function handoffInputPatch(part, source, replace) {
   if (part !== "runtime") return source;
+  source = replace(source, "async handoff(thread, spec, args)", "async handoff(thread, spec, args, lineage)");
+  source = replace(source, "return this.handoff(thread, spec, args);", "return this.handoff(thread, spec, args, lineage);");
   source = replace(source, "    /** Hand off the same thread to an exposed agent; its human side waits next. */",
     "    /** Transfer the same thread and durably queue any configured initial input. */");
   source = replace(source, `        thread.data.agent_id = this.registry.qualify(spec.agentName);
@@ -25,14 +27,16 @@ export function handoffInputPatch(part, source, replace) {
             return { status: 'error', error: errorMessage(error) };
         }
         const target = this.registry.qualify(spec.agentName);
-        if (!this.store.commitHandoff(thread.data, target, validated.value, initial))
+        const result = 'Handed off to ' + agent.name + '.';
+        if (!this.store.commitHandoff(thread.data, target, validated.value, initial,
+            lineage ? { draftId: lineage.id, content: result } : undefined))
             return { status: 'error', error: 'Thread is no longer available for handoff' };
         // Do not change the live owner if the durable commit was rejected.
         thread.data.agent_id = target;
         thread.data.arguments = validated.value;
-        const pause = initial && this.store.pauseFixtureHandoffAfterCommit?.(initial.content);
+        const pause = this.store.pauseFixtureHandoffAfterCommit?.(initial?.content ?? '');
         if (pause) {
-            this.emit(thread, 'fixture_after_handoff_commit', { messageId: initial.id });
+            this.emit(thread, 'fixture_after_handoff_commit', { messageId: initial?.id ?? null });
             await pause;
         }`);
   source = replace(source, `    agentArgsSchema(agent, ref) {

@@ -113,10 +113,15 @@ class CloudRuntime extends Runtime {
     const store = this.store as unknown as SqliteThreadStore;
     return store.get<number | null>(thread.threadId, "user_stop_since", null) === thread.data.status.since;
   }
-  finishQueuedTool(thread: Thread, outcome: "interrupted" | "aborted") {
+  finishQueuedTool(thread: Thread, outcome: "interrupted" | "aborted", recovering = false) {
     const store = this.store as unknown as SqliteThreadStore;
-    const message = store.finishQueuedTool(thread.threadId, thread.messages, outcome);
-    if (message) this.notify({ type: "message", threadId: thread.threadId, message });
+    const result = store.finishQueuedTool(thread.threadId, thread.messages, outcome, recovering);
+    if (result?.message) this.notify({ type: "message", threadId: thread.threadId, message: result.message });
+    if (result?.status) {
+      thread.data.status = result.status;
+      this.notify({ type: "status", threadId: thread.threadId, status: result.status });
+    }
+    return result?.status;
   }
   recoverInterruptedWork(thread: Thread) {
     if (this.isBusy(thread.threadId)) return;
@@ -125,12 +130,13 @@ class CloudRuntime extends Runtime {
     const stopped = this.hasRecordedStop(thread);
     const settledDraft = store.recoverModelDraft(thread.threadId, thread.messages, stopped ? "aborted" : "interrupted");
     if (settledDraft) this.notify({ type: "message", threadId: thread.threadId, message: settledDraft });
-    this.finishQueuedTool(thread, stopped ? "aborted" : "interrupted");
+    const handoffStatus = this.finishQueuedTool(thread, stopped ? "aborted" : "interrupted", true);
     const recovered = store.finishHandler(thread.threadId, thread.messages, stopped ? "aborted" : "interrupted");
-    if (!recovered) return;
+    if (!recovered) return handoffStatus;
     if (!stopped) console.error(JSON.stringify({ origin: "standard-runtime", type: "handler_interrupted",
       threadId: thread.threadId, messageId: recovered.messageId }));
     if (recovered.message) this.notify({ type: "message_updated", threadId: thread.threadId, message: recovered.message });
+    return handoffStatus;
   }
   override start(thread: Thread, side: "a" | "b" = "a") {
     if (this.#deferStart.getStore()) return Promise.resolve();
@@ -300,7 +306,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       for (const row of this.#store.list()) {
         if (row.terminated || this.#store.deletionRoot(row.id)) continue;
         const thread = runtime.threadFor(row);
-        runtime.recoverInterruptedWork(thread);
+        const handoffStatus = runtime.recoverInterruptedWork(thread);
+        if (handoffStatus) row.status = handoffStatus;
         if (row.status.state === "running" && !runtime.isBusy(row.id)) {
           const stopped = runtime.hasRecordedStop(thread);
           row.status = stopped ? { state: "idle", since: Date.now() * 1000, reason: "aborted_by_user" }

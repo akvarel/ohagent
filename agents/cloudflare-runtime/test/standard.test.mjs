@@ -1429,6 +1429,84 @@ test("queued named handoff stops the source prompt before another model step", a
   assert.equal(completed.messages.filter(message => message.content === "Handed off to probe.").length, 1);
 });
 
+test("workerd recovers a committed queued handoff as its original claim without replay", { timeout: 25000 }, async () => {
+  const owner = { token: "fixture-owner" };
+  for (const withSuccessor of [false, true]) {
+    await mf.dispose();
+    mf = await start(dir, false, true);
+    const id = await make();
+    const name = JSON.stringify([id.tenant, id.tree]);
+    async function readKind(kind) {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+      return row ? JSON.parse(row.payload) : null;
+    }
+    const c = connect(await upgrade(id, "", owner));
+    let claim, draft, successor, prior;
+    try {
+      assert.equal((await post("/threads/message", { ...id,
+        content: "queue-handoff-foreign" + (withSuccessor ? "-with-successor" : "") })).status, 202);
+      const event = await frameUntil(c, f => f.type === "event" && f.eventType === "fixture_after_handoff_commit");
+      assert.equal(event.data.messageId, null, "named handoff has no mapped initial input");
+      const persisted = (await post("/threads/status", id)).body;
+      assert.equal(persisted.status.state, "running");
+      prior = persisted.messages;
+      claim = await readKind("queued_tool_in_flight");
+      assert.equal(claim.name, "@fixtures/secondary/probe");
+      assert.deepEqual(claim.handoff, { target: "@fixtures/secondary/probe", content: "Handed off to probe." });
+      draft = prior.find(m => m.id === claim.draftId);
+      assert.equal(JSON.parse(draft.tool_calls)[0].id, claim.id);
+      assert(!prior.some(m => m.tool_call_id === claim.id));
+      assert.equal((await readKind("thread")).agent_id, "@fixtures/secondary/probe");
+      assert.deepEqual((await readKind("thread")).arguments, { task: "queued handoff" });
+      const queue = await readKind("queue");
+      assert.equal(queue.length, withSuccessor ? 1 : 0);
+      if (withSuccessor) {
+        successor = queue[0];
+        assert.equal(successor.name, "queue_target");
+        assert.equal(successor.namespace, "ohagent-standard-fixture");
+      }
+      assert.equal(persisted.children.length, 0);
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    // Only the watch/read path; no endpoint input may start a replacement turn.
+    const recovered = await waitFor(id, state => state.status.state === "idle" &&
+      state.messages.some(m => m.tool_call_id === claim.id) &&
+      (!withSuccessor || hasText("secondary-ok")(state)), { timeout: 8000, interval: 60 });
+    const results = recovered.messages.filter(m => m.tool_call_id === claim.id);
+    assert.deepEqual(results.map(m => [m.tool_status, m.content, m.metadata.queued_tool_outcome]),
+      [["success", "Handed off to probe.", "handoff_committed"]]);
+    assert.deepEqual(recovered.messages.find(m => m.id === draft.id), draft);
+    assert.equal(recovered.messages.filter(m => m.metadata?.queued_tool).length, withSuccessor ? 2 : 1);
+    assert.equal(recovered.messages.filter(m => m.content === "Handed off to probe.").length, 1);
+    assert.equal(recovered.children.length, 0);
+    assert.equal((await readKind("thread")).agent_id, "@fixtures/secondary/probe");
+    assert.equal(await readKind("queued_tool_in_flight"), null);
+    assert.deepEqual(await readKind("queue"), []);
+    assert.deepEqual(recovered.messages.slice(0, prior.length), prior);
+    if (withSuccessor) {
+      const next = recovered.messages.filter(m => m.tool_call_id === successor.id);
+      assert.equal(next.length, 1);
+      const source = prior.find(m => m.role === "tool" && m.name === "queue_handoff");
+      const result = JSON.parse(next[0].content);
+      assert.equal(result.agent, "@fixtures/secondary/probe");
+      assert.notEqual(result.flow, JSON.parse(source.content).flow);
+      assert.equal(recovered.messages.filter(m => m.content === "recorded-in-secondary").length, 0);
+    } else {
+      assert.equal(recovered.messages.at(-1).id, results[0].id);
+      assert.equal(recovered.status.reason, "forced_human_turn");
+    }
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    assert.deepEqual((await endpoint(id, "/messages?includeSilent=true", owner)).body.messages, recovered.messages);
+    const later = await turn(id, "ordinary input after queued handoff recovery", state =>
+      state.status.state === "idle" && state.messages.filter(m => m.content === "secondary-ok").length === (withSuccessor ? 2 : 1));
+    assert.deepEqual(later.messages.filter(m => m.tool_call_id === claim.id), results);
+    assert.equal(later.messages.filter(m => m.content === "recorded-in-secondary").length, 1);
+  }
+});
+
 test("direct handoff activates namespaced parent hooks before ownership changes", async () => {
   const parent = await make("handoff_only");
   const isSnapshot = message => message.content?.startsWith('{"fixture":"handoff"');

@@ -24,6 +24,8 @@ export type ScopedBootstrapRequest = {
   sealedLaunch?: string;
   childThreadId?: string;
 };
+type QueuedToolClaim = { id: string; name: string; side: "a" | "b"; draftId: string;
+  handoff?: { target: string; content: string } };
 type ProviderOriginRecord = { fingerprint: string; snapshot: string; sealedExtensions?: string };
 type ProviderExtensions = Array<Record<string, unknown> | null>;
 function providerExtensionsAad(thread: string, message: string, origin: ProviderOriginRecord) {
@@ -356,36 +358,56 @@ export class SqliteThreadStore {
       return true;
     });
   }
-  finishQueuedTool(id: string, messages: Message[], outcome: "interrupted" | "aborted") {
+  finishQueuedTool(id: string, messages: Message[], outcome: "interrupted" | "aborted", recovering = false) {
     if (this.deletionRoot(id)) return null;
-    const claim = this.get<{ id: string; name: string; side: "a" | "b"; draftId: string } | null>(
-      id, "queued_tool_in_flight", null);
+    const claim = this.get<QueuedToolClaim | null>(id, "queued_tool_in_flight", null);
     if (!claim) return null;
     const draft = messages.find(message => message.id === claim.draftId);
     const parents = toolResultParents(messages);
     const existing = messages.some(message => message.role === "tool" && message.tool_call_id === claim.id &&
       parents.get(message.id) === claim.draftId);
     // Do not change a durable result, or resurrect an explicitly deleted call.
+    const handoff = claim.handoff;
     const message: Message | null = draft && !existing ? {
-      id: crypto.randomUUID(), role: "tool", name: claim.name, tool_call_id: claim.id, tool_status: "error",
-      content: outcome === "aborted" ? "Queued tool stopped" : "Queued tool interrupted; outcome may be unknown",
+      id: crypto.randomUUID(), role: "tool", name: claim.name, tool_call_id: claim.id,
+      tool_status: handoff ? "success" : "error",
+      content: handoff?.content ?? (outcome === "aborted" ? "Queued tool stopped" : "Queued tool interrupted; outcome may be unknown"),
       created_at: Date.now() * 1000, parent_id: null, depth: draft.depth, silent: false, status: "completed",
-      tool_calls: null, metadata: { side: claim.side, queued_tool_outcome: outcome }, attachments: null,
+      tool_calls: null, metadata: { side: claim.side, queued_tool_outcome: handoff ? "handoff_committed" : outcome,
+        ...(handoff ? { handoff_target: handoff.target } : {}) }, attachments: null,
       reasoning_content: null, reasoning_details: null, prompt: draft.prompt,
     } : null;
+    // A committed internal ownership transition is not an ambiguous
+    // external tool effect. On eviction settle the old run as well as its
+    // claim, atomically, before a successor can start under the new owner.
+    let status: ThreadRecord["status"] | undefined;
     this.storage.transactionSync(() => {
       if (message) this.saveMessages(id, [...messages, message]);
+      if (recovering && handoff) {
+        const authority = this.load(id);
+        if (authority?.status.state === "running" && authority.agent_id === handoff.target) {
+          status = { state: "idle", since: Date.now() * 1000, reason: "forced_human_turn" };
+          this.save({ ...authority, status });
+        }
+      }
       this.put(id, "queued_tool_in_flight", null);
     });
     if (message) messages.push(message);
-    return message;
+    return { message, status };
   }
-  commitHandoff(record: ThreadRecord, agentId: string, args: Record<string, unknown>, input?: QueuedMessage) {
+  commitHandoff(record: ThreadRecord, agentId: string, args: Record<string, unknown>, input?: QueuedMessage,
+    queuedHandoff?: { draftId: string; content: string }) {
     return this.storage.transactionSync(() => {
       if (this.deletionRoot(record.id)) return false;
       const authority = this.load(record.id);
       if (!authority || authority.terminated !== null || authority.agent_id !== record.agent_id) return false;
+      const claim = this.get<QueuedToolClaim | null>(record.id, "queued_tool_in_flight", null);
+      const directClaim = queuedHandoff && claim?.draftId === queuedHandoff.draftId ? claim : null;
+      if (directClaim && !this.loadMessages(record.id).some(message => message.id === directClaim.draftId)) return false;
       this.save({ ...authority, agent_id: agentId, arguments: args });
+      if (directClaim && queuedHandoff) this.put(record.id, "queued_tool_in_flight", {
+        ...directClaim, handoff: { target: agentId, content: queuedHandoff.content },
+      });
       // A round trip through another owner must not revive authority to
       // complete an invocation proposed before the handoff.
       if (this.get<ScopedBootstrapRequest[]>(record.id, scopedBootstrapKind, []).length)
