@@ -458,6 +458,8 @@ export class SqliteThreadStore {
       if (input) {
         this.saveQueue(record.id, [...this.loadQueue(record.id), input]);
         this.beforeFixtureHandoffCommit?.(input.content);
+      } else if (directClaim && typeof args.task === "string") {
+        this.beforeFixtureHandoffCommit?.(args.task);
       }
       return true;
     });

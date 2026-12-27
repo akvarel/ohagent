@@ -1508,6 +1508,82 @@ test("workerd recovers a committed queued handoff as its original claim without 
   }
 });
 
+test("workerd rolls back queued handoff owner and claim together before commit", { timeout: 25000 }, async () => {
+  const owner = { token: "fixture-owner" };
+  for (const withSuccessor of [false, true]) {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const id = await make(), name = JSON.stringify([id.tenant, id.tree]);
+    async function readKind(kind) {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+      return row ? JSON.parse(row.payload) : null;
+    }
+    const original = await readKind("thread");
+    const c = connect(await upgrade(id, "", owner));
+    let claim, prior, successor;
+    try {
+      assert.equal((await post("/threads/message", { ...id,
+        content: "queue-handoff-foreign-rollback" + (withSuccessor ? "-with-successor" : "") })).status, 202);
+      const event = await frameUntil(c, f => f.type === "event" && f.eventType === "fixture_handoff_rollback");
+      const persisted = (await post("/threads/status", id)).body;
+      assert.equal(persisted.status.state, "running");
+      prior = persisted.messages;
+      claim = await readKind("queued_tool_in_flight");
+      assert.equal(claim.id, event.data.toolCallId);
+      assert.equal(claim.name, "@fixtures/secondary/probe");
+      assert.equal(claim.handoff, undefined, "uncommitted handoff cannot become a recovery receipt");
+      const authority = await readKind("thread");
+      assert.equal(authority.agent_id, original.agent_id);
+      assert.deepEqual(authority.arguments, original.arguments);
+      const draft = prior.find(m => m.id === claim.draftId);
+      assert.equal(JSON.parse(draft.tool_calls)[0].id, claim.id);
+      assert(!prior.some(m => m.tool_call_id === claim.id));
+      assert.equal(await readKind("queued_handoff_settlement"), null);
+      const queue = await readKind("queue");
+      assert.equal(queue.length, withSuccessor ? 1 : 0);
+      if (withSuccessor) {
+        successor = queue[0];
+        assert.equal(successor.name, "queue_target");
+        assert.equal(successor.namespace, "ohagent-standard-fixture");
+      }
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const recovered = await waitFor(id, state => state.status.state !== "running" &&
+      state.messages.some(m => m.tool_call_id === claim.id) &&
+      (!withSuccessor || state.messages.some(m => m.tool_call_id === successor.id)), { timeout: 8000, interval: 60 });
+    const results = recovered.messages.filter(m => m.tool_call_id === claim.id);
+    assert.deepEqual(results.map(m => [m.tool_status, m.metadata.queued_tool_outcome]), [["error", "interrupted"]]);
+    assert.deepEqual(recovered.messages.slice(0, prior.length), prior);
+    assert(!hasText("Handed off to probe.")(recovered));
+    assert(!hasText("secondary-ok")(recovered));
+    assert.equal((await readKind("thread")).agent_id, original.agent_id);
+    assert.deepEqual((await readKind("thread")).arguments, original.arguments);
+    assert.equal(await readKind("queued_tool_in_flight"), null);
+    assert.equal(await readKind("queued_handoff_settlement"), null);
+    assert.deepEqual(await readKind("queue"), []);
+    if (withSuccessor) {
+      const next = recovered.messages.filter(m => m.tool_call_id === successor.id);
+      assert.equal(next.length, 1);
+      const source = prior.find(m => m.role === "tool" && m.name === "queue_handoff");
+      const value = JSON.parse(next[0].content);
+      assert.equal(value.agent, original.agent_id);
+      assert.notEqual(value.flow, JSON.parse(source.content).flow);
+    } else {
+      assert.equal(recovered.status.state, "failed");
+      assert.equal(recovered.status.reason, "execution_lost");
+    }
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const later = await turn(id, "ordinary input after rolled back handoff", state =>
+      state.status.state === "idle" && state.messages.at(-1)?.content === "fixture-ok");
+    assert.deepEqual(later.messages.filter(m => m.tool_call_id === claim.id), results);
+    assert(!hasText("secondary-ok")(later));
+    assert.equal(later.messages.filter(m => m.metadata?.queued_tool).length, withSuccessor ? 2 : 1);
+  }
+});
+
 test("workerd settles a queued handoff after its result and claim are committed", { timeout: 25000 }, async () => {
   for (const stop of [false, true]) {
     await mf.dispose();

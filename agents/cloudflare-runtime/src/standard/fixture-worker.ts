@@ -51,7 +51,7 @@ const host = standardHost(new Map([
       if (message.content === "visible rollback answer") throw Error("Injected model settlement transaction failure");
     },
     beforeFixtureHandoffCommit(content) {
-      if (content === "Handoff: rollback") throw Error("Injected handoff transaction failure");
+      if (content === "Handoff: rollback" || content === "queued handoff rollback") throw Error("Injected handoff transaction failure");
     },
     beforeFixtureQueueCommit(content) {
       if (!failedScopedQueue && content === "scoped-task-rollback-fixture") {

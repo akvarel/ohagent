@@ -41,7 +41,7 @@ const grandchildAgent = defineAgent({ name: "grandchild_probe", description: "Sy
   sideA: { prompt: "probe_prompt", stopOnResponse: true }, sideB: { human: true } });
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Synthetic probe",
   prompt: "Deterministic standard agent fixture", model: "scripted", includeChat: true,
-  tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe", "queue_handoff"], hooks: ["fixture_system"] });
+  tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe", "queue_handoff"], hooks: ["fixture_system", "fixture_handoff_rollback"] });
 const model = defineModel({ name: "scripted", model: "scripted", provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -64,7 +64,7 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
       toolCalls: [{ id: crypto.randomUUID(), name, arguments: name === "subagent_create"
         ? { agent: foreign ? "foreign_worker" : "worker", name: foreign ? "foreign-child" : "fixture-child", arguments: { task: "child input" } }
         : name === "arithmetic" ? { loop: input.includes("loop-probe") }
-        : name === "queue_handoff" ? { successor: input.includes("with-successor") } : {} }] };
+        : name === "queue_handoff" ? { successor: input.includes("with-successor"), rollback: input.includes("rollback") } : {} }] };
     return { finishReason: "stop", usage, content: "fixture-ok" };
   }
   return { name: "Fixture", specificationVersion: "1", generate, async stream(request) {
@@ -124,10 +124,10 @@ const recall = defineTool({ description: "Read a persisted value and file", args
   } });
 const probeTool = defineTool({ description: "Local tool whose name matches a foreign agent", args: z.object({}),
   async execute() { return { status: "success", result: "local-probe" }; } });
-const queueHandoff = defineTool({ description: "Queue a named synthetic handoff", args: z.object({ successor: z.boolean() }),
+const queueHandoff = defineTool({ description: "Queue a named synthetic handoff", args: z.object({ successor: z.boolean(), rollback: z.boolean().optional() }),
   uses: ["@fixtures/secondary/probe", "queue_target"],
   async execute(state, args) {
-    state.queueTool("@fixtures/secondary/probe", { task: "queued handoff" });
+    state.queueTool("@fixtures/secondary/probe", { task: args.rollback ? "queued handoff rollback" : "queued handoff" });
     if (args.successor) {
       state.queueTool("queue_target", { label: "after-handoff" });
       return { status: "success", result: JSON.stringify({ flow: state.execution!.flowId }) };
@@ -220,6 +220,14 @@ const fixtureDepth = defineHook({ id: "fixture_depth", hook: "before_create_mess
       if (match) return { ...message, depth: Number(match[1]), silent: match[2] === "silent" };
     }
     return message;
+  } });
+const fixtureHandoffRollback = defineHook({ id: "fixture_handoff_rollback", hook: "before_store_tool_result",
+  async execute(state, call, result) {
+    if (result.status === "error" && result.error?.includes("Injected handoff transaction failure")) {
+      state.emit("fixture_handoff_rollback", { toolCallId: call.id });
+      await new Promise<void>(() => {});
+    }
+    return result;
   } });
 const fixtureQueuedResult = defineHook({
   id: "fixture_queued_result", hook: "tool_call_done",
@@ -360,7 +368,7 @@ export const fixturePack: PackedModule = {
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
     transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },
   hooks: { handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
-    fixture_queued_result: async () => fixtureQueuedResult, fixture_depth: async () => fixtureDepth, snapshot_system: async () => snapshotSystem,
+    fixture_handoff_rollback: async () => fixtureHandoffRollback, fixture_queued_result: async () => fixtureQueuedResult, fixture_depth: async () => fixtureDepth, snapshot_system: async () => snapshotSystem,
     order_started: async () => orderStarted, order_before: async () => orderBefore, order_failure: async () => orderFailure,
     order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter, root_extension_filter: async () => rootExtensionFilter,
     order_nested_start: async () => orderNestedStart, order_nested_error: async () => orderNestedError,
