@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { after, before, test } from "node:test";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -3652,6 +3653,40 @@ async function managed(path, token = "fixture-owner", method = "GET", data, head
   return { status: r.status, body: await r.json() };
 }
 
+test("the same npm-packed agent runs unchanged on Node and workerd", async () => {
+  const pkg = "@ohagent/standardagent-portability-fixture", entry = "portable_probe";
+  const project = fileURLToPath(new URL("./packed-project/", import.meta.url));
+  const installed = join(project, "node_modules", pkg);
+  for (const file of ["package.json", "index.mjs", "index.d.mts"]) {
+    assert.deepEqual(await readFile(join(installed, file)), await readFile(new URL("./portable-package/" + file, import.meta.url)));
+  }
+  const native = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL("./portable-node.mjs", import.meta.url))],
+    { cwd: project, encoding: "utf8", timeout: 10000 }));
+  assert.equal(native.packageId, pkg);
+  assert.equal(native.status.state, "idle", JSON.stringify(native));
+  const input = { tenant: "tenant-1", tree: "portable-npm-package", package: pkg, agent: entry };
+  const made = await post("/threads/create", input);
+  assert.equal(made.status, 201, JSON.stringify(made));
+  const id = { tenant: input.tenant, tree: input.tree, thread: made.body.thread };
+  assert.equal((await post("/threads/create", { ...input, tree: "portable-private", agent: "internal_echo" })).status, 404);
+  const first = await turn(id, "17 3", state => state.status.state === "idle" && hasText("portable:")(state));
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = (await post("/threads/status", id)).body;
+  assert.deepEqual(reopened.messages, first.messages);
+  const actual = await turn(id, "24 2", state => state.status.state === "idle" && hasText('"total":99')(state));
+  const projection = messages => messages.map(({ role, content, name, tool_call_id, tool_status, tool_calls, status, depth }) =>
+    ({ role, content, name, tool_call_id, tool_status, tool_calls: tool_calls && JSON.parse(tool_calls), status, depth }));
+  assert.deepEqual(projection(actual.messages), projection(native.messages));
+  assert.deepEqual(actual.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content)), [
+    { amount: 51, total: 51, internal: "internal_echo" }, { amount: 48, total: 99, internal: "internal_echo" },
+  ]);
+  assert.equal(actual.status.reason, native.status.reason);
+  const signature = { packageId: pkg, version: "1.0.0", packedAt: 1798372800000, source: "npm" };
+  assert.deepEqual(await endpoint(id, "/portable-signature", { token: "fixture-owner" }),
+    { status: 200, body: { own: signature, internal: signature } });
+});
+
 test("discovers a local packed project at build time and executes it in workerd", async () => {
   const input = { tenant: "tenant-1", tree: "discovered-pack", package: "standardagent-discovery-fixture",
     agent: "discovered_echo" };
@@ -3710,7 +3745,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal(catalog.status, 200);
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
-    "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "local_probe", "ohagent-standard-fixture/focused_history_probe",
+    "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "@ohagent/standardagent-portability-fixture/portable_probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",

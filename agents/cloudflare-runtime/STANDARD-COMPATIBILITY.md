@@ -809,6 +809,21 @@ exports in explicitly scanned directories; it does not walk dependency
 trees, install packages, or implement arbitrary conditional resolution.
 Workerd executes an agent discovered in the development directory; scoped
 npm discovery and rejection cases are checked independently by Node tests.
+A separate interoperability fixture creates a real offline npm tarball of
+a scoped, conventional ESM package (manifest, entry module and declarations)
+and extracts it into the fixture project's node_modules before discovery.
+The unchanged installed files are checked against the package source. The
+pinned, unmodified Node reference runtime loads that installed package by
+name; workerd uses the same discovered entry in its static bundle. Two
+sequential inputs exercise a private tool, schema, prompt and system hook,
+synthetic provider call/result, QuickJS arithmetic, private agent lookup
+and persisted KV. Both profiles reopen storage between turns and produce
+the same normalized message/tool trace, amounts (51 and 48 cents, running
+total 99) and terminal reason. The Worker also rejects external creation
+of the private helper and returns the npm-origin package signature for
+both definitions through the package's own endpoint. No registry or model
+network calls are needed. This is one controlled packaged artifact, not
+general third-party package or provider certification.
 
 A trusted Worker may also supply a static unpacked definition map and
 revision as the fourth argument to `standardHost`. Unpacked agent IDs are bare
@@ -912,7 +927,7 @@ delivery.
 
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
-| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. Remaining: broader package layouts and cross-runtime artifact coverage. |
+| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. A scoped npm tarball is executed unchanged under Node and workerd with equivalent trace and KV after reopening storage; npm-origin signatures and entry visibility are checked in workerd. Remaining: broader package layouts and third-party cross-runtime artifact coverage. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Remaining: broader hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and transitive scoped discovery (direct GET/POST with local paths covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Named queued handoff between model steps, its committed-before-result restart with/without an untouched successor, and result-committed/claim-cleared restart before run-status settlement (including recorded Stop), and a pre-commit ownership/receipt transaction rollback with/without an untouched successor are verified. Named queued prompt recovery at the nested provider boundary, schema rejection, and originating package scope are verified. Test remaining queued handoff recovery boundaries, broader nested effect recovery, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
