@@ -1391,6 +1391,93 @@ test("cross-package handoff uses a unique tool alias and keeps the original thre
   assert.equal(createdAgain.body.thread, parent.thread);
 });
 
+test("named queued lifecycle calls reach hidden children without exposing them to the model", async () => {
+  const parent = await make("lifecycle_queue_probe");
+  const completed = await turn(parent, "lifecycle-queue", state =>
+    state.status.state === "idle" && hasText("lifecycle-fixture-done")(state));
+  const queued = completed.messages.filter(m => m.metadata?.queued_tool).map(m => JSON.parse(m.tool_calls)[0]);
+  assert.deepEqual(queued.map(c => c.function.name), [
+    "subagent_create", "subagent_message", "subagent_create", "subagents", "subagent_create", "subagent_create",
+  ]);
+  assert.equal(new Set(queued.map(c => c.id)).size, 6);
+  const results = queued.map(c => {
+    const matches = completed.messages.filter(m => m.tool_call_id === c.id);
+    assert.equal(matches.length, 1, JSON.stringify(completed));
+    return matches[0];
+  });
+  assert.deepEqual(results.map(r => r.tool_status), ["success", "success", "success", "success", "error", "error"], JSON.stringify(results));
+  assert.deepEqual(JSON.parse(results[3].content).map(c => c.relationship), ["private_direct", "private_queued", "visible_child"]);
+  assert.match(results[4].content, /not an enabled relationship/);
+  assert.match(results[5].content, /maxInstances/);
+  const children = Object.fromEntries(completed.children.map(c => [c.relationship, c.reference]));
+  assert.deepEqual(Object.keys(children).sort(), ["private_direct", "private_queued", "visible_child"]);
+  assert(new Set(Object.values(children)).size === 3);
+  const readChild = (key, messages) => waitFor({ ...parent, thread: children[key] }, state =>
+    state.status.state === "idle" && messages.every(text => hasText("handler:" + text)(state)));
+  const child = await readChild("private_queued", ["queue-initial", "queue-next"]);
+  assert.deepEqual(child.messages.filter(m => m.role === "user").map(m => m.content), ["queue-initial", "queue-next"]);
+  assert.deepEqual(child.messages.filter(m => m.role === "assistant").map(m => m.content), ["handler:queue-initial", "handler:queue-next"]);
+  assert.equal(child.messages.length, 4);
+  await readChild("private_direct", ["direct-initial"]);
+  await readChild("visible_child", ["visible-initial"]);
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = (await post("/threads/status", parent)).body;
+  assert.deepEqual(reopened.messages, completed.messages);
+  assert.deepEqual((await post("/threads/status", { ...parent, thread: children.private_queued })).body.messages, child.messages);
+  const guessed = await turn(parent, "lifecycle-guess", state =>
+    state.status.state === "idle" && state.messages.some(m => m.tool_call_id === "fixture-model-list"));
+  const find = id => guessed.messages.find(m => m.tool_call_id === id);
+  assert.equal(find("fixture-guess-create").tool_status, "error");
+  assert.match(find("fixture-guess-create").content, /not an enabled relationship/);
+  assert.equal(find("fixture-guess-message").tool_status, "error");
+  assert.match(find("fixture-guess-message").content, /not a declared relationship/);
+  assert.deepEqual(JSON.parse(find("fixture-model-list").content).map(c => c.relationship), ["visible_child"]);
+  assert.deepEqual(guessed.children.map(c => c.reference).sort(), Object.values(children).sort());
+  assert.deepEqual((await post("/threads/status", { ...parent, thread: children.private_queued })).body.messages, child.messages);
+});
+
+test("handler-queued hidden lifecycle calls survive restart before claim without replay", { timeout: 20000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const parent = await make("lifecycle_queue_handler");
+  const owner = { token: "fixture-owner" }, name = JSON.stringify([parent.tenant, parent.tree]);
+  async function queue() {
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='queue'", parent.thread);
+    return JSON.parse(row.payload);
+  }
+  const c = connect(await upgrade(parent, "", owner));
+  let original;
+  try {
+    assert.equal((await post("/threads/message", { ...parent, content: "handler-lifecycle-park" })).status, 202);
+    await frameUntil(c, f => f.type === "event" && f.eventType === "fixture_lifecycle_queued");
+    original = await queue();
+    assert.deepEqual(original.map(q => q.name), ["subagent_create", "subagent_message", "subagents"]);
+    assert(original.every(q => q.kind === "tool" && q.side === "a" && q.namespace === "ohagent-standard-fixture"));
+    assert.deepEqual((await post("/threads/status", parent)).body.children, []);
+  } finally { c.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const final = await waitFor(parent, state => state.status.state === "idle" &&
+    original.every(q => state.messages.some(m => m.tool_call_id === q.id)), { timeout: 8000, interval: 60 });
+  assert.equal(final.messages.filter(m => m.metadata?.queued_tool).length, 3);
+  assert.equal(final.messages.find(m => m.content === "handler-lifecycle-park").metadata.handler_outcome, "interrupted");
+  assert.deepEqual(original.map(q => final.messages.filter(m => m.tool_call_id === q.id).map(m => m.tool_status)),
+    [["success"], ["success"], ["success"]]);
+  assert.equal(final.children.length, 1);
+  const child = { ...parent, thread: final.children[0].reference };
+  assert.deepEqual(JSON.parse(final.messages.find(m => m.tool_call_id === original[2].id).content).map(m => m.reference), [child.thread]);
+  const delivered = await waitFor(child, state => state.status.state === "idle" && hasText("handler:handler-next")(state));
+  assert.deepEqual(delivered.messages.filter(m => m.role === "user").map(m => m.content), ["handler-first", "handler-next"]);
+  assert.deepEqual(delivered.messages.filter(m => m.role === "assistant").map(m => m.content), ["handler:handler-first", "handler:handler-next"]);
+  assert.deepEqual(await queue(), []);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual((await post("/threads/status", parent)).body.messages, final.messages);
+  assert.deepEqual((await post("/threads/status", child)).body.messages, delivered.messages);
+});
+
 test("queued named handoff stops the source prompt before another model step", async () => {
   const id = await make();
   const transferred = await turn(id, "queue-handoff-foreign", body =>
@@ -3747,7 +3834,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
     "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "@ohagent/standardagent-portability-fixture/portable_probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
-    "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe",
+    "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/lifecycle_queue_handler", "ohagent-standard-fixture/lifecycle_queue_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
     "ohagent-standard-fixture/tool_choice_parent",

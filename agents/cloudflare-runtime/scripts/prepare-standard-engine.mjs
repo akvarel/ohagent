@@ -17,6 +17,7 @@ import { sandboxDiagnosticPatch } from "./sandbox-diagnostic-patch.mjs";
 import { sandboxBindingsPatch } from "./sandbox-bindings-patch.mjs";
 import { sandboxTransferPatch } from "./sandbox-transfer-patch.mjs";
 import { queuedClaimPatch } from "./queued-claim-patch.mjs";
+import { queuedLifecyclePatch } from "./queued-lifecycle-patch.mjs";
 import { stopPatch, stopDeclarations } from "./stop-patch.mjs";
 import { streamPatch, streamDeclarations } from "./stream-patch.mjs";
 import { namespacePatch } from "./namespace-patch.mjs";
@@ -584,6 +585,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = queuedClaimPatch(part, source, replace);
     source = subpromptRecordPatch(part, source, replace);
     source = queuedPromptRecordPatch(part, source, replace);
+    source = queuedLifecyclePatch(part, source, replace);
     source = activeDeletionPatch(part, source, replace);
     source = nestedReasoningProvenancePatch(part, source, replace);
     if (part === "thread") {
