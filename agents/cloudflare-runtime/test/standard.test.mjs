@@ -1391,6 +1391,82 @@ test("cross-package handoff uses a unique tool alias and keeps the original thre
   assert.equal(createdAgain.body.thread, parent.thread);
 });
 
+test("required function variables and configured defaults are isolated to the selected tool call", async () => {
+  const id = await make("tool_env_probe"), owner = { token: "fixture-owner" };
+  assert.deepEqual((await endpoint(id, "/test/tool-env", owner)).body,
+    { counts: null, directStatus: null, configuredPresent: false, configuredOrigin: null, throwingOrigin: null });
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await post("/threads/message", { ...id, content: "missing" })).status, 202);
+    const event = await frameUntil(c, f => f.type === "event" && f.eventType === "fixture_tool_default_park");
+    assert.deepEqual(event.data, { value: "[redacted:FIXTURE_TOOL_CONFIG_SECRET]" });
+    assert.equal((await endpoint(id, "/test/tool-env", owner)).body.configuredPresent, false);
+  } finally { c.ws.close(1000); }
+  const first = await waitFor(id, state => state.status.state === "idle" && hasText("tool-env-done")(state));
+  function results(state, label) {
+    return ["required_env_tool", "configured_env_tool", "unconfigured_env_tool", "throwing_env_tool", "ordinary_env_tool"]
+      .map(name => state.messages.find(m => m.tool_call_id === label + "-" + name));
+  }
+  const firstResults = results(first, "missing");
+  assert.deepEqual(firstResults.map(m => m.tool_status), ["error", "success", "error", "error", "success"], JSON.stringify(firstResults));
+  assert.equal(firstResults[0].content, "Missing required variables: FIXTURE_TOOL_REQUIRED");
+  assert.equal(firstResults[1].content, "configured:[redacted:FIXTURE_TOOL_CONFIG_SECRET]");
+  assert.equal(firstResults[2].content, "Missing required variables: FIXTURE_TOOL_CONFIG_SECRET");
+  assert.equal(firstResults[3].content, "throwing:[redacted:FIXTURE_TOOL_CONFIG_SECRET]");
+  assert.equal(firstResults[4].content, "ordinary:false");
+  const queued = first.messages.find(m => m.metadata?.queued_tool);
+  assert(queued);
+  const callId = JSON.parse(queued.tool_calls)[0].id;
+  assert.deepEqual(first.messages.filter(m => m.tool_call_id === callId).map(m => [m.tool_status, m.content]),
+    [["error", "Missing required variables: FIXTURE_TOOL_CONFIG_SECRET"]]);
+  assert.deepEqual((await endpoint(id, "/test/tool-env", owner)).body, {
+    counts: { configured: 1, throwing: 1, ordinary: 1 }, directStatus: "error", configuredPresent: false, configuredOrigin: "default", throwingOrigin: "default",
+  });
+  assert(!JSON.stringify(first).includes("synthetic-tool-default-secret-4379"));
+  assert(!JSON.stringify(first).includes("synthetic-other-tool-secret-5612"));
+  assert.equal((await endpoint(id, "/test/tool-env", { ...owner, method: "POST", data: {} })).status, 200);
+  await mf.dispose();
+  mf = await start(dir);
+  const reopened = (await post("/threads/status", id)).body;
+  assert.deepEqual(reopened.messages, first.messages);
+  const second = await turn(id, "provided", state => state.status.state === "idle" &&
+    state.messages.filter(m => m.content === "tool-env-done").length === 2);
+  const secondResults = results(second, "provided");
+  assert.deepEqual(secondResults.map(m => m.tool_status), ["success", "success", "success", "error", "success"]);
+  assert.deepEqual(JSON.parse(secondResults[0].content), { empty: true, optionalMissing: true });
+  assert.equal(secondResults[1].content, "configured:[redacted:FIXTURE_TOOL_CONFIG_SECRET]");
+  assert.equal(secondResults[2].content, "unconfigured:[redacted:FIXTURE_TOOL_CONFIG_SECRET]");
+  assert.equal(secondResults[3].content, "throwing:[redacted:FIXTURE_TOOL_CONFIG_SECRET]");
+  assert.equal(secondResults[4].content, "ordinary:true");
+  assert.deepEqual((await endpoint(id, "/test/tool-env", owner)).body, {
+    counts: { configured: 2, throwing: 2, ordinary: 2, required: 1, unconfigured: 3 },
+    directStatus: "success", configuredPresent: true, configuredOrigin: "thread", throwingOrigin: "thread",
+  });
+  const secondQueued = second.messages.filter(m => m.metadata?.queued_tool).at(-1);
+  assert.notEqual(secondQueued.id, queued.id);
+  assert.deepEqual(second.messages.filter(m => m.tool_call_id === JSON.parse(secondQueued.tool_calls)[0].id).map(m => m.tool_status), ["success"]);
+  assert(!JSON.stringify(second).includes("synthetic-thread-override-secret-8721"));
+});
+
+test("nested model function configuration keeps its own defaults and required gate", async () => {
+  const id = await make("tool_env_probe"), owner = { token: "fixture-owner" };
+  const final = await turn(id, "nested-default", state => state.status.state === "idle" && state.messages.some(m =>
+    m.depth === 0 && m.content === "tool-env-done"));
+  const nested = final.messages.filter(m => m.role === "tool" && m.depth === 1);
+  assert.deepEqual(nested.map(m => [m.name, m.tool_status, m.content]), [
+    ["configured_env_tool", "success", "configured:[redacted:FIXTURE_TOOL_CONFIG_SECRET]"],
+    ["unconfigured_env_tool", "error", "Missing required variables: FIXTURE_TOOL_CONFIG_SECRET"],
+  ]);
+  assert.equal(final.messages.filter(m => m.metadata?.queued_tool).length, 1);
+  const queued = final.messages.find(m => m.metadata?.queued_tool);
+  assert.deepEqual(final.messages.filter(m => m.tool_call_id === JSON.parse(queued.tool_calls)[0].id).map(m => m.tool_status), ["error"]);
+  assert.deepEqual((await endpoint(id, "/test/tool-env", owner)).body, {
+    counts: { configured: 1 }, directStatus: "error", configuredPresent: false,
+    configuredOrigin: "default", throwingOrigin: null,
+  });
+  assert(!JSON.stringify(final).includes("synthetic-tool-default-secret-4379"));
+});
+
 test("required root prompt variables gate context and provider until resolved", async () => {
   const id = await make("required_env_probe"), owner = { token: "fixture-owner" };
   const initial = await endpoint(id, "/test/required-env", owner);
@@ -3881,7 +3957,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/required_env_probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
     "ohagent-standard-fixture/tool_choice_parent",
-    "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
+    "ohagent-standard-fixture/tool_env_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
     "standardagent-discovery-fixture/discovered_echo",
   ]);
   assert.equal(catalog.body.agents.find(a => a.id.endsWith("/handler_probe")).side_a_backing, "handler");

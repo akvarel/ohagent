@@ -1,3 +1,4 @@
+import { toolEnvAgent, toolEnvPrompt, nestedToolEnvPrompt, toolEnvModel, requiredEnvTool, configuredEnvTool, unconfiguredEnvTool, throwingEnvTool, ordinaryEnvTool, toolEnvInspect, toolEnvSet } from "./fixture-tool-env";
 import { requiredEnvAgent, requiredEnvPrompt, requiredEnvHook, requiredEnvModel, requiredEnvInspect, requiredEnvSet } from "./fixture-required-env";
 import { lifecycleQueueAgent, lifecycleQueuePrompt, lifecycleQueueModel, lifecycleQueueTool, lifecycleQueueHandlerAgent, lifecycleQueueHandler } from "./fixture-lifecycle-queue";
 import { scopedAttachmentFixture, scopedChild, scopedChildPrompt, scopedModel, scopedParent, scopedParentPrompt } from "./fixture-scoped-bootstrap";
@@ -340,8 +341,8 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "lifecycle_queue_probe", "lifecycle_queue_handler", "required_env_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "scoped_bootstrap_parent", "tool_order_probe", "root_extension_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_mandatory", "tool_choice_parent"], packedAt: 0 },
-  agents: { required_env_probe: async () => requiredEnvAgent, lifecycle_queue_handler: async () => lifecycleQueueHandlerAgent, lifecycle_queue_probe: async () => lifecycleQueueAgent, tool_choice_closed: async () => choiceNoneAgent, tool_choice_mandatory: async () => choiceRequiredAgent, tool_choice_parent: async () => choiceParentAgent,
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["probe", "handler_probe", "lifecycle_queue_probe", "lifecycle_queue_handler", "required_env_probe", "tool_env_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "scoped_bootstrap_parent", "tool_order_probe", "root_extension_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_mandatory", "tool_choice_parent"], packedAt: 0 },
+  agents: { tool_env_probe: async () => toolEnvAgent, required_env_probe: async () => requiredEnvAgent, lifecycle_queue_handler: async () => lifecycleQueueHandlerAgent, lifecycle_queue_probe: async () => lifecycleQueueAgent, tool_choice_closed: async () => choiceNoneAgent, tool_choice_mandatory: async () => choiceRequiredAgent, tool_choice_parent: async () => choiceParentAgent,
     handoff_nested: async () => handoffNested, handoff_only: async () => handoffOnly, handoff_wrong_surface: async () => handoffWrongSurface,
     handoff_reverse: async () => handoffReverse,
     subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
@@ -350,7 +351,7 @@ export const fixturePack: PackedModule = {
     focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent, root_extension_probe: async () => rootExtensionAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild,
     scoped_bootstrap_parent: async () => scopedParent, scoped_bootstrap_child: async () => scopedChild },
-  prompts: { required_env_prompt: async () => requiredEnvPrompt, lifecycle_queue_prompt: async () => lifecycleQueuePrompt, tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
+  prompts: { nested_env_prompt: async () => nestedToolEnvPrompt, tool_env_prompt: async () => toolEnvPrompt, required_env_prompt: async () => requiredEnvPrompt, lifecycle_queue_prompt: async () => lifecycleQueuePrompt, tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
     handoff_nested_root: async () => handoffNestedRoot, handoff_nested_relay: async () => handoffNestedRelay,
     handoff_nested_leaf: async () => handoffNestedLeaf, handoff_fixture_prompt: async () => handoffFixturePrompt, handoff_reverse_prompt: async () => handoffReversePrompt, subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
     subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,
@@ -360,11 +361,11 @@ export const fixturePack: PackedModule = {
     nested_reasoning_keep: async () => nestedReasoningKeep, nested_reasoning_omit: async () => nestedReasoningOmit, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
     immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt,
     scoped_bootstrap_parent_prompt: async () => scopedParentPrompt, scoped_bootstrap_child_prompt: async () => scopedChildPrompt },
-  models: { required_env_model: async () => requiredEnvModel, lifecycle_queue_model: async () => lifecycleQueueModel, tool_choice_model: async () => choiceModel, tool_choice_fallback: async () => choiceFallback, handoff_fixture_model: async () => handoffFixtureModel, subprompt_router_model: async () => subpromptRouterModel,
+  models: { tool_env_model: async () => toolEnvModel, required_env_model: async () => requiredEnvModel, lifecycle_queue_model: async () => lifecycleQueueModel, tool_choice_model: async () => choiceModel, tool_choice_fallback: async () => choiceFallback, handoff_fixture_model: async () => handoffFixtureModel, subprompt_router_model: async () => subpromptRouterModel,
     subprompt_vision_model: async () => subpromptVisionModel, subprompt_text_model: async () => subpromptTextModel, scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel,
     tool_order_model: async () => toolOrderModel, tool_order_fallback: async () => toolOrderFallback, perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel,
     scoped_bootstrap_model: async () => scopedModel },
-  tools: { queue_lifecycle: async () => lifecycleQueueTool, tool_choice_record: async () => choiceRecord, arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
+  tools: { required_env_tool: async () => requiredEnvTool, configured_env_tool: async () => configuredEnvTool, unconfigured_env_tool: async () => unconfiguredEnvTool, throwing_env_tool: async () => throwingEnvTool, ordinary_env_tool: async () => ordinaryEnvTool, queue_lifecycle: async () => lifecycleQueueTool, tool_choice_record: async () => choiceRecord, arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
     queue_handoff: async () => queueHandoff, queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,
     reasoning_echo: async () => reasoningEcho, tool_order_throw: async () => orderThrow, tool_order_follow: async () => orderFollow, tool_order_nested_follow: async () => orderNestedFollow,
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
@@ -381,6 +382,8 @@ export const fixturePack: PackedModule = {
   handlers: { lifecycle_queue_handler: async () => lifecycleQueueHandler, mirror: async () => mirror, transfer_sender: async () => transferSender },
   effects: { tick: async () => tick, alarm_queue: async () => alarmQueue },
   threadEndpoints: {
+    "test/tool-env.get": async () => toolEnvInspect,
+    "test/tool-env.post": async () => toolEnvSet,
     "test/required-env.get": async () => requiredEnvInspect,
     "test/required-env.post": async () => requiredEnvSet,
     "test/nested-trace-ids.get": async () => nestedTraceIds,

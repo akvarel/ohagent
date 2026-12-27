@@ -19,6 +19,7 @@ import { sandboxTransferPatch } from "./sandbox-transfer-patch.mjs";
 import { queuedClaimPatch } from "./queued-claim-patch.mjs";
 import { queuedLifecyclePatch } from "./queued-lifecycle-patch.mjs";
 import { requiredEnvPatch } from "./required-env-patch.mjs";
+import { functionEnvPatch } from "./function-env-patch.mjs";
 import { stopPatch, stopDeclarations } from "./stop-patch.mjs";
 import { streamPatch, streamDeclarations } from "./stream-patch.mjs";
 import { namespacePatch } from "./namespace-patch.mjs";
@@ -602,6 +603,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     }
     source = rootReasoningProvenancePatch(part, source, replace);
     source = requiredEnvPatch(part, source, replace);
+    source = functionEnvPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");
