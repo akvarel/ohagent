@@ -47,7 +47,8 @@ export class SqliteThreadStore {
     readonly pauseFixtureChildMessageAfterCommit?: (content: string) => Promise<void> | undefined,
     readonly pauseFixtureChildResultAfterCommit?: (content: string) => Promise<void> | undefined,
     private readonly beforeFixtureModelSettlement?: (message: Message) => void,
-    private readonly afterFixtureModelDraftWrite?: (draft: Message, messages: readonly Message[]) => void) {
+    private readonly afterFixtureModelDraftWrite?: (draft: Message, messages: readonly Message[]) => void,
+    private readonly afterFixtureProviderOriginWrite?: (message: Message) => void) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -253,6 +254,7 @@ export class SqliteThreadStore {
         if (extensions && message.tool_calls)
           origin.sealedExtensions = this.#seal(providerExtensionsAad(id, message.id, origin), extensions);
         this.put(id, "provider_origins", { ...records, [message.id]: origin });
+        this.afterFixtureProviderOriginWrite?.(message);
       }
     });
   }

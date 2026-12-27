@@ -30,6 +30,7 @@ export interface StandardEndpointIngress {
   beforeFixtureMessageWrite?(messages: readonly Message[]): void;
   beforeFixtureModelSettlement?(message: Message): void;
   afterFixtureModelDraftWrite?(draft: Message, messages: readonly Message[]): void;
+  afterFixtureProviderOriginWrite?(message: Message): void;
   beforeFixtureHandoffCommit?(content: string): void;
   beforeFixtureQueueCommit?(content: string): void;
   pauseFixtureChildMessageAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
@@ -212,7 +213,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         ingress?.testClientApi && ingress.pauseFixtureChildResultAfterCommit
           ? content => ingress.pauseFixtureChildResultAfterCommit?.(content, env) : undefined,
         ingress?.testClientApi ? ingress.beforeFixtureModelSettlement : undefined,
-        ingress?.testClientApi ? ingress.afterFixtureModelDraftWrite : undefined);
+        ingress?.testClientApi ? ingress.afterFixtureModelDraftWrite : undefined,
+        ingress?.testClientApi ? ingress.afterFixtureProviderOriginWrite : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }

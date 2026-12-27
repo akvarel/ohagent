@@ -2661,6 +2661,85 @@ test("root tool extensions round-trip independently of reasoning and never cross
   assert.deepEqual(changed.messages.filter(m => m.depth === 0 && m.tool_calls), saved);
 });
 
+test("provider origin and message commit atomically; encrypted extensions cannot move between messages", async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const owner = { token: "fixture-owner" };
+  const id = await make("root_extension_probe");
+  const name = JSON.stringify([id.tenant, id.tree]);
+  async function database() { return mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name }); }
+  async function readKind(kind) {
+    const db = await database();
+    const [row] = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+    return row ? JSON.parse(row.payload) : null;
+  }
+  async function observations() { return (await endpoint(id, "/test/nested-reasoning", owner)).body; }
+  const first = await turn(id, "run root extension fallback",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture nested reasoning done"));
+  const [primary, fallback] = first.messages.filter(m => m.tool_calls);
+  const oldOrigins = await readKind("provider_origins");
+  assert.deepEqual(Object.keys(oldOrigins).sort(), [primary.id, fallback.id].sort());
+  assert(oldOrigins[primary.id].sealedExtensions);
+  assert(!JSON.stringify(oldOrigins).includes("fixture-first"));
+  assert.equal((await observations()).length, 4);
+  const c = connect(await upgrade(id, "?reasoning=true", owner));
+  let mid;
+  try {
+    assert.equal((await endpoint(id, "/messages", { ...owner, method: "POST",
+      data: { role: "user", content: "root provider origin rollback" } })).status, 202);
+    mid = (await frameUntil(c, f => f.type === "message_chunk")).message_id;
+    await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+    // All three SQLite documents are inside the outer transaction. The
+    // injected exception happens only after the private origin write.
+    assert.equal((await readKind("model_draft"))?.id, mid, "published marker must survive rollback");
+    assert.deepEqual(await readKind("provider_origins"), oldOrigins);
+    assert(!(await readKind("messages")).some(m => m.id === mid || m.tool_call_id === "fixture-origin-rollback-call"));
+    assert(!c.frames.some(f => f.type === "message_data" && f.message_id === mid && f.data.status === "completed"));
+    assert.equal((await observations()).length, 5);
+  } finally { c.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const failed = await waitFor(id, s => s.messages.some(m => m.id === mid && m.status === "failed"), { timeout: 8000 });
+  assert.deepEqual(failed.messages.filter(m => m.id === mid).map(m => [m.status, m.content, m.reasoning_details, m.metadata.model_draft_outcome]),
+    [["failed", null, null, "interrupted"]]);
+  assert.equal(await readKind("model_draft"), null);
+  assert.deepEqual(await readKind("provider_origins"), oldOrigins);
+  assert.equal((await observations()).length, 5);
+  const next = await turn(id, "root provider origin healthy",
+    s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture origin healthy done"));
+  const healthy = next.messages.find(m => m.content === "fixture origin healthy assistant");
+  assert(healthy?.tool_calls);
+  assert.deepEqual((await observations()).at(-1).messages.find(m => m.content === healthy.content).toolCalls[0].extraContent,
+    { token: "fixture-origin-healthy-token" });
+  const origins = await readKind("provider_origins");
+  assert.deepEqual(Object.keys(origins).sort(), [primary.id, fallback.id, healthy.id].sort());
+  assert.deepEqual(origins[primary.id], oldOrigins[primary.id]);
+  assert.equal(origins[healthy.id].fingerprint, origins[primary.id].fingerprint);
+  assert.notEqual(origins[healthy.id].snapshot, origins[primary.id].snapshot);
+  // Swap only the ciphertext between two messages from the very same
+  // configured model. Source binding still matches, but AES-GCM AAD must fail.
+  const tampered = { ...origins, [healthy.id]: { ...origins[healthy.id], sealedExtensions: origins[primary.id].sealedExtensions } };
+  const db = await database();
+  await db.exec("UPDATE sa_documents SET payload=? WHERE id=? AND kind='provider_origins'", JSON.stringify(tampered), id.thread);
+  await turn(id, "root provider origin inspect",
+    s => s.status.state === "idle" && s.messages.filter(m => m.content === "fixture origin healthy done").length === 2);
+  const inspected = (await observations()).at(-1).messages;
+  assert.equal(inspected.find(m => m.content === healthy.content).toolCalls[0].extraContent, undefined);
+  assert.deepEqual(inspected.find(m => m.content === primary.content).toolCalls.map(c => c.extraContent),
+    [{ token: "fixture-first" }, { token: "fixture-second" }]);
+  assert.equal((await endpoint(id, "/messages/" + healthy.id, { token: "fixture-visitor", method: "DELETE" })).status, 403);
+  assert.deepEqual(await readKind("provider_origins"), tampered);
+  assert.deepEqual(await endpoint(id, "/messages/" + healthy.id, { ...owner, method: "DELETE" }), { status: 200, body: { success: true } });
+  assert.deepEqual(await readKind("provider_origins"), oldOrigins);
+  const after = (await endpoint(id, "/messages", owner)).body.messages;
+  assert(!after.some(m => m.id === healthy.id || m.tool_call_id === "fixture-origin-healthy-call"));
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  assert.deepEqual((await endpoint(id, "/messages", owner)).body.messages, after);
+  assert.deepEqual(await readKind("provider_origins"), oldOrigins);
+  assert(!after.some(m => m.tool_call_id === "fixture-origin-rollback-call"));
+});
+
 test("nested runtime functions use their prompt's lifecycle hooks and redact provider results in workerd", async () => {
   const id = await make("tool_order_probe");
   const owner = { token: "fixture-owner" };

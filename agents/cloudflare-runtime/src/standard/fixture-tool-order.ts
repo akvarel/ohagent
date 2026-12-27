@@ -144,6 +144,18 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
       if (!state) throw Error("Fixture missing thread state");
       const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
       const results = req.messages.filter(message => message.role === "tool");
+      const current = req.messages.filter(m => m.role === "user").at(-1)?.content;
+      if (typeof current === "string" && current.startsWith("root provider origin ")) {
+        const observed = (await state.getValue("nested-reasoning-requests") as unknown[] | null) ?? [];
+        await state.setValue("nested-reasoning-requests", [...observed, { transport, messages: req.messages }]);
+        if (current.endsWith("inspect") || results.some(m => m.toolCallId === "fixture-origin-healthy-call"))
+          return { finishReason: "stop", usage, content: "fixture origin healthy done" };
+        const mode = current.endsWith("rollback") ? "rollback" : "healthy";
+        return { finishReason: "tool_calls", usage, content: "fixture origin " + mode + " assistant",
+          reasoningDetails: [{ type: "encrypted", data: "fixture origin " + mode + " detail" }],
+          toolCalls: [{ id: "fixture-origin-" + mode + "-call", name: "reasoning_echo", arguments: { value: mode },
+            extraContent: { token: "fixture-origin-" + mode + "-token" } }] };
+      }
       const extensionOnly = req.messages.some(m => m.role === "user" && m.content === "run root extension fallback");
       const rootReasoning = extensionOnly || req.messages.some(m => m.role === "user" && m.content === "run root reasoning fallback");
       if (rootReasoning && ["root reasoning after restart", "root extension filtered resume", "root reasoning after route change"].includes(String(req.messages.at(-1)?.content))) {

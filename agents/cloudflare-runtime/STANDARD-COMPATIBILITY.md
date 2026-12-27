@@ -479,9 +479,20 @@ the original slot; IDs alone are not used to match metadata. A workerd provider
 fixture with reasoning disabled and no primary reasoning output verifies two
 distinct extensions, fallback omission, same-provider restart, selective
 result filtering and a changed connection slot. The public history has
-the same canonical calls and no extension. This does not verify each
-provider's native extension encodings, broader hook interaction or additional
-transaction fault injection.
+the same canonical calls and no extension. An additional workerd fixture throws after the private origin write, before
+the enclosing transaction commits. Direct inspection of all three SQLite
+documents confirms that the new final record and origin roll back while the
+published marker and prior origins survive. The recovery alarm settles the
+original ID as interrupted without rerunning the provider or tool; a fresh
+turn retains its own extension. Removing the encompassing transaction in a
+temporary mutation causes the regression to fail. Swapping the encrypted
+extension between two messages from the same configured provider fails
+authentication (the unrelated original extension still projects); an
+unauthorized deletion preserves the origin, while authorized deletion
+removes exactly the addressed origin and related results, with unchanged
+history after restart. This verifies the specified storage cut and ciphertext
+binding, not arbitrary crash boundaries, native extension encodings, or
+broader hook interaction.
 
 [Message deletion](https://standardagentspec.org/0.2.0/specification/threads/messages/#6-deleting-messages)
 uses the persisted calling order and the conversation's depth and parent

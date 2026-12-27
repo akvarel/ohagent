@@ -43,6 +43,10 @@ const host = standardHost(new Map([
       if (draft.prompt === "tool_choice_none" && source?.content === "marker write failure")
         throw Error("Injected first model marker transaction failure");
     },
+    afterFixtureProviderOriginWrite(message) {
+      if (message.content === "fixture origin rollback assistant")
+        throw Error("Injected provider origin transaction failure");
+    },
     beforeFixtureModelSettlement(message) {
       if (message.content === "visible rollback answer") throw Error("Injected model settlement transaction failure");
     },
