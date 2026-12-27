@@ -438,10 +438,21 @@ that continuation, without erasing the durable record. A workerd provider
 fixture observes both streaming and generated nested responses and both
 include settings (including detail-only output), verifies the two results
 and exact assistant request, and checks stored history after restart.
-This covers continuation through the same fixture model. Cross-provider
-reasoning format compatibility, fallback provenance, persistence/projection
-of provider-specific call extensions across sessions, and broader context
-hook interaction are still open.
+The nested request boundary additionally associates an in-memory assistant
+row with the actual successful dispatch's model and cached provider instance.
+On each attempt, opaque reasoning details and per-call provider extensions
+are projected only for the same origin and unchanged row; unverifiable rows
+lose these fields, not their portable text, calls or results. The original
+records are unchanged. A workerd fixture forces the primary to fail before
+publishing its second response, invokes a different fallback, then returns to
+the primary. Both stream and generate prove that the primary retains its own
+details and extensions, neither provider receives the other's, and both
+durable details remain after restart. Before the fix the fallback received
+the primary's opaque data. This is conservative nested-loop isolation, not
+general provider-format negotiation: cloned or modified prefilter rows and
+inherited caller rows have no verified origin. Root history across sessions,
+provider-specific call-extension persistence and broader hook interaction
+remain open.
 
 [Message deletion](https://standardagentspec.org/0.2.0/specification/threads/messages/#6-deleting-messages)
 uses the persisted calling order and the conversation's depth and parent

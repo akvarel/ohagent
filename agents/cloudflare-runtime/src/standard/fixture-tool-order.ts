@@ -126,6 +126,7 @@ export const orderFilter = defineHook({ id: "order_filter", hook: "filter_messag
   } });
 
 export const toolOrderModel = defineModel({ name: "tool_order_model", model: "tool-order-fixture",
+  fallbacks: ["tool_order_fallback"],
   provider: (_config, context) => {
     async function generate(req: ProviderRequest, transport = "generate"): Promise<ProviderResponse> {
       const state = context?.state;
@@ -135,6 +136,8 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
       if (req.messages[0]?.content === "Fixture nested reasoning") {
         const observed = (await state.getValue("nested-reasoning-requests") as unknown[] | null) ?? [];
         await state.setValue("nested-reasoning-requests", [...observed, { transport, messages: req.messages }]);
+        if (results.length === 2 && await state.getValue("nested-reasoning-fallback"))
+          throw Error("synthetic transport failure before response");
         if (results.length) return { finishReason: "stop", usage, content: "fixture nested reasoning done" };
         const opaque = (await state.getValue("nested-reasoning-opaque")) === true;
         return { finishReason: "tool_calls", usage, content: "fixture one assistant",
@@ -149,6 +152,7 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
       if (typeof latest === "string" && latest.startsWith("run nested reasoning ")) {
         if (latest.endsWith("generate")) await state.setEnv(key, "fixture-unused-secret", { type: "secret" });
         await state.setValue("nested-reasoning-opaque", latest.endsWith("generate"));
+        await state.setValue("nested-reasoning-fallback", latest.includes("fallback"));
         return { finishReason: "tool_calls", usage, content: null,
           toolCalls: [{ id: "fixture-reason-parent", name: latest.includes("omit") ? "nested_reasoning_omit" : "nested_reasoning_keep", arguments: {} }] };
       }
@@ -208,3 +212,20 @@ export const toolOrderInspect = defineThreadEndpoint(async (_req, state) => {
   return Response.json({ trace: await state.getValue("tool-order-trace"), provider: await state.getValue("tool-order-provider"),
     ...(Array.isArray(projection) ? { projection } : {}) });
 });
+
+export const toolOrderFallback = defineModel({ name: "tool_order_fallback", model: "tool-order-fallback-fixture",
+  provider: (_config, context) => {
+    async function generate(req: ProviderRequest, transport = "generate"): Promise<ProviderResponse> {
+      const state = context?.state;
+      if (!state || req.messages[0]?.content !== "Fixture nested reasoning") throw Error("Unexpected fallback");
+      const observed = (await state.getValue("nested-reasoning-requests") as unknown[] | null) ?? [];
+      await state.setValue("nested-reasoning-requests", [...observed, { transport, fallback: true, messages: req.messages }]);
+      return { finishReason: "tool_calls", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        content: "fixture fallback assistant", reasoning: "fixture fallback reasoning",
+        reasoningDetails: [{ type: "encrypted", id: "fixture-fallback-id", data: "fixture-fallback-data", format: "fallback-v1" }],
+        toolCalls: [{ id: "fixture-fallback-call", name: "reasoning_echo", arguments: { value: "fallback" },
+          extraContent: { token: "fixture-fallback-token" } }] };
+    }
+    return { name: "FixtureFallback", specificationVersion: "1", generate,
+      async stream(req) { return fixtureProviderStream(await generate(req, "stream")); } };
+  } });

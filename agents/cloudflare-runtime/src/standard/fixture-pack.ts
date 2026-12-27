@@ -7,7 +7,7 @@ import { subpromptAgent, subpromptParent, subpromptRelay, subpromptVision, subpr
   subpromptWithTools, subpromptWithoutTools, nestedHistorySystem, nestedHistoryFilter, nestedHistoryPrefilter, nestedTraceCreate, nestedTraceCreated, nestedTraceIds } from "./fixture-subprompt";
 import { orderBefore, orderDone, orderFailure, orderFilter, orderFollow, orderNested, orderNestedDone, orderNestedError,
   orderNestedFollow, orderNestedOk, orderNestedStart, orderStarted, orderSuccess, orderThrow, toolOrderAgent,
-  toolOrderInspect, toolOrderModel, toolOrderPrompt, nestedReasoningKeep, nestedReasoningOmit, reasoningEcho, reasoningInspect } from "./fixture-tool-order";
+  toolOrderInspect, toolOrderModel, toolOrderFallback, toolOrderPrompt, nestedReasoningKeep, nestedReasoningOmit, reasoningEcho, reasoningInspect } from "./fixture-tool-order";
 import { immediateChild, immediateChildPrompt, immediateInspection, immediateModel, immediateParent,
   immediateParentPrompt, immediateUpdate } from "./fixture-immediate";
 import { defineAgent, defineModel, definePrompt, defineTool, defineHandler, defineEffect, defineHook, defineThreadEndpoint, defineController } from "@standardagents/spec";
@@ -352,7 +352,7 @@ export const fixturePack: PackedModule = {
     scoped_bootstrap_parent_prompt: async () => scopedParentPrompt, scoped_bootstrap_child_prompt: async () => scopedChildPrompt },
   models: { tool_choice_model: async () => choiceModel, tool_choice_fallback: async () => choiceFallback, handoff_fixture_model: async () => handoffFixtureModel, subprompt_router_model: async () => subpromptRouterModel,
     subprompt_vision_model: async () => subpromptVisionModel, subprompt_text_model: async () => subpromptTextModel, scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel,
-    tool_order_model: async () => toolOrderModel, perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel,
+    tool_order_model: async () => toolOrderModel, tool_order_fallback: async () => toolOrderFallback, perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel,
     scoped_bootstrap_model: async () => scopedModel },
   tools: { tool_choice_record: async () => choiceRecord, arithmetic: async () => arithmetic, record: async () => record, recall: async () => recall, schedule: async () => schedule, scope_probe: async () => scopeProbe, probe: async () => probeTool,
     queue_handoff: async () => queueHandoff, queue_caller: async () => queueCaller, queue_target: async () => queueTarget, empty_queue_caller: async () => emptyQueueCaller,

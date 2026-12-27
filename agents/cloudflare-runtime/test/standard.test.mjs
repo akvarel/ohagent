@@ -2535,6 +2535,37 @@ test("nested continuation keeps one assistant exchange and honors reasoning incl
   }
 });
 
+test("nested model fallback receives only compatible opaque continuation data", async () => {
+  const owner = { token: "fixture-owner" };
+  for (const transport of ["stream", "generate"]) {
+    const id = await make("tool_order_probe");
+    const final = await turn(id, "run nested reasoning keep fallback " + transport,
+      s => s.status.state === "idle" && s.messages.some(m => m.content === "fixture reasoning parent done"));
+    const request = (await endpoint(id, "/test/nested-reasoning", owner)).body;
+    assert.deepEqual(request.map(r => [r.transport, r.fallback ?? false]),
+      [[transport, false], [transport, false], [transport, true], [transport, false]]);
+    const primaryContinuation = request[1].messages.find(m => m.role === "assistant");
+    const fallbackInput = request[2].messages.find(m => m.role === "assistant");
+    assert.equal(primaryContinuation.reasoningDetails[0].data, "fixture-opaque-data");
+    assert.equal(primaryContinuation.toolCalls[0].extraContent.token, "fixture-first");
+    assert.equal(fallbackInput.reasoningDetails, undefined);
+    assert.deepEqual(fallbackInput.toolCalls, primaryContinuation.toolCalls.map(({ extraContent, ...call }) => call));
+    assert.equal(fallbackInput.reasoning, primaryContinuation.reasoning);
+    assert.deepEqual(request[2].messages.filter(m => m.role === "tool"), request[1].messages.filter(m => m.role === "tool"));
+    const assistants = request[3].messages.filter(m => m.role === "assistant");
+    assert.deepEqual(assistants[0], primaryContinuation);
+    assert.equal(assistants[1].reasoning, "fixture fallback reasoning");
+    assert.equal(assistants[1].reasoningDetails, undefined);
+    assert.equal(assistants[1].toolCalls[0].extraContent, undefined);
+    assert.equal(assistants[1].toolCalls[0].id, "fixture-fallback-call");
+    const saved = final.messages.filter(m => m.depth === 1 && m.tool_calls);
+    assert.deepEqual(saved.map(m => JSON.parse(m.reasoning_details)[0].data), ["fixture-opaque-data", "fixture-fallback-data"]);
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await endpoint(id, "/messages?depth=1", owner)).body.messages, final.messages);
+  }
+});
+
 test("nested runtime functions use their prompt's lifecycle hooks and redact provider results in workerd", async () => {
   const id = await make("tool_order_probe");
   const owner = { token: "fixture-owner" };
