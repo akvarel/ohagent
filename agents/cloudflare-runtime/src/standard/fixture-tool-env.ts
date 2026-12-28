@@ -9,6 +9,8 @@ const outerName = "FIXTURE_PROMPT_OUTER";
 const ownName = "FIXTURE_PROMPT_OWN";
 const configName = "FIXTURE_PROMPT_CONFIG";
 const commonName = "FIXTURE_PROMPT_COMMON";
+const sharedAgentSecret = "synthetic-agent-nested-secret-2917";
+const nestedInstanceSecret = "synthetic-no-network";
 const nestedSecret = "synthetic-prompt-scope-secret-5432";
 const configuredPromptSecret = "synthetic-prompt-config-secret-7521";
 const defaultSecret = "synthetic-tool-default-secret-4379";
@@ -21,18 +23,21 @@ const count = async (state: Pick<ThreadState, "getValue" | "setValue">, name: st
 };
 
 export const toolEnvAgent = defineAgent({ name: "tool_env_probe", description: "Synthetic per-tool variable defaults",
-  primary: false, sideA: { prompt: "tool_env_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
+  primary: false, env: { FIXTURE_AGENT_NESTED_SECRET: sharedAgentSecret }, sideA: { prompt: "tool_env_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
 export const toolEnvPrompt = definePrompt({ name: "tool_env_prompt", toolDescription: "Synthetic tool environment probe",
   prompt: "Run the fixture.", model: "tool_env_model", includeChat: true,
   env: { [outerName]: "outer-only", [commonName]: "outer-common" },
   tools: ["required_env_tool", { name: "configured_env_tool", env: { [configured]: defaultSecret } },
-    "unconfigured_env_tool", { name: "throwing_env_tool", env: { [configured]: throwingSecret } }, "ordinary_env_tool", "nested_env_prompt", "missing_prompt_env",
+    "unconfigured_env_tool", { name: "throwing_env_tool", env: { [configured]: throwingSecret } }, "ordinary_env_tool", "nested_env_prompt", "missing_prompt_env", "nested_secret_echo",
     { name: "scoped_prompt_env", env: { [configName]: configuredPromptSecret } }, "prompt_scope_check"] });
 
 export const nestedToolEnvPrompt = definePrompt({ name: "nested_env_prompt", toolDescription: "Nested function default probe",
   prompt: "Nested function defaults", model: "tool_env_model", includeChat: false, requiredSchema: z.object({}),
   tools: [{ name: "configured_env_tool", env: { [configured]: defaultSecret } }, "unconfigured_env_tool"] });
 
+export const nestedSecretEcho = definePrompt({ name: "nested_secret_echo", toolDescription: "Synthetic nested instance secret echo",
+  prompt: "Nested instance echo", model: "tool_env_model", requiredSchema: z.object({ fail: z.boolean() }),
+  variables: [variable("FIXTURE_AGENT_NESTED_SECRET", "secret"), variable("OPENAI_API_KEY", "secret")] });
 export const missingPromptEnv = definePrompt({ name: "missing_prompt_env", toolDescription: "Missing nested variable",
   prompt: "Missing nested variable", model: "tool_env_model", requiredSchema: z.object({}),
   variables: [variable(outerName, "secret")] });
@@ -95,11 +100,17 @@ export const ordinaryEnvTool = defineTool({ description: "Tests no accidental si
 
 export const toolEnvModel = defineModel({ name: "tool_env_model", model: "fixture-tool-env", provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
-    if ([defaultSecret, throwingSecret, threadSecret, nestedSecret, configuredPromptSecret].some(value => JSON.stringify(req).includes(value)))
+    if ([defaultSecret, throwingSecret, threadSecret, nestedSecret, configuredPromptSecret, sharedAgentSecret, nestedInstanceSecret].some(value => JSON.stringify(req).includes(value)))
       throw Error("Tool default leaked to provider");
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     const last = req.messages.at(-1);
     const system = req.messages[0]?.content;
+    if (system === "Nested instance echo") {
+      const state = context!.state!;
+      const values = [await state.env("FIXTURE_AGENT_NESTED_SECRET"), await state.env("OPENAI_API_KEY")];
+      if (JSON.parse(String(last?.content)).fail) throw Error("nested error:" + values.join("|"));
+      return { finishReason: "stop", usage, content: "nested echo:" + values.join("|"), reasoning: "nested reason:" + values.join("|") };
+    }
     if (system === "Missing nested variable") {
       await count(context!.state!, "missingPromptProvider");
       return { finishReason: "stop", usage, content: "unexpected-missing-prompt" };
@@ -113,6 +124,10 @@ export const toolEnvModel = defineModel({ name: "tool_env_model", model: "fixtur
       return { finishReason: "stop", usage, content: "scope-result:" + nestedSecret };
     }
     if (last?.role === "user") {
+      if (last.content === "nested secret success" || last.content === "nested secret error")
+        return { finishReason: "tool_calls", usage, content: null, toolCalls: [
+          { id: String(last.content), name: "nested_secret_echo", arguments: { fail: last.content === "nested secret error" } },
+        ] };
       const nested = req.messages[0]?.content === "Nested function defaults";
       const names = last.content === "prompt-scope" ? ["missing_prompt_env", "scoped_prompt_env", "prompt_scope_check"] : nested ? ["configured_env_tool", "unconfigured_env_tool"] : last.content === "nested-default" ?
         ["nested_env_prompt"] : ["required_env_tool", "configured_env_tool", "unconfigured_env_tool", "throwing_env_tool", "ordinary_env_tool"];
@@ -130,7 +145,11 @@ export const toolEnvInspect = defineThreadEndpoint(async (_req, state) => Respon
   configuredPresent: await state.env(configured).catch(() => undefined) !== undefined,
   configuredOrigin: await state.getValue("configured-origin"), throwingOrigin: await state.getValue("throwing-origin"),
 }));
-export const toolEnvSet = defineThreadEndpoint(async (_req, state) => {
+export const toolEnvSet = defineThreadEndpoint(async (req, state) => {
+  if (new URL(req.url).searchParams.has("public-agent")) {
+    await state.setEnv("FIXTURE_AGENT_NESTED_SECRET", "public-agent-label", { type: "text" });
+    return Response.json({ accepted: true });
+  }
   await state.setEnv(required, "", { type: "text" });
   await state.setEnv(configured, threadSecret, { type: "secret" });
   return Response.json({ accepted: true });

@@ -673,6 +673,21 @@ metadata, tool-call argument or attachment content, unlisted instance
 values, dynamic changes during an already-started stream, or hook-authored
 messages.
 
+Nested model dispatch now uses the same known-secret decision before
+publishing live deltas. The invocation scope includes only the nested
+prompt's declared variable names; their instance fallback is redacted
+without inheriting the caller's declarations. A workerd provider echoes
+the agent default and a nested-only declared instance value in both
+text and reasoning. Neither is transmitted as a raw delta or returned
+to the parent model, and a thrown provider error is masked before
+leaving the nested scope. The same test reopens durable storage and
+checks the error on a further turn, then shadows the agent default with
+explicit thread text. This leaves only the declared instance secret:
+the text label remains visible and the instance value is still masked
+without raw deltas. Arbitrary instance-access names outside declared
+prompt variables, tool-only declarations, dynamic stream changes, and
+provider extension/attachment content remain outside this coverage.
+
 [Hidden lifecycle relationships](https://standardagentspec.org/0.2.0/infrastructure/runtime/#73-optional--immediate--hidden-branches)
 remain accessible to runtime code but must not be offered as model tools.
 Named `queueTool("subagent_create" | "subagent_message" | "subagents", ...)`

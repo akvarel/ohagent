@@ -13,7 +13,7 @@ export function nestedPromptEnvPatch(part, source, replace) {
   source = replace(source, `                if (options.env && typeof options.env === 'object')
                     Object.assign(this.thread.activeEnvDefaults, options.env);
 `, "");
-  source = replace(source, `        // Use the parsed value for both projections. Reading raw args here`, `        return this.withNestedPromptDefaults(thread.threadId, { ...prompt.env, ...config.env }, async () => {
+  source = replace(source, `        // Use the parsed value for both projections. Reading raw args here`, `        return this.withNestedPromptDefaults(thread.threadId, { ...prompt.env, ...config.env }, (prompt.variables ?? []).map(variable => variable.name), async () => {
             const missing = await this.missingRequiredVariables(thread, prompt);
             if (missing.length)
                 return { status: 'error', error: 'Missing required variables: ' + missing.join(', ') };
@@ -22,15 +22,14 @@ export function nestedPromptEnvPatch(part, source, replace) {
             try {
         // Use the parsed value for both projections. Reading raw args here`);
   source = replace(source, "                !Object.entries(thread.data.env).some(([name, value]) => value && (thread.data.envTypes[name] ?? 'secret') === 'secret')",
-    `                !Object.values(this.nestedPromptDefaults(thread.threadId) ?? {}).some(Boolean) &&
-                !Object.entries(thread.data.env).some(([name, value]) => value && (thread.data.envTypes[name] ?? 'secret') === 'secret')`);
+    "                !Object.keys(thread.knownSecretEnv()).length");
   source = replace(source, "                texts.push(response.content);", "                texts.push(thread.redact(response.content));");
   source = replace(source, "content: parent ? parent.content : response.content ?? null,",
     "content: parent ? parent.content : response.content == null ? null : thread.redact(response.content),");
   source = replace(source, `        return { status: 'success', result: parts.join('\\n\\n') || 'The sub-prompt returned no content.' };
     }`, `        return { status: 'success', result: thread.redact(parts.join('\\n\\n')) || 'The sub-prompt returned no content.' };
             } catch (error) {
-                if (!Object.keys(this.nestedPromptDefaults(thread.threadId) ?? {}).length) throw error;
+                if (!Object.keys(thread.knownSecretEnv()).length) throw error;
                 throw new Error(thread.redact(errorMessage(error)));
             }
         });

@@ -1496,6 +1496,45 @@ test("nested prompt required variables and defaults belong only to that invocati
   assert.deepEqual((await post("/threads/status", id)).body.messages, final.messages);
 });
 
+test("nested model masks agent and nested-declared instance secrets before streaming or returning", async () => {
+  const id = await make("tool_env_probe"), owner = { token: "fixture-owner" };
+  const expected = "[redacted:FIXTURE_AGENT_NESTED_SECRET]|[redacted:OPENAI_API_KEY]";
+  const c = connect(await upgrade(id, "?depth=1&reasoning=true", owner));
+  try {
+    const final = await turn(id, "nested secret success", state => state.status.state === "idle" && hasText("tool-env-done")(state));
+    const nested = final.messages.find(m => m.role === "assistant" && m.depth === 1);
+    assert.equal(nested.content, "nested echo:" + expected);
+    assert.equal(nested.reasoning_content, "nested reason:" + expected);
+    assert.equal(final.messages.find(m => m.tool_call_id === "nested secret success").content, "nested echo:" + expected);
+    await frameUntil(c, f => f.type === "message_data" && f.message_id === nested.id && f.data.status === "completed");
+    assert(!c.frames.some(f => f.depth === 1 && (f.type === "message_chunk" || f.type === "reasoning_chunk")));
+    assert(!JSON.stringify(c.frames).includes("synthetic-agent-nested-secret-2917"));
+    assert(!JSON.stringify(c.frames).includes("synthetic-no-network"));
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await post("/threads/status", id)).body.messages, final.messages);
+    const error = await turn(id, "nested secret error", state => state.status.state === "idle" && state.messages.filter(m => m.content === "tool-env-done").length === 2);
+    const failed = error.messages.find(m => m.tool_call_id === "nested secret error");
+    assert.equal(failed.tool_status, "error");
+    assert.equal(failed.content, "nested error:" + expected);
+    assert(!JSON.stringify(error.messages).includes("synthetic-agent-nested-secret-2917"));
+    assert(!JSON.stringify(error.messages).includes("synthetic-no-network"));
+  } finally { c.ws.close(1000); }
+  // With the agent default shadowed by explicit public thread text, the
+  // nested-only declared instance value is the sole resolved secret.
+  const secondId = await make("tool_env_probe");
+  assert.equal((await endpoint(secondId, "/test/tool-env?public-agent=1", { ...owner, method: "POST" })).status, 200);
+  const c2 = connect(await upgrade(secondId, "?depth=1&reasoning=true", owner));
+  try {
+    const final = await turn(secondId, "nested secret success", state => state.status.state === "idle" && hasText("tool-env-done")(state));
+    const nested = final.messages.find(m => m.role === "assistant" && m.depth === 1);
+    assert.equal(nested.content, "nested echo:public-agent-label|[redacted:OPENAI_API_KEY]");
+    await frameUntil(c2, f => f.type === "message_data" && f.message_id === nested.id && f.data.status === "completed");
+    assert(!c2.frames.some(f => f.depth === 1 && (f.type === "message_chunk" || f.type === "reasoning_chunk")));
+    assert(!JSON.stringify(c2.frames).includes("synthetic-no-network"));
+  } finally { c2.ws.close(1000); }
+});
+
 test("required root prompt variables gate context and provider until resolved", async () => {
   const id = await make("required_env_probe"), owner = { token: "fixture-owner" };
   const initial = await endpoint(id, "/test/required-env", owner);

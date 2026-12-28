@@ -1,4 +1,4 @@
-import { missingPromptEnv, scopedPromptEnv, promptScopeCheck, toolEnvAgent, toolEnvPrompt, nestedToolEnvPrompt, toolEnvModel, requiredEnvTool, configuredEnvTool, unconfiguredEnvTool, throwingEnvTool, ordinaryEnvTool, toolEnvInspect, toolEnvSet } from "./fixture-tool-env";
+import { nestedSecretEcho, missingPromptEnv, scopedPromptEnv, promptScopeCheck, toolEnvAgent, toolEnvPrompt, nestedToolEnvPrompt, toolEnvModel, requiredEnvTool, configuredEnvTool, unconfiguredEnvTool, throwingEnvTool, ordinaryEnvTool, toolEnvInspect, toolEnvSet } from "./fixture-tool-env";
 import { echoKnownEnv, requiredEnvAgent, requiredEnvPrompt, requiredEnvHook, requiredEnvModel, requiredEnvInspect, requiredEnvSet } from "./fixture-required-env";
 import { lifecycleQueueAgent, lifecycleQueuePrompt, lifecycleQueueModel, lifecycleQueueTool, lifecycleQueueHandlerAgent, lifecycleQueueHandler } from "./fixture-lifecycle-queue";
 import { scopedAttachmentFixture, scopedChild, scopedChildPrompt, scopedModel, scopedParent, scopedParentPrompt } from "./fixture-scoped-bootstrap";
@@ -351,7 +351,7 @@ export const fixturePack: PackedModule = {
     focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent, root_extension_probe: async () => rootExtensionAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild,
     scoped_bootstrap_parent: async () => scopedParent, scoped_bootstrap_child: async () => scopedChild },
-  prompts: { missing_prompt_env: async () => missingPromptEnv, scoped_prompt_env: async () => scopedPromptEnv, nested_env_prompt: async () => nestedToolEnvPrompt, tool_env_prompt: async () => toolEnvPrompt, required_env_prompt: async () => requiredEnvPrompt, lifecycle_queue_prompt: async () => lifecycleQueuePrompt, tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
+  prompts: { nested_secret_echo: async () => nestedSecretEcho, missing_prompt_env: async () => missingPromptEnv, scoped_prompt_env: async () => scopedPromptEnv, nested_env_prompt: async () => nestedToolEnvPrompt, tool_env_prompt: async () => toolEnvPrompt, required_env_prompt: async () => requiredEnvPrompt, lifecycle_queue_prompt: async () => lifecycleQueuePrompt, tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
     handoff_nested_root: async () => handoffNestedRoot, handoff_nested_relay: async () => handoffNestedRelay,
     handoff_nested_leaf: async () => handoffNestedLeaf, handoff_fixture_prompt: async () => handoffFixturePrompt, handoff_reverse_prompt: async () => handoffReversePrompt, subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
     subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,

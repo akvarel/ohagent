@@ -102,14 +102,18 @@ class CloudRuntime extends Runtime {
       try { return await callback(); } finally { scope.active = false; }
     });
   }
-  #nestedPrompt = new AsyncLocalStorage<{ threadId: string; defaults: Record<string, string>; active: boolean } | undefined>();
+  #nestedPrompt = new AsyncLocalStorage<{ threadId: string; defaults: Record<string, string>; declaredNames: string[]; active: boolean } | undefined>();
   nestedPromptDefaults(threadId: string): Record<string, string> | undefined {
     const current = this.#nestedPrompt.getStore();
     return current?.active && current.threadId === threadId ? current.defaults : undefined;
   }
-  withNestedPromptDefaults<T>(threadId: string, values: Record<string, string>, callback: () => Promise<T>): Promise<T> {
+  nestedPromptVariables(threadId: string): string[] | undefined {
+    const current = this.#nestedPrompt.getStore();
+    return current?.active && current.threadId === threadId ? current.declaredNames : undefined;
+  }
+  withNestedPromptDefaults<T>(threadId: string, values: Record<string, string>, declaredNames: string[], callback: () => Promise<T>): Promise<T> {
     const defaults = Object.fromEntries(Object.entries(values).filter(([, value]) => typeof value === "string"));
-    const scope = { threadId, defaults, active: true };
+    const scope = { threadId, defaults, declaredNames: [...new Set(declaredNames)], active: true };
     return this.#toolInvocation.run(undefined, () => this.#nestedPrompt.run(scope, async () => {
       try { return await callback(); } finally { scope.active = false; }
     }));

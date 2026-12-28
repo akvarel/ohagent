@@ -15,12 +15,12 @@ export function rootSecretOutputPatch(part, source, replace) {
         };
         // Tool configuration is below agent defaults and above prompt defaults.
         const known = Object.assign(Object.create(null), defaults, agent?.env, this.data.env);
-        if (nested === undefined) {
-            for (const variable of this.prompt?.variables ?? []) {
-                if (!Object.hasOwn(known, variable.name)) {
-                    const value = this.runtime.instanceEnv(variable.name);
-                    if (typeof value === 'string') known[variable.name] = value;
-                }
+        const declared = this.runtime.nestedPromptVariables(this.threadId) ??
+            (this.prompt?.variables ?? []).map(variable => variable.name);
+        for (const name of declared) {
+            if (!Object.hasOwn(known, name)) {
+                const value = this.runtime.instanceEnv(name);
+                if (typeof value === 'string') known[name] = value;
             }
         }
         return Object.fromEntries(Object.entries(known).filter(([name, value]) =>
