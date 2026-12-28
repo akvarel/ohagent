@@ -672,6 +672,61 @@ test("a Durable Object alarm fires a scheduled effect in an idle thread", async 
   await waitFor(id, hasText("effect-fired"));
 });
 
+test("a scheduled effect fences same-thread turns and preserves injected and queued wakes", { timeout: 25000 }, async () => {
+  for (const park of [false, true]) {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const id = await make("handler_probe");
+    const name = JSON.stringify([id.tenant, id.tree]);
+    const read = async kind => {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const rows = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+      return rows.length ? JSON.parse(rows[0].payload) : null;
+    };
+    const accepted = await endpoint(id, "/test/serialized-effect", { token: "fixture-owner", method: "POST", data: { park } });
+    assert.equal(accepted.status, 200);
+    let marker;
+    const until = Date.now() + 3500;
+    do {
+      marker = (await read("kv"))?.["effect-serialization"];
+      if (marker) break;
+      await sleep(20);
+    } while (Date.now() < until);
+    assert(marker?.id);
+    assert.equal(marker.execution, false, "effect code must not acquire a parallel execution");
+    const external = await post("/threads/message", { ...id, content: "effect-external" });
+    assert.equal(external.status, 202);
+    await sleep(180);
+    const paused = (await post("/threads/status", id)).body;
+    assert.equal(paused.status.state, "idle");
+    assert.deepEqual(paused.messages.map(m => m.content), ["effect-injected"]);
+    assert.equal(paused.messages[0].id, marker.id);
+    assert.equal(paused.messages[0].silent, true);
+    assert.equal(paused.messages[0].metadata.effectHook, 1);
+    const pending = await read("queue");
+    assert.deepEqual(pending.map(q => q.content), ["effect-injected", "effect-queued", "effect-external"]);
+    assert.deepEqual(pending.map(q => q.id), [marker.id, pending[1].id, external.body.messageId]);
+    if (park) {
+      await mf.dispose();
+      mf = await start(dir, false, false, true);
+    } else {
+      assert.equal((await endpoint(id, "/test/serialized-effect-release", { token: "fixture-owner", method: "POST" })).status, 200);
+    }
+    const done = await waitFor(id, s => s.status.state === "idle" && hasText("handler:effect-external")(s),
+      { timeout: 6500, interval: 80 });
+    assert.deepEqual(done.messages.filter(m => m.role === "user").map(m => m.id), pending.map(q => q.id));
+    assert.deepEqual(done.messages.filter(m => m.role === "assistant").map(m => m.content),
+      ["handler:effect-injected", "handler:effect-queued", "handler:effect-external"]);
+    assert.deepEqual((await read("effect_receipts")).map(r => [r.id, r.outcome]),
+      [[accepted.body.effectId, park ? "interrupted" : "completed"]]);
+    assert.deepEqual(await read("queue"), []);
+    const kv = await read("kv");
+    assert.equal(Boolean(kv["effect-finished"]), !park);
+    assert.equal(kv["effect-before-hook"], 1);
+    assert.equal(kv["effect-after-hook"], 1);
+  }
+});
+
 test("scheduled effect claim transaction rollback retains pending IDs and arguments", { timeout: 20000 }, async () => {
   await mf.dispose();
   mf = await start(dir, false, false, true);

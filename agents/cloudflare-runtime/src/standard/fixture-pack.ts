@@ -206,6 +206,8 @@ const fixtureSystem = defineHook({
 const fixtureMessageCommit = defineHook({
   id: "fixture_message_commit", hook: "after_create_message",
   async execute(state, message) {
+    if (message.content === "effect-injected")
+      await state.setValue("effect-after-hook", Number(await state.getValue("effect-after-hook") ?? 0) + 1);
     if (message.role === "user" && message.content === "queue-message-write-failure-fixture") {
       const commits = Number(await state.getValue("queue-fixture-commits") ?? 0);
       await state.setValue("queue-fixture-commits", commits + 1);
@@ -215,6 +217,11 @@ const fixtureMessageCommit = defineHook({
 // Deliberately create known-depth records independently of nested prompt execution.
 const fixtureDepth = defineHook({ id: "fixture_depth", hook: "before_create_message",
   async execute(state, message, context) {
+    if (message.content === "effect-injected") {
+      const count = Number(await state.getValue("effect-before-hook") ?? 0) + 1;
+      await state.setValue("effect-before-hook", count);
+      return { ...message, metadata: { ...message.metadata, effectHook: count } };
+    }
     if ((message.depth ?? 0) > 0 && message.prompt === "fallback_prompt") {
       const model = await state.loadModel("scripted");
       return { ...message, metadata: { ...message.metadata, fallbackModel: (model as { model?: unknown }).model,
@@ -262,6 +269,17 @@ const receiptEffect = defineEffect("Persist one synthetic scheduled effect obser
     await state.setValue(key, { count: (previous?.count ?? 0) + 1, payload: args.payload });
     if (args.mode === "park") await new Promise<void>(() => {});
     if (args.mode === "throw") throw Error("synthetic effect failure");
+  });
+const serializedEffect = defineEffect("Fixture effect that accepts same-thread input",
+  z.object({ park: z.boolean() }), async (state, args) => {
+    const message = await state.injectMessage({ role: "user", content: "effect-injected", silent: true });
+    await state.queueMessage({ role: "user", content: "effect-queued" });
+    await state.setValue("effect-serialization", { id: message.id, execution: state.execution !== null });
+    if (args.park) await new Promise<void>(() => {});
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline && !await state.getValue("effect-release"))
+      await new Promise(resolve => setTimeout(resolve, 12));
+    await state.setValue("effect-finished", true);
   });
 const alarmQueue = defineEffect("Queue two fixture inputs from a scheduled wake", z.object({}), async state => {
   await state.injectMessage({ role: "assistant", content: "fixture:alarm-effect-fired" });
@@ -391,7 +409,7 @@ export const fixturePack: PackedModule = {
     nested_history_system: async () => nestedHistorySystem, nested_history_filter: async () => nestedHistoryFilter,
     nested_history_prefilter: async () => nestedHistoryPrefilter, nested_trace_create: async () => nestedTraceCreate, nested_trace_created: async () => nestedTraceCreated },
   handlers: { lifecycle_queue_handler: async () => lifecycleQueueHandler, mirror: async () => mirror, transfer_sender: async () => transferSender },
-  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect },
+  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect, serialized_effect: async () => serializedEffect },
   threadEndpoints: {
     "test/scoped-graph.get": async () => scopedGraphInspect,
     "test/scoped-graph.post": async () => scopedGraphSet,
@@ -436,6 +454,15 @@ export const fixturePack: PackedModule = {
     }),
     "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/serialized-effect.post": async () => defineThreadEndpoint(async (req, state) => {
+      const { park } = await req.json() as { park: boolean };
+      const effectId = await state.scheduleEffect("serialized_effect", { park }, 300);
+      return Response.json({ effectId });
+    }),
+    "test/serialized-effect-release.post": async () => defineThreadEndpoint(async (_req, state) => {
+      await state.setValue("effect-release", true);
+      return Response.json({ ok: true });
+    }),
     "test/receipt-effects.post": async () => defineThreadEndpoint(async (_req, state) => {
       const first = await state.scheduleEffect("receipt_effect", { label: "first", payload: 37, mode: "park" }, 500);
       const next = await state.scheduleEffect("receipt_effect", { label: "next", payload: 81, mode: "done" }, 650);

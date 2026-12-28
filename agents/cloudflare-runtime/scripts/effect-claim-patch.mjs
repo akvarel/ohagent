@@ -1,5 +1,38 @@
 /** Claim an effect before invocation and settle without replay on restart. */
 export function effectClaimPatch(part, source, replace) {
+  if (part === "thread") {
+    return replace(source, `    async injectMessage(input) {
+        const message = await this.persist({
+            role: input.role,
+            content: input.content,
+            silent: input.silent ?? false,
+            metadata: input.metadata ?? {},
+            prompt: this.activePrompt,
+        });
+        if (!this.busy)
+            void this.runtime.start(this, triggerSideFor(input.role));
+        return message;
+    }`, `    async injectMessage(input) {
+        const owner = this.runtime.effectOwner(this.threadId);
+        const message = await this.persist({
+            role: input.role,
+            content: input.content,
+            silent: input.silent ?? false,
+            metadata: input.metadata ?? {},
+            prompt: this.activePrompt,
+        }, undefined, undefined, (next, message) => {
+            const effect = owner ?? this.runtime.effectOwner(this.threadId);
+            if (effect)
+                return this.store.saveEffectInjection(this.threadId, effect, next, message, triggerSideFor(message.role));
+            this.store.saveMessages(this.threadId, next);
+            return true;
+        });
+        if (!message) throw Error("Effect injection no longer accepts messages");
+        if (!this.busy)
+            void this.runtime.start(this, triggerSideFor(input.role));
+        return message;
+    }`);
+  }
   if (part !== "runtime") return source;
   return replace(source, `    async runEffect(threadId, effectId) {
         const record = this.store.load(threadId);
@@ -35,39 +68,46 @@ export function effectClaimPatch(part, source, replace) {
         if (this.isBusy(threadId)) return;
         const scheduled = this.store.claimEffect(threadId, effectId, nowUs());
         if (!scheduled) return;
-        // A storage failure before sync leaves an ambiguous durable claim,
-        // never an unrecorded external invocation.
-        await this.store.storage.sync();
-        let outcome = 'failed';
+        // Acquire ownership before yielding at the storage barrier. Keep
+        // execution null for independent effect decisions and hook context.
+        this.enterEffectFlow(threadId, effectId);
         try {
-            const record = this.store.load(threadId);
-            if (!record || record.terminated || this.store.deletionRoot(threadId)) {
-                outcome = 'interrupted';
-                return;
-            }
-            const definition = this.registry.effects.get(scheduled.name);
-            if (!definition) {
-                this.log('warn', "Scheduled effect definition unavailable", threadId);
-                return;
-            }
-            const [, argsSchema, handler] = definition;
-            const validated = validateArgs(argsSchema, scheduled.args);
-            if (!validated.ok) {
-                this.log('warn', "Scheduled effect arguments invalid", threadId);
-                return;
-            }
-            this.notify({ type: 'effect', threadId, id: scheduled.id, name: scheduled.name });
-            await handler(this.threadFor(record), validated.value);
-            outcome = 'completed';
-        }
-        catch {
-            // Neither arbitrary arguments nor handler exception text belongs
-            // in a public log or the private outcome receipt.
-            this.log('error', "Scheduled effect handler failed", threadId);
-        }
-        finally {
-            this.store.finishEffect(threadId, effectId, outcome, nowUs());
+            // A storage failure before sync leaves an ambiguous durable claim,
+            // never an unrecorded external invocation.
             await this.store.storage.sync();
+            let outcome = 'failed';
+            try {
+                const record = this.store.load(threadId);
+                if (!record || record.terminated || this.store.deletionRoot(threadId)) {
+                    outcome = 'interrupted';
+                    return;
+                }
+                const definition = this.registry.effects.get(scheduled.name);
+                if (!definition) {
+                    this.log('warn', "Scheduled effect definition unavailable", threadId);
+                    return;
+                }
+                const [, argsSchema, handler] = definition;
+                const validated = validateArgs(argsSchema, scheduled.args);
+                if (!validated.ok) {
+                    this.log('warn', "Scheduled effect arguments invalid", threadId);
+                    return;
+                }
+                this.notify({ type: 'effect', threadId, id: scheduled.id, name: scheduled.name });
+                await handler(this.threadFor(record), validated.value);
+                outcome = 'completed';
+            }
+            catch {
+                // Neither arbitrary arguments nor handler exception text belongs
+                // in a public log or the private outcome receipt.
+                this.log('error', "Scheduled effect handler failed", threadId);
+            }
+            finally {
+                this.store.finishEffect(threadId, effectId, outcome, nowUs());
+                await this.store.storage.sync();
+            }
+        } finally {
+            this.leaveEffectFlow(threadId, effectId);
         }
     }`);
 }

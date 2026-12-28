@@ -128,6 +128,18 @@ class CloudRuntime extends Runtime {
       try { return await callback(); } finally { scope.active = false; }
     }));
   }
+  #effectFlows = new Map<string, string>();
+  effectOwner(threadId: string): string | undefined { return this.#effectFlows.get(threadId); }
+  enterEffectFlow(threadId: string, effectId: string) {
+    if (this.#effectFlows.has(threadId)) throw Error("Thread already owns an effect");
+    this.#effectFlows.set(threadId, effectId);
+  }
+  leaveEffectFlow(threadId: string, effectId: string) {
+    if (this.#effectFlows.get(threadId) === effectId) this.#effectFlows.delete(threadId);
+  }
+  override isBusy(threadId: string) {
+    return this.#effectFlows.has(threadId) || super.isBusy(threadId);
+  }
   #bootstrap = new Map<string, Promise<void>>();
   constructor(options: RuntimeOptions, private readonly catalog: Catalog,
     private readonly rootPackage: string, private readonly namespace: AsyncLocalStorage<string>,
@@ -198,7 +210,10 @@ class CloudRuntime extends Runtime {
     return this.#nestedPrompt.run(undefined, () => this.#toolInvocation.run(undefined, () => this.#startThread(thread, side)));
   }
   #startThread(thread: Thread, side: "a" | "b") {
-    if (this.#deferStart.getStore()) return Promise.resolve();
+    // Effect code can enqueue input or inject a persisted message without
+    // awaiting the subsequent turn. The single pump starts it after the
+    // current effect's claim settles; never recursively start a live flow.
+    if (this.#deferStart.getStore() || this.effectOwner(thread.threadId)) return Promise.resolve();
     const store = this.store as unknown as SqliteThreadStore;
     if (store.deletionRoot(thread.threadId)) return Promise.resolve();
     this.recoverInterruptedWork(this.threadFor(thread.data));

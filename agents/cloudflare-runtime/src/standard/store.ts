@@ -541,6 +541,24 @@ export class SqliteThreadStore {
       return effect;
     });
   }
+  saveEffectInjection(id: string, effectId: string, messages: Message[], message: Message, side: "a" | "b") {
+    return this.storage.transactionSync(() => {
+      const row = this.load(id);
+      const claim = this.get<EffectClaim | null>(id, effectClaimKind, null);
+      if (!row || row.terminated !== null || this.deletionRoot(id) || claim?.id !== effectId)
+        return false;
+      if (message.role !== "user" && message.role !== "assistant" && message.role !== "system")
+        return false;
+      // The injected message is immediately visible. Use its exact ID as
+      // the durable wake so draining skips re-creation and lifecycle hooks.
+      const wake: QueuedMessage = { kind: "message", id: message.id, side, role: message.role,
+        content: message.content ?? "", silent: message.silent ?? false, metadata: message.metadata ?? {},
+        createdAt: message.created_at, attachments: [] };
+      this.saveMessages(id, messages);
+      this.saveQueue(id, [...this.loadQueue(id), wake]);
+      return true;
+    });
+  }
   finishEffect(id: string, effectId: string, outcome: EffectOutcome, now: number) {
     return this.storage.transactionSync(() => {
       const row = this.load(id);
