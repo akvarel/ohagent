@@ -102,6 +102,18 @@ class CloudRuntime extends Runtime {
       try { return await callback(); } finally { scope.active = false; }
     });
   }
+  #nestedPrompt = new AsyncLocalStorage<{ threadId: string; defaults: Record<string, string>; active: boolean } | undefined>();
+  nestedPromptDefaults(threadId: string): Record<string, string> | undefined {
+    const current = this.#nestedPrompt.getStore();
+    return current?.active && current.threadId === threadId ? current.defaults : undefined;
+  }
+  withNestedPromptDefaults<T>(threadId: string, values: Record<string, string>, callback: () => Promise<T>): Promise<T> {
+    const defaults = Object.fromEntries(Object.entries(values).filter(([, value]) => typeof value === "string"));
+    const scope = { threadId, defaults, active: true };
+    return this.#toolInvocation.run(undefined, () => this.#nestedPrompt.run(scope, async () => {
+      try { return await callback(); } finally { scope.active = false; }
+    }));
+  }
   #bootstrap = new Map<string, Promise<void>>();
   constructor(options: RuntimeOptions, private readonly catalog: Catalog,
     private readonly rootPackage: string, private readonly namespace: AsyncLocalStorage<string>) {
@@ -159,7 +171,7 @@ class CloudRuntime extends Runtime {
     return handoffStatus;
   }
   override start(thread: Thread, side: "a" | "b" = "a") {
-    return this.#toolInvocation.run(undefined, () => this.#startThread(thread, side));
+    return this.#nestedPrompt.run(undefined, () => this.#toolInvocation.run(undefined, () => this.#startThread(thread, side)));
   }
   #startThread(thread: Thread, side: "a" | "b") {
     if (this.#deferStart.getStore()) return Promise.resolve();

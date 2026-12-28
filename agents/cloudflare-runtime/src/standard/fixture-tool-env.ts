@@ -5,6 +5,12 @@ import { fixtureProviderStream } from "./fixture-provider-stream";
 
 const required = "FIXTURE_TOOL_REQUIRED";
 const configured = "FIXTURE_TOOL_CONFIG_SECRET";
+const outerName = "FIXTURE_PROMPT_OUTER";
+const ownName = "FIXTURE_PROMPT_OWN";
+const configName = "FIXTURE_PROMPT_CONFIG";
+const commonName = "FIXTURE_PROMPT_COMMON";
+const nestedSecret = "synthetic-prompt-scope-secret-5432";
+const configuredPromptSecret = "synthetic-prompt-config-secret-7521";
 const defaultSecret = "synthetic-tool-default-secret-4379";
 const throwingSecret = "synthetic-other-tool-secret-5612";
 const threadSecret = "synthetic-thread-override-secret-8721";
@@ -18,12 +24,37 @@ export const toolEnvAgent = defineAgent({ name: "tool_env_probe", description: "
   primary: false, sideA: { prompt: "tool_env_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
 export const toolEnvPrompt = definePrompt({ name: "tool_env_prompt", toolDescription: "Synthetic tool environment probe",
   prompt: "Run the fixture.", model: "tool_env_model", includeChat: true,
+  env: { [outerName]: "outer-only", [commonName]: "outer-common" },
   tools: ["required_env_tool", { name: "configured_env_tool", env: { [configured]: defaultSecret } },
-    "unconfigured_env_tool", { name: "throwing_env_tool", env: { [configured]: throwingSecret } }, "ordinary_env_tool", "nested_env_prompt"] });
+    "unconfigured_env_tool", { name: "throwing_env_tool", env: { [configured]: throwingSecret } }, "ordinary_env_tool", "nested_env_prompt", "missing_prompt_env",
+    { name: "scoped_prompt_env", env: { [configName]: configuredPromptSecret } }, "prompt_scope_check"] });
 
 export const nestedToolEnvPrompt = definePrompt({ name: "nested_env_prompt", toolDescription: "Nested function default probe",
   prompt: "Nested function defaults", model: "tool_env_model", includeChat: false, requiredSchema: z.object({}),
   tools: [{ name: "configured_env_tool", env: { [configured]: defaultSecret } }, "unconfigured_env_tool"] });
+
+export const missingPromptEnv = definePrompt({ name: "missing_prompt_env", toolDescription: "Missing nested variable",
+  prompt: "Missing nested variable", model: "tool_env_model", requiredSchema: z.object({}),
+  variables: [variable(outerName, "secret")] });
+export const scopedPromptEnv = definePrompt({ name: "scoped_prompt_env", toolDescription: "Scoped nested variable",
+  prompt: "Scoped nested variable", model: "tool_env_model", requiredSchema: z.object({}),
+  env: { [ownName]: nestedSecret, [commonName]: "nested-common", [configName]: "config-default-loses" },
+  variables: [variable(ownName, "secret"), variable(configName, "secret")], tools: ["prompt_scope_check", "missing_prompt_env"] });
+export const promptScopeCheck = defineTool({ description: "Checks current prompt environment", args: z.object({}), uses: ["missing_prompt_env"],
+  async execute(state) {
+    const get = (name: string) => state.env(name).catch(() => undefined);
+    const own = await get(ownName);
+    if (await get(outerName) === "outer-only") {
+      const direct = await state.invokeTool("missing_prompt_env", {});
+      await state.setValue("tool-env-direct-status", direct.status === "error" && direct.error === "Missing required variables: " + outerName ? "missing" : "unexpected");
+      state.queueTool("missing_prompt_env", {});
+    }
+    return { status: "success", result: JSON.stringify({
+      outer: await get(outerName) === "outer-only", own: own === nestedSecret,
+      config: await get(configName) === configuredPromptSecret,
+      common: await get(commonName) === "nested-common" ? "nested" : await get(commonName) === "outer-common" ? "outer" : "missing",
+    }) };
+  } });
 
 export const requiredEnvTool = defineTool({ description: "Requires a text value", args: z.object({}),
   variables: [variable(required, "text"), variable("FIXTURE_TOOL_OPTIONAL", "text", false)],
@@ -62,15 +93,28 @@ export const ordinaryEnvTool = defineTool({ description: "Tests no accidental si
   return { status: "success", result: "ordinary:" + present };
 } });
 
-export const toolEnvModel = defineModel({ name: "tool_env_model", model: "fixture-tool-env", provider: () => {
+export const toolEnvModel = defineModel({ name: "tool_env_model", model: "fixture-tool-env", provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
-    if ([defaultSecret, throwingSecret, threadSecret].some(value => JSON.stringify(req).includes(value)))
+    if ([defaultSecret, throwingSecret, threadSecret, nestedSecret, configuredPromptSecret].some(value => JSON.stringify(req).includes(value)))
       throw Error("Tool default leaked to provider");
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     const last = req.messages.at(-1);
+    const system = req.messages[0]?.content;
+    if (system === "Missing nested variable") {
+      await count(context!.state!, "missingPromptProvider");
+      return { finishReason: "stop", usage, content: "unexpected-missing-prompt" };
+    }
+    if (system === "Scoped nested variable") {
+      if (last?.role === "user") {
+        await count(context!.state!, "scopedPromptProvider");
+        return { finishReason: "tool_calls", usage, content: null, toolCalls:
+          ["prompt_scope_check", "missing_prompt_env"].map(name => ({ id: "inside-" + name, name, arguments: {} })) };
+      }
+      return { finishReason: "stop", usage, content: "scope-result:" + nestedSecret };
+    }
     if (last?.role === "user") {
       const nested = req.messages[0]?.content === "Nested function defaults";
-      const names = nested ? ["configured_env_tool", "unconfigured_env_tool"] : last.content === "nested-default" ?
+      const names = last.content === "prompt-scope" ? ["missing_prompt_env", "scoped_prompt_env", "prompt_scope_check"] : nested ? ["configured_env_tool", "unconfigured_env_tool"] : last.content === "nested-default" ?
         ["nested_env_prompt"] : ["required_env_tool", "configured_env_tool", "unconfigured_env_tool", "throwing_env_tool", "ordinary_env_tool"];
       return { finishReason: "tool_calls", usage, content: null, toolCalls:
         names.map(name => ({ id: String(last.content) + "-" + name, name, arguments: {} })) };

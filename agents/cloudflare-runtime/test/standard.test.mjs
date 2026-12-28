@@ -1467,6 +1467,35 @@ test("nested model function configuration keeps its own defaults and required ga
   assert(!JSON.stringify(final).includes("synthetic-tool-default-secret-4379"));
 });
 
+test("nested prompt required variables and defaults belong only to that invocation", async () => {
+  const id = await make("tool_env_probe"), owner = { token: "fixture-owner" };
+  const final = await turn(id, "prompt-scope", state => state.status.state === "idle" && hasText("tool-env-done")(state));
+  const result = (callId) => final.messages.find(m => m.role === "tool" && m.tool_call_id === callId);
+  assert.equal(result("prompt-scope-missing_prompt_env").tool_status, "error");
+  assert.equal(result("prompt-scope-missing_prompt_env").content, "Missing required variables: FIXTURE_PROMPT_OUTER");
+  assert.equal(result("inside-missing_prompt_env").tool_status, "error");
+  assert.equal(result("inside-missing_prompt_env").content, "Missing required variables: FIXTURE_PROMPT_OUTER");
+  assert.deepEqual(JSON.parse(result("inside-prompt_scope_check").content), { outer: false, own: true, config: true, common: "nested" });
+  assert.deepEqual(JSON.parse(result("prompt-scope-prompt_scope_check").content), { outer: true, own: false, config: false, common: "outer" });
+  const nested = result("prompt-scope-scoped_prompt_env");
+  assert.equal(nested.tool_status, "success");
+  assert(nested.content.includes("scope-result:[redacted:FIXTURE_PROMPT_OWN]"));
+  assert.equal(final.messages.filter(m => m.prompt?.endsWith("missing_prompt_env")).length, 0);
+  const observed = (await endpoint(id, "/test/tool-env", owner)).body;
+  assert.deepEqual(observed.counts, { scopedPromptProvider: 1 });
+  assert.equal(observed.directStatus, "missing");
+  const queued = final.messages.filter(m => m.metadata?.queued_tool);
+  assert.equal(queued.length, 1);
+  const queuedResult = result(JSON.parse(queued[0].tool_calls)[0].id);
+  assert.equal(queuedResult.tool_status, "error");
+  assert.equal(queuedResult.content, "Missing required variables: FIXTURE_PROMPT_OUTER");
+  assert(!JSON.stringify(final).includes("synthetic-prompt-scope-secret-5432"));
+  assert(!JSON.stringify(final).includes("synthetic-prompt-config-secret-7521"));
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual((await post("/threads/status", id)).body.messages, final.messages);
+});
+
 test("required root prompt variables gate context and provider until resolved", async () => {
   const id = await make("required_env_probe"), owner = { token: "fixture-owner" };
   const initial = await endpoint(id, "/test/required-env", owner);

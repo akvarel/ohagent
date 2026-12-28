@@ -634,9 +634,26 @@ without those defaults, ordinary siblings, nested model calls, an authorized
 at-rest read during a configured invocation, and thread overrides after
 restart. The fixture provider also rejects any request containing the
 synthetic secrets. This does not prove redaction of arbitrary attachment
-bytes, hook-authored content or all environment sources. Required nested
-prompt variables, nested prompt defaults, and user-account environment
-resolution remain open.
+bytes, hook-authored content or all environment sources.
+
+Nested prompts now resolve their own defaults and required variables before
+persisting nested input or dispatching a provider. Their defaults and model
+tool configuration live in a separate invocation-local scope; root defaults
+are not inherited, and a nested function retains the current prompt scope
+beneath its own configured defaults. Thread and agent values still take
+precedence. Configured nested values no longer mutate root defaults or
+siblings. A workerd fixture uses an outer-only variable to reject two nested
+model calls (including one at depth two), a direct named call and a queued
+named call, with no missing-prompt provider invocation or nested input.
+The positive nested prompt resolves its own defaults and configured override;
+its model-selected function sees those defaults, while the root sibling sees
+only its root defaults. Its known synthetic secret is masked in stored and
+returned text, and the next provider request rejects any leakage. The
+nested generate path is used when these defaults contain nonempty values
+rather than publishing raw stream deltas. History remains identical after
+restart. This is not exhaustive proof of arbitrary provider extensions,
+attachment bytes, hook-authored content, all environment sources or
+user-account environment resolution.
 
 [Hidden lifecycle relationships](https://standardagentspec.org/0.2.0/infrastructure/runtime/#73-optional--immediate--hidden-branches)
 remain accessible to runtime code but must not be offered as model tools.
