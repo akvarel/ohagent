@@ -672,6 +672,104 @@ test("a Durable Object alarm fires a scheduled effect in an idle thread", async 
   await waitFor(id, hasText("effect-fired"));
 });
 
+test("scheduled effect claim transaction rollback retains pending IDs and arguments", { timeout: 20000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make("handler_probe");
+  const name = JSON.stringify([id.tenant, id.tree]);
+  const tree = (await mf.getDurableObjectNamespace("STANDARD_TREES", "standard")).getByName(name);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const read = async kind => {
+    const rows = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+    return rows.length ? JSON.parse(rows[0].payload) : null;
+  };
+  const request = await endpoint(id, "/test/receipt-effect-rollback", { token: "fixture-owner", method: "POST" });
+  assert.equal(request.status, 200);
+  const { first, next, pending } = request.body;
+  const due = Math.ceil(pending[0].scheduledAt / 1000);
+  // Wait for the initial idle pump to install the due alarm.
+  let alarm;
+  do {
+    alarm = await tree.fixtureAlarmTime();
+    if (alarm === due) break;
+    await sleep(12);
+  } while (Date.now() < due - 5);
+  assert.equal(alarm, due);
+  do {
+    await sleep(25);
+    alarm = await tree.fixtureAlarmTime();
+  } while (!(alarm > due) && Date.now() < due + 1300);
+  assert(alarm > due, "the attempted alarm armed its recovery watchdog");
+  // The fault occurs after both writes but inside the transaction. Neither
+  // a claim nor the removal of its exact pending arguments may survive.
+  assert.equal(await read("effect_claim"), null);
+  assert.equal(await read("effect_receipts"), null);
+  assert.deepEqual(await read("effects"), pending);
+  assert.equal((await read("kv"))?.["effect-observation:rollback"], undefined);
+  const until = Date.now() + 5000;
+  let receipts;
+  do {
+    receipts = await read("effect_receipts");
+    if (receipts?.length === 2) break;
+    await sleep(50);
+  } while (Date.now() < until);
+  assert.deepEqual(receipts?.map(r => [r.id, r.outcome]), [[first, "completed"], [next, "completed"]]);
+  assert.deepEqual(await read("effects"), []);
+  assert.equal(await read("effect_claim"), null);
+  const kv = await read("kv");
+  assert.deepEqual(kv["effect-observation:rollback"], { count: 1, payload: 523 });
+  assert.deepEqual(kv["effect-observation:successor"], { count: 1, payload: 781 });
+});
+
+test("scheduled effect claims survive interruption without replay and retain later work", { timeout: 20000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make("handler_probe");
+  const name = JSON.stringify([id.tenant, id.tree]);
+  const read = async kind => {
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const rows = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+    return rows.length ? JSON.parse(rows[0].payload) : null;
+  };
+  const request = await endpoint(id, "/test/receipt-effects", { token: "fixture-owner", method: "POST" });
+  assert.equal(request.status, 200);
+  const { first, next, failing, cancelled, removed, pending } = request.body;
+  assert.equal(removed, true);
+  assert.deepEqual(pending.map(e => e.id), [first, next, failing]);
+  assert.deepEqual(pending.map(e => e.args.payload), [37, 81, 94]);
+  const until = Date.now() + 3500;
+  let observed;
+  do {
+    observed = (await read("kv"))?.["effect-observation:first"];
+    if (observed) break;
+    await sleep(20);
+  } while (Date.now() < until);
+  assert.deepEqual(observed, { count: 1, payload: 37 });
+  const claim = await read("effect_claim");
+  assert.equal(claim?.id, first, "claim is durable before invoking the body");
+  assert.equal(claim.name, "ohagent-standard-fixture/receipt_effect");
+  assert(!Object.hasOwn(claim, "args"), "claim does not copy arguments");
+  assert.deepEqual((await read("effects")).map(e => e.id), [next, failing]);
+  assert.equal((await post("/threads/message", { ...id, content: "after interrupted effect" })).status, 202);
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  await waitFor(id, s => s.status.state === "idle" && hasText("handler:after interrupted effect")(s),
+    { timeout: 6500, interval: 80 });
+  const receipts = await read("effect_receipts");
+  assert.deepEqual(receipts.map(r => [r.id, r.outcome]), [[first, "interrupted"], [next, "completed"], [failing, "failed"]]);
+  assert.equal(await read("effect_claim"), null);
+  const inspect = await endpoint(id, "/test/receipt-effects", { token: "fixture-owner" });
+  assert.deepEqual(inspect.body, { pending: [], observations: [
+    { count: 1, payload: 37 }, { count: 1, payload: 81 }, { count: 1, payload: 94 }, null,
+  ] });
+  assert(!receipts.some(r => r.id === cancelled));
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const reopened = await endpoint(id, "/test/receipt-effects", { token: "fixture-owner" });
+  assert.deepEqual(reopened.body, inspect.body);
+  assert.deepEqual(await read("effect_receipts"), receipts);
+});
+
 test("an alarm-started pump renews its fallback and recovers unclaimed work after restart", { timeout: 25000 }, async () => {
   await mf.dispose();
   mf = await start(dir, false, false, true);

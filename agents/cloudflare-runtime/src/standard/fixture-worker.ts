@@ -9,6 +9,7 @@ import { secondaryFixture } from "./secondary-fixture";
 let failedFirstWrite = false;
 let failedMessageDeletion = false;
 let failedScopedQueue = false;
+let failedEffectClaim = false;
 
 const host = standardHost(new Map([
   ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
@@ -49,6 +50,12 @@ const host = standardHost(new Map([
     },
     beforeFixtureModelSettlement(message) {
       if (message.content === "visible rollback answer") throw Error("Injected model settlement transaction failure");
+    },
+    beforeFixtureEffectClaimCommit(effect) {
+      if (!failedEffectClaim && (effect.args as { label?: string })?.label === "rollback") {
+        failedEffectClaim = true;
+        throw Error("Injected scheduled effect claim rollback");
+      }
     },
     beforeFixtureHandoffCommit(content) {
       if (content === "Handoff: rollback" || content === "queued handoff rollback") throw Error("Injected handoff transaction failure");

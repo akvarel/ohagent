@@ -254,6 +254,15 @@ const tick = defineEffect("Persist a fixture marker", z.object({}), async state 
   await state.setValue("effect", "executed");
   await state.injectMessage({ role: "assistant", content: "effect-fired: idle decide returned 1" });
 });
+const receiptEffect = defineEffect("Persist one synthetic scheduled effect observation",
+  z.object({ label: z.string(), payload: z.number(), mode: z.enum(["park", "done", "throw"]) }),
+  async (state, args) => {
+    const key = "effect-observation:" + args.label;
+    const previous = await state.getValue(key) as { count: number } | null;
+    await state.setValue(key, { count: (previous?.count ?? 0) + 1, payload: args.payload });
+    if (args.mode === "park") await new Promise<void>(() => {});
+    if (args.mode === "throw") throw Error("synthetic effect failure");
+  });
 const alarmQueue = defineEffect("Queue two fixture inputs from a scheduled wake", z.object({}), async state => {
   await state.injectMessage({ role: "assistant", content: "fixture:alarm-effect-fired" });
   await state.queueMessage({ role: "user", content: "handler-crash-fixture" });
@@ -382,7 +391,7 @@ export const fixturePack: PackedModule = {
     nested_history_system: async () => nestedHistorySystem, nested_history_filter: async () => nestedHistoryFilter,
     nested_history_prefilter: async () => nestedHistoryPrefilter, nested_trace_create: async () => nestedTraceCreate, nested_trace_created: async () => nestedTraceCreated },
   handlers: { lifecycle_queue_handler: async () => lifecycleQueueHandler, mirror: async () => mirror, transfer_sender: async () => transferSender },
-  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue },
+  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect },
   threadEndpoints: {
     "test/scoped-graph.get": async () => scopedGraphInspect,
     "test/scoped-graph.post": async () => scopedGraphSet,
@@ -427,6 +436,22 @@ export const fixturePack: PackedModule = {
     }),
     "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/receipt-effects.post": async () => defineThreadEndpoint(async (_req, state) => {
+      const first = await state.scheduleEffect("receipt_effect", { label: "first", payload: 37, mode: "park" }, 500);
+      const next = await state.scheduleEffect("receipt_effect", { label: "next", payload: 81, mode: "done" }, 650);
+      const failing = await state.scheduleEffect("receipt_effect", { label: "failing", payload: 94, mode: "throw" }, 700);
+      const cancelled = await state.scheduleEffect("receipt_effect", { label: "cancelled", payload: 123, mode: "done" }, 700);
+      const removed = await state.removeScheduledEffect(cancelled);
+      return Response.json({ first, next, failing, cancelled, removed, pending: await state.getScheduledEffects("receipt_effect") });
+    }),
+    "test/receipt-effect-rollback.post": async () => defineThreadEndpoint(async (_req, state) => {
+      const first = await state.scheduleEffect("receipt_effect", { label: "rollback", payload: 523, mode: "done" }, 600);
+      const next = await state.scheduleEffect("receipt_effect", { label: "successor", payload: 781, mode: "done" }, 800);
+      return Response.json({ first, next, pending: await state.getScheduledEffects("receipt_effect") });
+    }),
+    "test/receipt-effects.get": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json({ pending: await state.getScheduledEffects(), observations: await Promise.all(
+        ["first", "next", "failing", "cancelled"].map(label => state.getValue("effect-observation:" + label))) })),
     "test/arm-alarm-queue.post": async () => defineThreadEndpoint(async (_req, state) => {
       const effectId = await state.scheduleEffect("alarm_queue", {}, 1200);
       return Response.json({ effectId });

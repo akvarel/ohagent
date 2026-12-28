@@ -1154,12 +1154,41 @@ legacy scope migration and required bootstrap discovery beyond direct
 side prompts remain open. No unused optional tool is made a required
 input by the inheritance fence.
 
+### Scheduled effect claim and recovery
+
+[Effects §2–3](https://standardagentspec.org/0.2.0/specification/effects/#3-execution-semantics)
+require asynchronous scheduling and preservation of scheduled arguments.
+The alarm pump now atomically removes a due effect by its exact ID and
+records a private claim, then waits for durable storage before dispatch.
+The bounded last-64 terminal receipts record ID, qualified name and
+timestamps with completed, failed or interrupted outcomes, without
+copying scheduled arguments or exception text. An invocation whose
+claim remains after eviction is classified as interrupted; it is not
+replayed. Later pending effects and independently queued input retain
+their own IDs and arguments. Completed means the handler returned, not
+that an external service delivered a result. Cancellation removes only
+an unclaimed pending item; it is not rollback of an invoked handler.
+
+Workerd tests the claim/queue transaction rollback after both writes
+and a retry with the exact pending arguments, an interrupted handler
+with an already-recorded synthetic side effect, pending successor and
+throwing effects, cancellation before claim, queued input and restart
+again after settlement. Tests read SQLite receipts and independent
+fixture observations; no external effect service is called. The normal
+idle decision effect and alarm watchdog recovery remain covered.
+Remaining: broader claim/settlement storage faults, interruption before
+handler entry and after handler return, termination/cancellation contract,
+interaction with direct starts and arbitrary concurrent handler work,
+visibility of effect outcomes in the client contract, and end-to-end
+idempotency with external services. This fail-closed recovery deliberately
+does not guarantee delivery or exactly-once external side effects.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
 | [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. A scoped npm tarball is executed unchanged under Node and workerd with equivalent trace and KV after reopening storage; npm-origin signatures and entry visibility are checked in workerd. Remaining: broader package layouts and third-party cross-runtime artifact coverage. |
-| [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Remaining: other queue boundaries and storage failures, ambiguous external effects and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
+| [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Scheduled-effect claim rollback, interrupted receipt/no replay, later effect settlement and unclaimed cancellation are verified. Remaining: other queue boundaries and storage failures, concurrent effect-triggered turns and termination, external-effect delivery/idempotency and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Named lifecycle create/message/list calls from prompt tools and handlers now honor hidden versus model-visible relationships and pre-claim restart. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Root and nested prompt required-variable gating before context/provider dispatch, nested prompt default isolation, and root/nested function calls with named/queued dispatch and per-call default isolation are verified in the tested cases. Known secret text/output masking is verified for the documented root, nested and tool-declared sources, not arbitrary access or provider payloads. Managed account environment lookup and explicit scoped grants are covered with a synthetic trusted authority; remaining: real account directory integration, broader conditional flag reevaluation and hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and broader scoped graph/bootstrap discovery (direct GET/POST and bounded transitive inheritance covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Named queued handoff between model steps, its committed-before-result restart with/without an untouched successor, and result-committed/claim-cleared restart before run-status settlement (including recorded Stop), and a pre-commit ownership/receipt transaction rollback with/without an untouched successor are verified. Named queued prompt recovery at the nested provider boundary, schema rejection, and originating package scope are verified. Test remaining queued handoff recovery boundaries, broader nested effect recovery, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and additional active message deletion boundaries, other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |

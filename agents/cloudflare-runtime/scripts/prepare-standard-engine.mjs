@@ -1,3 +1,4 @@
+import { effectClaimPatch } from "./effect-claim-patch.mjs";
 import { rootReasoningProvenancePatch } from "./root-reasoning-provenance-patch.mjs";
 import { nestedReasoningProvenancePatch } from "./nested-reasoning-provenance-patch.mjs";
 import { activeDeletionPatch } from "./active-deletion-patch.mjs";
@@ -616,6 +617,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = accountRelationshipFlagsPatch(part, source, replace);
     source = scopedAccountValuesPatch(part, source, replace);
     source = scopedDefinitionGraphPatch(part, source, replace);
+    source = effectClaimPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");

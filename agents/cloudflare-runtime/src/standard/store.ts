@@ -24,6 +24,12 @@ export type ScopedBootstrapRequest = {
   sealedLaunch?: string;
   childThreadId?: string;
 };
+type EffectClaim = { id: string; name: string; scheduledAt: number; claimedAt: number };
+type EffectOutcome = "completed" | "failed" | "interrupted";
+type EffectReceipt = EffectClaim & { outcome: EffectOutcome; settledAt: number };
+const effectClaimKind = "effect_claim";
+const effectReceiptsKind = "effect_receipts";
+const effectReceiptLimit = 64;
 type QueuedToolClaim = { id: string; name: string; side: "a" | "b"; draftId: string;
   handoff?: { target: string; content: string; sourceSince?: number } };
 type QueuedHandoffSettlement = { target: string; sourceSince: number; claimId: string };
@@ -53,7 +59,8 @@ export class SqliteThreadStore {
     private readonly beforeFixtureModelSettlement?: (message: Message) => void,
     private readonly afterFixtureModelDraftWrite?: (draft: Message, messages: readonly Message[]) => void,
     private readonly afterFixtureProviderOriginWrite?: (message: Message) => void,
-    readonly pauseFixtureQueuedHandoffAfterResult?: (name: string) => Promise<void> | undefined) {
+    readonly pauseFixtureQueuedHandoffAfterResult?: (name: string) => Promise<void> | undefined,
+    private readonly beforeFixtureEffectClaimCommit?: (effect: ScheduledEffect) => void) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -516,6 +523,43 @@ export class SqliteThreadStore {
   }
   loadEffects(id: string) { return this.get<ScheduledEffect[]>(id, "effects", []); }
   saveEffects(id: string, effects: ScheduledEffect[]) { this.put(id, "effects", effects); }
+  claimEffect(id: string, effectId: string, now: number): ScheduledEffect | null {
+    return this.storage.transactionSync(() => {
+      const row = this.load(id);
+      if (!row || row.terminated !== null || this.deletionRoot(id) ||
+          this.get<EffectClaim | null>(id, effectClaimKind, null)) return null;
+      const effects = this.loadEffects(id);
+      const effect = effects.find(item => item.id === effectId && item.scheduledAt <= now);
+      if (!effect) return null;
+      // Remove only the exact pending ID and persist its claim in the same
+      // transaction. Arguments remain in the queue until this boundary.
+      const claim: EffectClaim = { id: effect.id, name: effect.name,
+        scheduledAt: effect.scheduledAt, claimedAt: now };
+      this.put(id, effectClaimKind, claim);
+      this.saveEffects(id, effects.filter(item => item.id !== effectId));
+      this.beforeFixtureEffectClaimCommit?.(effect);
+      return effect;
+    });
+  }
+  finishEffect(id: string, effectId: string, outcome: EffectOutcome, now: number) {
+    return this.storage.transactionSync(() => {
+      const row = this.load(id);
+      if (!row || this.deletionRoot(id)) return null;
+      const claim = this.get<EffectClaim | null>(id, effectClaimKind, null);
+      if (!claim || claim.id !== effectId) return null;
+      const receipt: EffectReceipt = { ...claim,
+        outcome: row.terminated !== null ? "interrupted" : outcome, settledAt: now };
+      const previous = this.get<EffectReceipt[]>(id, effectReceiptsKind, []);
+      this.put(id, effectReceiptsKind, [...previous, receipt].slice(-effectReceiptLimit));
+      this.put(id, effectClaimKind, null);
+      return receipt;
+    });
+  }
+  recoverEffect(id: string, now: number) {
+    const claim = this.get<EffectClaim | null>(id, effectClaimKind, null);
+    return claim ? this.finishEffect(id, claim.id, "interrupted", now) : null;
+  }
+
   loadKv(id: string): Record<string, unknown> {
     return Object.assign(Object.create(null), this.get<Record<string, unknown>>(id, "kv", {}));
   }

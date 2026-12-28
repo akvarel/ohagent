@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Message, ThreadEndpointAuth, ThreadState, ThreadUser } from "@standardagents/spec";
+import type { Message, ScheduledEffect, ThreadEndpointAuth, ThreadState, ThreadUser } from "@standardagents/spec";
 import { parseQualifiedName } from "@standardagents/spec";
 import { Buffer } from "node:buffer";
 import { z } from "zod";
@@ -42,6 +42,7 @@ export interface StandardEndpointIngress {
   pauseFixtureChildResultAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
   pauseFixtureHandoffAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
   pauseFixtureQueuedHandoffAfterResult?(name: string, env: StandardEnv): Promise<void> | undefined;
+  beforeFixtureEffectClaimCommit?(effect: ScheduledEffect): void;
   fixtureRecoveryAlarmMs?(env: StandardEnv): number | undefined;
   deferFixtureScopedKick?(env: StandardEnv): boolean;
   failFixtureDeletionAfterFence?(req: Request): boolean;
@@ -280,7 +281,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         ingress?.testClientApi ? ingress.afterFixtureModelDraftWrite : undefined,
         ingress?.testClientApi ? ingress.afterFixtureProviderOriginWrite : undefined,
         ingress?.testClientApi && ingress.pauseFixtureQueuedHandoffAfterResult
-          ? name => ingress.pauseFixtureQueuedHandoffAfterResult?.(name, env) : undefined);
+          ? name => ingress.pauseFixtureQueuedHandoffAfterResult?.(name, env) : undefined,
+        ingress?.testClientApi ? ingress.beforeFixtureEffectClaimCommit : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }
@@ -379,7 +381,13 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const runtime = this.#runtime;
       const starts: Promise<void>[] = [];
       for (const row of this.#store.list()) {
-        if (row.terminated || this.#store.deletionRoot(row.id)) continue;
+        if (this.#store.deletionRoot(row.id)) continue;
+        // Only this tree's single pump invokes effects. A claim found at
+        // the start of a new pump cannot be owned by a still-running pump.
+        const effect = this.#store.recoverEffect(row.id, Date.now() * 1000);
+        if (effect) console.error(JSON.stringify({ origin: "standard-runtime", type: "effect_interrupted",
+          threadId: row.id, effectId: effect.id }));
+        if (row.terminated) continue;
         const thread = runtime.threadFor(row);
         const handoffStatus = runtime.recoverInterruptedWork(thread);
         if (handoffStatus) row.status = handoffStatus;
@@ -408,7 +416,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           // A failed settlement may leave work even after the execution
           // settled and the input queue emptied. Preserve a recovery wake.
           if (this.#store.get<Message | null>(row.id, "model_draft", null) ||
-              this.#store.get(row.id, "queued_handoff_settlement", null))
+              this.#store.get(row.id, "queued_handoff_settlement", null) ||
+              this.#store.get(row.id, "effect_claim", null))
             next = Math.min(next, Date.now() + (ingress?.testClientApi ? ingress.fixtureRecoveryAlarmMs?.(this.env) ?? 30_000 : 30_000));
           for (const eff of this.#store.loadEffects(row.id)) next = Math.min(next, Math.ceil(eff.scheduledAt / 1000));
         }
