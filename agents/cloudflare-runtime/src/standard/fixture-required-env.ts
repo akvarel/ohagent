@@ -1,5 +1,6 @@
-import { defineAgent, defineModel, definePrompt, defineHook, defineThreadEndpoint } from "@standardagents/spec";
+import { defineAgent, defineModel, definePrompt, defineHook, defineThreadEndpoint, defineTool } from "@standardagents/spec";
 import type { ProviderRequest, ProviderResponse } from "@standardagents/spec";
+import { z } from "zod";
 import { fixtureProviderStream } from "./fixture-provider-stream";
 
 export const requiredEnvAgent = defineAgent({ name: "required_env_probe", description: "Synthetic required prompt variables",
@@ -13,7 +14,7 @@ export const requiredEnvPrompt = definePrompt({ name: "required_env_prompt", too
     { type: "text", content: " structured text=" },
     { type: "env", property: "FIXTURE_PRECEDENCE" },
   ], model: "required_env_model", includeChat: true,
-  hooks: ["required_env_system"],
+  hooks: ["required_env_system"], tools: ["echo_known_env"],
   env: { FIXTURE_PROMPT_DEFAULT: "prompt-default", FIXTURE_PRECEDENCE: "prompt-loses" },
   variables: [
     { name: "FIXTURE_ROOT_Z", type: "secret", description: "Required synthetic value", required: true },
@@ -30,6 +31,14 @@ export const requiredEnvHook = defineHook({ id: "required_env_system", hook: "af
     const n = await state.getValue("required-env-hooks") as number | null;
     await state.setValue("required-env-hooks", (n ?? 0) + 1);
     return system;
+  } });
+
+export const echoKnownEnv = defineTool({ description: "Synthetic credential output regression", args: z.object({}),
+  async execute(state) {
+    const values = await Promise.all(["FIXTURE_ROOT_Z", "FIXTURE_AGENT_DEFAULT", "FIXTURE_PROMPT_DEFAULT", "OPENAI_API_KEY"].map(name => state.env(name)));
+    const text = values.join("|");
+    state.emit("known_env_echo", { text });
+    return { status: "success", result: text };
   } });
 
 export const requiredEnvModel = defineModel({ name: "required_env_model", model: "fixture-required-env", provider: (_config, context) => {
@@ -52,6 +61,15 @@ export const requiredEnvModel = defineModel({ name: "required_env_model", model:
       textInPrompt: JSON.stringify(req.messages).includes("text=thread-wins structured secret=") &&
         JSON.stringify(req.messages).includes("structured text=thread-wins"),
     });
+    if (req.messages.at(-1)?.content === "echo known credentials tool") {
+      return { finishReason: "tool_calls", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        content: null, toolCalls: [{ id: "fixture-echo-known-env", name: "echo_known_env", arguments: {} }] };
+    }
+    if (req.messages.at(-1)?.content === "echo known credentials") {
+      const values = [secret, await value("FIXTURE_AGENT_DEFAULT"), await value("FIXTURE_PROMPT_DEFAULT"), await value("OPENAI_API_KEY")];
+      return { finishReason: "stop", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        content: "echo:" + values.join("|"), reasoning: "reason:" + values.join("|") };
+    }
     return { finishReason: "stop", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
       content: "required-env-done" };
   }

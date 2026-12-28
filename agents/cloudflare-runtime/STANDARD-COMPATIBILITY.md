@@ -655,6 +655,24 @@ restart. This is not exhaustive proof of arbitrary provider extensions,
 attachment bytes, hook-authored content, all environment sources or
 user-account environment resolution.
 
+Root model response text and reasoning previously bypassed the thread
+redactor, including live WebSocket deltas. Known resolved thread, agent,
+prompt, tool configuration and root-prompt-declared instance environment
+values now share the text redactor; only explicitly text-classified thread
+values are excluded. The lookup does not enumerate instance bindings.
+The root model uses the nonstreaming path when known nonempty secret
+values are present, and masks final text and reasoning before creating
+the message, including the failed-draft and model-error text boundaries.
+A workerd provider intentionally echoes four synthetic values from thread,
+agent, prompt and declared instance sources: its final text and reasoning
+are masked, no raw chunks are emitted, and its history survives restart.
+The next turn verifies a runtime function returns the same four masked
+values in its tool result and JSON event, and the next provider receives
+no raw credentials from history. This does not cover arbitrary provider
+metadata, tool-call argument or attachment content, unlisted instance
+values, dynamic changes during an already-started stream, or hook-authored
+messages.
+
 [Hidden lifecycle relationships](https://standardagentspec.org/0.2.0/infrastructure/runtime/#73-optional--immediate--hidden-branches)
 remain accessible to runtime code but must not be offered as model tools.
 Named `queueTool("subagent_create" | "subagent_message" | "subagents", ...)`

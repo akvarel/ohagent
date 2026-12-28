@@ -1539,6 +1539,43 @@ test("required root prompt variables gate context and provider until resolved", 
   });
 });
 
+test("root model text and reasoning mask known secret sources before client delivery", async () => {
+  const id = await make("required_env_probe"), owner = { token: "fixture-owner" };
+  const secret = "synthetic-root-stream-secret-9874";
+  assert.equal((await endpoint(id, "/test/required-env", { ...owner, method: "POST", data: { text: "", secret } })).status, 200);
+  const c = connect(await upgrade(id, "?reasoning=true", owner));
+  try {
+    const final = await turn(id, "echo known credentials", state => state.status.state === "idle" && state.messages.some(m => m.role === "assistant"));
+    const settled = final.messages.find(m => m.role === "assistant");
+    const expected = "[redacted:FIXTURE_ROOT_Z]|[redacted:FIXTURE_AGENT_DEFAULT]|[redacted:FIXTURE_PROMPT_DEFAULT]|[redacted:OPENAI_API_KEY]";
+    await frameUntil(c, f => f.type === "message_data" && f.message_id === settled.id && f.data.status === "completed");
+    assert.equal(settled.content, "echo:" + expected);
+    assert.equal(settled.reasoning_content, "reason:" + expected);
+    assert(!c.frames.some(f => f.type === "message_chunk" || f.type === "reasoning_chunk"));
+    for (const value of [secret, "agent-default", "prompt-default", "synthetic-no-network"]) {
+      assert(!JSON.stringify(c.frames).includes(value));
+      assert(!JSON.stringify(final.messages).includes(value));
+    }
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await post("/threads/status", id)).body.messages, final.messages);
+    const reopenedSocket = connect(await upgrade(id, "?reasoning=true", owner));
+    try {
+      const next = await turn(id, "echo known credentials tool", state => state.status.state === "idle" && hasText("required-env-done")(state));
+      const echoed = next.messages.find(m => m.tool_call_id === "fixture-echo-known-env");
+      assert.equal(echoed.tool_status, "success");
+      assert.equal(echoed.content, expected);
+      const event = await frameUntil(reopenedSocket, f => f.type === "event" && f.eventType === "known_env_echo");
+      assert.deepEqual(event.data, { text: expected });
+      const observed = (await endpoint(id, "/test/required-env", owner)).body.observed;
+      assert.equal(observed.secretInPrompt, false);
+      assert.equal(observed.defaultsInPrompt, false);
+      assert.equal(observed.textInPrompt, true);
+      assert.equal(next.messages.filter(m => m.role === "assistant").length, 3);
+    } finally { reopenedSocket.ws.close(1000); }
+  } finally { c.ws.close(1000); }
+});
+
 test("named queued lifecycle calls reach hidden children without exposing them to the model", async () => {
   const parent = await make("lifecycle_queue_probe");
   const completed = await turn(parent, "lifecycle-queue", state =>
