@@ -2,7 +2,7 @@ import { accountFlagsAgent, accountFlagsChild, accountFlagsPrompt, accountFlagsN
 import { userEnvProbe, nestedUserEnvProbe, userEnvInspect, nestedInstanceToolPrompt, instanceEnvEcho, instanceEnvCaller, nestedSecretEcho, missingPromptEnv, scopedPromptEnv, promptScopeCheck, toolEnvAgent, toolEnvPrompt, nestedToolEnvPrompt, toolEnvModel, requiredEnvTool, configuredEnvTool, unconfiguredEnvTool, throwingEnvTool, ordinaryEnvTool, toolEnvInspect, toolEnvSet } from "./fixture-tool-env";
 import { echoKnownEnv, requiredEnvAgent, requiredEnvPrompt, requiredEnvHook, requiredEnvModel, requiredEnvInspect, requiredEnvSet } from "./fixture-required-env";
 import { lifecycleQueueAgent, lifecycleQueuePrompt, lifecycleQueueModel, lifecycleQueueTool, lifecycleQueueHandlerAgent, lifecycleQueueHandler } from "./fixture-lifecycle-queue";
-import { scopedAttachmentFixture, scopedChild, scopedChildPrompt, scopedModel, scopedParent, scopedParentPrompt } from "./fixture-scoped-bootstrap";
+import { scopedEnvMarkText, scopedEnvInspection, scopedAttachmentFixture, scopedChild, scopedChildPrompt, scopedModel, scopedParent, scopedParentPrompt } from "./fixture-scoped-bootstrap";
 import { choiceFallback, choiceInspect, choiceModel, choiceNone, choiceNoneAgent, choiceParentAgent, choiceRecord, choiceRequired, choiceRequiredAgent, choiceRouter } from "./fixture-tool-choice";
 import { handoffFixtureBase, handoffFixtureModel, handoffFixturePrompt, handoffNested, handoffNestedLeaf,
   handoffNestedRelay, handoffNestedRoot, handoffNestedTrace, handoffOnly, handoffReverse, handoffReversePrompt, handoffWrongSurface } from "./fixture-handoff";
@@ -391,6 +391,8 @@ export const fixturePack: PackedModule = {
     "test/required-env.get": async () => requiredEnvInspect,
     "test/required-env.post": async () => requiredEnvSet,
     "test/nested-trace-ids.get": async () => nestedTraceIds,
+    "test/scoped-env.get": async () => scopedEnvInspection,
+    "test/scoped-env.post": async () => scopedEnvMarkText,
     "test/scoped-attachment-fixture.post": async () => scopedAttachmentFixture,
     "test/immediate-object.get": async () => immediateInspection,
     "test/immediate-object.patch": async () => immediateUpdate,

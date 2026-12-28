@@ -19,6 +19,7 @@ import { sandboxTransferPatch } from "./sandbox-transfer-patch.mjs";
 import { queuedClaimPatch } from "./queued-claim-patch.mjs";
 import { queuedLifecyclePatch } from "./queued-lifecycle-patch.mjs";
 import { requiredEnvPatch } from "./required-env-patch.mjs";
+import { scopedAccountValuesPatch } from "./scoped-account-values-patch.mjs";
 import { accountRelationshipFlagsPatch } from "./account-relationship-flags-patch.mjs";
 import { userEnvironmentPatch } from "./user-environment-patch.mjs";
 import { rootSecretOutputPatch } from "./root-secret-output-patch.mjs";
@@ -612,6 +613,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = rootSecretOutputPatch(part, source, replace);
     source = userEnvironmentPatch(part, source, replace);
     source = accountRelationshipFlagsPatch(part, source, replace);
+    source = scopedAccountValuesPatch(part, source, replace);
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");

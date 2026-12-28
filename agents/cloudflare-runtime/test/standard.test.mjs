@@ -11,7 +11,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
 let mf, dir, num = 0;
-async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff, deferScopedKick = false, pauseQueuedHandoffResult = false) {
+async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff, deferScopedKick = false, pauseQueuedHandoffResult = false, accountScopeVersion = "off") {
   const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
   assert(wasm, "Wasm must be statically bundled");
   return new Miniflare({
@@ -27,7 +27,8 @@ async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shor
         FIXTURE_PAUSE_HANDOFF: pauseHandoff ? "yes" : "no",
         FIXTURE_SHORT_WATCHDOG: shortWatchdog ? "yes" : "no",
         FIXTURE_DEFER_SCOPED_KICK: deferScopedKick ? "yes" : "no",
-        FIXTURE_PAUSE_QUEUED_HANDOFF_RESULT: pauseQueuedHandoffResult ? "yes" : "no" },
+        FIXTURE_PAUSE_QUEUED_HANDOFF_RESULT: pauseQueuedHandoffResult ? "yes" : "no",
+        FIXTURE_ACCOUNT_SCOPE_VERSION: accountScopeVersion },
     }),
     resourcePersistencePath: root,
     unsafeInspectDurableObjects: shortWatchdog,
@@ -4452,6 +4453,106 @@ async function scopedBootstrapTurn(id, content) {
   }
   assert.fail("scoped bootstrap fixture did not finish");
 }
+
+test("explicit scoped grants copy resolved account and definition values while ungranted scoped inputs stay account-local", async () => {
+  const reopen = async version => { await mf.dispose(); mf = await start(dir, false, false, false, false, false, version); };
+  const digest = value => createHash("sha256").update(value).digest("hex");
+  await reopen("v1");
+  const made = await managed("/threads", "fixture-owner", "POST", {
+    agent_id: "ohagent-standard-fixture/immediate_object_probe", env: { IMMEDIATE_OBJECT_ENABLED: "yes" },
+  });
+  assert.equal(made.status, 200);
+  const immediateRoot = made.body.threadId;
+  const inspectImmediate = id => managed("/threads/" + id + "/test/immediate-object");
+  const immediate = (await inspectImmediate(immediateRoot)).body.children;
+  assert.deepEqual(immediate.map(c => c.relationship), ["internal", "peer"]);
+  assert.equal((await inspectImmediate(immediate[0].id)).body.digest, digest("fixture-account-immediate-v1"));
+  const root = await scopedBootstrapParent({ FIXTURE_CARRY_THREAD: "fixture-explicit-thread", FIXTURE_SCOPED_DEFAULT: "must-not-inherit" });
+  const challenge = await scopedBootstrapTurn(root, "account-scope");
+  assert.equal(challenge.metadata.error_code, "subagent_env_required");
+  const path = "/threads/" + root + "/variables/" + challenge.metadata.error_data.requestId;
+  assert.deepEqual((await managed(path)).body.missing, ["FIXTURE_SCOPED_Z"]);
+  const staleRoot = await scopedBootstrapParent();
+  const staleClaim = await scopedBootstrapTurn(staleRoot, "account-scope");
+  const stalePath = "/threads/" + staleRoot + "/variables/" + staleClaim.metadata.error_data.requestId;
+  assert.deepEqual((await managed(stalePath)).body.missing, ["FIXTURE_SCOPED_Z"]);
+  // A directly declared scoped variable can resolve from the child's own
+  // account even when the relationship does not copy it from the parent.
+  await reopen("full");
+  const ungranted = await scopedBootstrapParent({ FIXTURE_SCOPED_A: "ungranted-parent-a", FIXTURE_SCOPED_Z: "ungranted-parent-z" });
+  const direct = await scopedBootstrapTurn(ungranted, "account-direct");
+  assert.equal(direct.tool_status, "success", JSON.stringify(direct));
+  const directChild = direct.content.match(/Reference: ([0-9a-f-]+)/)?.[1];
+  assert(directChild);
+  const inspect = async id => (await managed("/threads/" + id + "/test/scoped-env")).body;
+  assert.equal((await inspect(directChild)).FIXTURE_SCOPED_A.digest, digest("fixture-account-a-full"));
+  assert.equal((await inspect(directChild)).FIXTURE_SCOPED_Z.digest, digest("fixture-account-z-full"));
+  const granted = await scopedBootstrapParent({ FIXTURE_CARRY_THREAD: "fixture-normal-thread" });
+  const grantedResult = await scopedBootstrapTurn(granted, "account-scope");
+  assert.equal(grantedResult.tool_status, "success", JSON.stringify(grantedResult));
+  const grantedChild = grantedResult.content.match(/Reference: ([0-9a-f-]+)/)?.[1];
+  assert(grantedChild);
+  const grantedSnapshot = await inspect(grantedChild);
+  assert.equal(grantedSnapshot.FIXTURE_CARRY_PROMPT.digest, digest("fixture-parent-prompt"));
+  assert.equal(grantedSnapshot.FIXTURE_SCOPED_A.digest, digest("fixture-account-a-full"));
+  await reopen("v2");
+  assert.equal((await inspectImmediate(immediateRoot)).body.digest, digest("fixture-account-immediate-v2"));
+  assert.equal((await inspectImmediate(immediate[0].id)).body.digest, digest("fixture-account-immediate-v1"));
+  assert.equal((await inspectImmediate(immediate[1].id)).body.digest, digest("fixture-account-immediate-v2"));
+  const rejected = await managed(path, "fixture-owner", "POST", { values: { FIXTURE_SCOPED_Z: "fixture-user-z", FIXTURE_SCOPED_A: "unexpected" } });
+  assert.equal(rejected.status, 400);
+  const accepted = await managed(path, "fixture-owner", "POST", { values: { FIXTURE_SCOPED_Z: "fixture-user-z" } });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const child = accepted.body.childThreadId;
+  const expected = {
+    FIXTURE_SCOPED_A: "fixture-account-a-v2", FIXTURE_SCOPED_Z: "fixture-user-z",
+    FIXTURE_CARRY_AGENT: "fixture-parent-agent", FIXTURE_CARRY_PROMPT: "fixture-parent-prompt",
+    FIXTURE_CARRY_THREAD: "fixture-explicit-thread", FIXTURE_CARRY_INSTANCE: "fixture-instance-carry",
+    FIXTURE_CARRY_EMPTY: "",
+  };
+  const saved = await inspect(child);
+  for (const [name, value] of Object.entries(expected)) assert.deepEqual(saved[name], { digest: digest(value), type: "secret" }, name);
+  assert.equal(saved.FIXTURE_CARRY_UNGRANTED.digest, null);
+  const childPath = "/threads/" + child + "/messages";
+  let rows;
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    rows = (await managed(childPath)).body.messages;
+    if (rows.some(m => m.role === "assistant")) break;
+  }
+  assert(rows.some(m => m.content === "fixture scoped child verified"));
+  assert(!Object.values(expected).filter(Boolean).some(value => JSON.stringify(rows).includes(value)));
+  // A text classification cannot declassify a copied runtime-only value.
+  const mark = await managed("/threads/" + child + "/test/scoped-env", "fixture-owner", "POST");
+  assert.deepEqual(mark, { status: 200, body: { type: "secret" } });
+  assert.equal((await managed(childPath, "fixture-owner", "POST", { role: "user", content: "echo-scope" })).status, 202);
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    rows = (await managed(childPath)).body.messages;
+    if (rows.some(m => m.content?.startsWith("scope-echo:"))) break;
+  }
+  const echo = rows.find(m => m.content?.startsWith("scope-echo:"));
+  assert.equal(echo.content, "scope-echo:[redacted:FIXTURE_SCOPED_A]");
+  assert.equal(echo.reasoning_content, "scope-reason:[redacted:FIXTURE_SCOPED_A]");
+  assert(!JSON.stringify(rows).includes(expected.FIXTURE_SCOPED_A));
+  await mf.dispose();
+  const database = (await readdir(dir, { recursive: true })).filter(file => /\.sqlite(?:-wal)?$/.test(file));
+  assert(database.length);
+  for (const file of database) {
+    const bytes = await readFile(join(dir, file));
+    for (const value of ["fixture-account-a-v2", "fixture-account-immediate-v1", "fixture-account-a-full", "fixture-user-z"])
+      assert(!bytes.includes(Buffer.from(value)), "Granted account/relationship credentials must not be stored in plaintext");
+  }
+  mf = await start(dir);
+  const stale = await managed(stalePath, "fixture-owner", "POST", { values: { FIXTURE_SCOPED_Z: "fixture-user-z" } });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.error.code, "variable_request_changed");
+  assert.deepEqual((await managed("/threads/" + staleRoot + "/test/account-flags")).body.children, []);
+  assert.deepEqual(await inspect(grantedChild), grantedSnapshot);
+  assert.deepEqual(await inspect(child), saved);
+  assert.equal((await inspect(directChild)).FIXTURE_SCOPED_A.digest, null);
+  assert.equal((await inspectImmediate(immediate[0].id)).body.digest, digest("fixture-account-immediate-v1"));
+  // Avoid affecting later fixture catalog tests.
+  for (const id of [root, staleRoot, ungranted, granted, immediateRoot]) assert.equal((await managed("/threads/" + id, "fixture-owner", "DELETE")).status, 200);
+});
 
 test("deferred scoped creation revalidates account eligibility and required hooks after restart", async () => {
   const roots = await Promise.all([scopedBootstrapParent(), scopedBootstrapParent(), scopedBootstrapParent()]);

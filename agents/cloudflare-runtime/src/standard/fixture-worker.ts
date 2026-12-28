@@ -13,7 +13,7 @@ let failedScopedQueue = false;
 const host = standardHost(new Map([
   ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
 ]),
-  (_env, key) => key === "FIXTURE_FLAG_VETO" ? "yes" : key.startsWith("FIXTURE_FLAG_") ? "false" : key === "OPENAI_API_KEY" ? "synthetic-no-network" : key === "FIXTURE_ACCOUNT_ENV" ? "synthetic-instance-3561" : key === "FIXTURE_ACCOUNT_UNAVAILABLE" ? "synthetic-fallback-3581" : undefined,
+  (_env, key) => key === "FIXTURE_CARRY_INSTANCE" ? "fixture-instance-carry" : key === "FIXTURE_FLAG_VETO" ? "yes" : key.startsWith("FIXTURE_FLAG_") ? "false" : key === "OPENAI_API_KEY" ? "synthetic-no-network" : key === "FIXTURE_ACCOUNT_ENV" ? "synthetic-instance-3561" : key === "FIXTURE_ACCOUNT_UNAVAILABLE" ? "synthetic-fallback-3581" : undefined,
   // Synthetic routing and identities ONLY. Never expose this fixture or
   // use the test location header as an authorization decision in an app.
   {
@@ -87,6 +87,14 @@ const host = standardHost(new Map([
     managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
     managedAdmin: caller => caller.id === "admin",
     userEnvLookup(_env, { tenant, userId }, name) {
+      const version = (_env as { FIXTURE_ACCOUNT_SCOPE_VERSION?: string }).FIXTURE_ACCOUNT_SCOPE_VERSION;
+      if (version && version !== "off" && tenant === "tenant-1" && userId === "owner") {
+        if (name === "IMMEDIATE_OBJECT_VALUE") return "fixture-account-immediate-" + version;
+        if (name === "FIXTURE_SCOPED_A") return "fixture-account-a-" + version;
+        if (name === "FIXTURE_SCOPED_Z" && version === "full") return "fixture-account-z-full";
+        if (name === "FIXTURE_CARRY_EMPTY") return "";
+        if (["FIXTURE_CARRY_AGENT", "FIXTURE_CARRY_PROMPT", "FIXTURE_CARRY_THREAD"].includes(name)) return "fixture-account-lower-priority";
+      }
       if (name === "FIXTURE_FLAG_ACCOUNT") return tenant === "tenant-1" && userId === "owner" ? "YeS" : "false";
       if (["FIXTURE_FLAG_VETO", "FIXTURE_FLAG_AGENT", "FIXTURE_FLAG_PROMPT"].includes(name)) return "false";
       if (name === "FIXTURE_ACCOUNT_UNAVAILABLE") throw Error("synthetic authority unavailable with private details");
