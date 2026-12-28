@@ -19,9 +19,8 @@ export function functionEnvPatch(part, source, replace) {
     "return [(tool.kind === 'prompt' || tool.kind === 'function') && typeof entry !== 'string' ? { ...tool, config: entry } : tool];");
   source = replace(source, `            return this.toolCaller.run({ uses: tool.uses },
                 async () => normalizeToolResult(await tool.execute(thread, validated.value)));`,
-    `            return this.withToolInvocationDefaults(thread.threadId, spec.config?.env, async () => {
-                const defaults = this.toolInvocationDefaults(thread.threadId);
-                const mask = text => redactEnvValues(defaults, {}, text);
+    `            return this.withToolInvocationDefaults(thread.threadId, spec.config?.env, (tool.variables ?? []).map(variable => variable.name), async () => {
+                const mask = text => thread.redact(text);
                 const missing = await this.missingRequiredVariables(thread, tool);
                 if (missing.length)
                     return { status: 'error', error: 'Missing required variables: ' + missing.join(', ') };
@@ -30,9 +29,9 @@ export function functionEnvPatch(part, source, replace) {
                 try {
                     const result = await this.toolCaller.run({ uses: tool.uses },
                         async () => normalizeToolResult(await tool.execute(thread, validated.value)));
-                    if (!Object.keys(defaults).length) return result;
-                    // The invocation-local defaults will no longer resolve
-                    // in the caller's context. Mask their text before leaving.
+                    if (!Object.keys(thread.knownSecretEnv()).length) return result;
+                    // Invocation-specific configuration and declared instance
+                    // values will no longer be known in the caller's scope.
                     return { ...result,
                         ...(typeof result.result === 'string' ? { result: mask(result.result) } : {}),
                         ...(typeof result.error === 'string' ? { error: mask(result.error) } : {}),
@@ -41,8 +40,11 @@ export function functionEnvPatch(part, source, replace) {
                             (_key, value) => typeof value === 'string' ? mask(value) : value)) } : {}),
                     };
                 } catch (error) {
-                    if (!Object.keys(defaults).length) throw error;
-                    throw new Error(mask(errorMessage(error)));
+                    const message = errorMessage(error);
+                    const redacted = mask(message);
+                    if (message === redacted && !(error instanceof Error && error.stack && mask(error.stack) !== error.stack))
+                        throw error;
+                    throw new Error(redacted);
                 }
             });`);
   return source;

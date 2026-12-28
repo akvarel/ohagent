@@ -28,13 +28,39 @@ export const toolEnvPrompt = definePrompt({ name: "tool_env_prompt", toolDescrip
   prompt: "Run the fixture.", model: "tool_env_model", includeChat: true,
   env: { [outerName]: "outer-only", [commonName]: "outer-common" },
   tools: ["required_env_tool", { name: "configured_env_tool", env: { [configured]: defaultSecret } },
-    "unconfigured_env_tool", { name: "throwing_env_tool", env: { [configured]: throwingSecret } }, "ordinary_env_tool", "nested_env_prompt", "missing_prompt_env", "nested_secret_echo",
+    "unconfigured_env_tool", { name: "throwing_env_tool", env: { [configured]: throwingSecret } }, "ordinary_env_tool", "nested_env_prompt", "missing_prompt_env", "nested_secret_echo", "instance_env_echo", "instance_env_caller", "nested_instance_tool_prompt",
     { name: "scoped_prompt_env", env: { [configName]: configuredPromptSecret } }, "prompt_scope_check"] });
 
 export const nestedToolEnvPrompt = definePrompt({ name: "nested_env_prompt", toolDescription: "Nested function default probe",
   prompt: "Nested function defaults", model: "tool_env_model", includeChat: false, requiredSchema: z.object({}),
   tools: [{ name: "configured_env_tool", env: { [configured]: defaultSecret } }, "unconfigured_env_tool"] });
 
+export const nestedInstanceToolPrompt = definePrompt({ name: "nested_instance_tool_prompt", toolDescription: "Nested tool-only declaration",
+  prompt: "Nested tool instance", model: "tool_env_model", requiredSchema: z.object({}), tools: ["instance_env_echo"] });
+export const instanceEnvEcho = defineTool({ description: "Synthetic instance-only declared environment", args: z.object({ mode: z.enum(["success", "error", "throw"]) }),
+  variables: [variable("OPENAI_API_KEY", "secret")], async execute(state, args) {
+    const value = await state.env("OPENAI_API_KEY");
+    state.emit("fixture_instance_echo", { value, mode: args.mode });
+    if (args.mode === "throw") throw Error("throw:" + value);
+    if (args.mode === "error") return { status: "error", error: "error:" + value, stack: "stack:" + value,
+      error_data: { nested: { value } } };
+    return { status: "success", result: "echo:" + value };
+  } });
+export const instanceEnvCaller = defineTool({ description: "Direct and queued tool-only declared environment", args: z.object({}),
+  uses: ["instance_env_echo"], async execute(state) {
+    const expected = "[redacted:OPENAI_API_KEY]";
+    const success = await state.invokeTool("instance_env_echo", { mode: "success" });
+    const error = await state.invokeTool("instance_env_echo", { mode: "error" });
+    let thrown = false;
+    try { await state.invokeTool("instance_env_echo", { mode: "throw" }); }
+    catch (e) { thrown = e instanceof Error && e.message === "throw:" + expected; }
+    state.queueTool("instance_env_echo", { mode: "success" });
+    return { status: "success", result: JSON.stringify({
+      success: success.status === "success" && success.result === "echo:" + expected,
+      error: error.status === "error" && error.error === "error:" + expected && error.stack === "stack:" + expected &&
+        JSON.stringify(error.error_data) === JSON.stringify({ nested: { value: expected } }), thrown,
+    }) };
+  } });
 export const nestedSecretEcho = definePrompt({ name: "nested_secret_echo", toolDescription: "Synthetic nested instance secret echo",
   prompt: "Nested instance echo", model: "tool_env_model", requiredSchema: z.object({ fail: z.boolean() }),
   variables: [variable("FIXTURE_AGENT_NESTED_SECRET", "secret"), variable("OPENAI_API_KEY", "secret")] });
@@ -105,6 +131,11 @@ export const toolEnvModel = defineModel({ name: "tool_env_model", model: "fixtur
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     const last = req.messages.at(-1);
     const system = req.messages[0]?.content;
+    if (system === "Nested tool instance" && last?.role === "user")
+      return { finishReason: "tool_calls", usage, content: null, toolCalls: [
+        { id: "inside-instance-echo", name: "instance_env_echo", arguments: { mode: "success" } },
+      ] };
+    if (system === "Nested tool instance") return { finishReason: "stop", usage, content: "nested tool done" };
     if (system === "Nested instance echo") {
       const state = context!.state!;
       const values = [await state.env("FIXTURE_AGENT_NESTED_SECRET"), await state.env("OPENAI_API_KEY")];
@@ -124,6 +155,13 @@ export const toolEnvModel = defineModel({ name: "tool_env_model", model: "fixtur
       return { finishReason: "stop", usage, content: "scope-result:" + nestedSecret };
     }
     if (last?.role === "user") {
+      if (last.content === "tool instance scope")
+        return { finishReason: "tool_calls", usage, content: null, toolCalls: [
+          { id: "instance-echo-success", name: "instance_env_echo", arguments: { mode: "success" } },
+          { id: "instance-echo-error", name: "instance_env_echo", arguments: { mode: "error" } },
+          { id: "instance-caller", name: "instance_env_caller", arguments: {} },
+          { id: "instance-nested", name: "nested_instance_tool_prompt", arguments: {} },
+        ] };
       if (last.content === "nested secret success" || last.content === "nested secret error")
         return { finishReason: "tool_calls", usage, content: null, toolCalls: [
           { id: String(last.content), name: "nested_secret_echo", arguments: { fail: last.content === "nested secret error" } },

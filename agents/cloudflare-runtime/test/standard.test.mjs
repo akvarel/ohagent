@@ -1496,6 +1496,33 @@ test("nested prompt required variables and defaults belong only to that invocati
   assert.deepEqual((await post("/threads/status", id)).body.messages, final.messages);
 });
 
+test("tool-only instance declarations are masked before direct, queued and nested return", async () => {
+  const id = await make("tool_env_probe"), owner = { token: "fixture-owner" };
+  const expected = "[redacted:OPENAI_API_KEY]";
+  const c = connect(await upgrade(id, "?depth=1&reasoning=true", owner));
+  try {
+    const final = await turn(id, "tool instance scope", state => state.status.state === "idle" && hasText("tool-env-done")(state));
+    const result = callId => final.messages.find(m => m.role === "tool" && m.tool_call_id === callId);
+    assert.deepEqual([result("instance-echo-success").tool_status, result("instance-echo-success").content], ["success", "echo:" + expected]);
+    assert.deepEqual([result("instance-echo-error").tool_status, result("instance-echo-error").content], ["error", "error:" + expected]);
+    assert.deepEqual(JSON.parse(result("instance-caller").content), { success: true, error: true, thrown: true });
+    assert.equal(result("inside-instance-echo").content, "echo:" + expected);
+    assert(result("instance-nested").content.includes("echo:" + expected));
+    const queued = final.messages.filter(m => m.metadata?.queued_tool);
+    assert.equal(queued.length, 1);
+    assert.equal(result(JSON.parse(queued[0].tool_calls)[0].id).content, "echo:" + expected);
+    await frameUntil(c, f => f.type === "message_data" && f.data.content === "tool-env-done");
+    const events = c.frames.filter(f => f.type === "event" && f.eventType === "fixture_instance_echo");
+    assert.equal(events.length, 7);
+    assert(events.every(f => f.data.value === expected));
+    assert(!JSON.stringify(c.frames).includes("synthetic-no-network"));
+    assert(!JSON.stringify(final.messages).includes("synthetic-no-network"));
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await post("/threads/status", id)).body.messages, final.messages);
+  } finally { c.ws.close(1000); }
+});
+
 test("nested model masks agent and nested-declared instance secrets before streaming or returning", async () => {
   const id = await make("tool_env_probe"), owner = { token: "fixture-owner" };
   const expected = "[redacted:FIXTURE_AGENT_NESTED_SECRET]|[redacted:OPENAI_API_KEY]";

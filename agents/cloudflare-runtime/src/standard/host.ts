@@ -88,16 +88,20 @@ function decodeKey(value: unknown) {
 type Catalog = Awaited<ReturnType<typeof registerCatalog>>;
 class CloudRuntime extends Runtime {
   #deferStart = new AsyncLocalStorage<boolean>();
-  #toolInvocation = new AsyncLocalStorage<{ threadId: string; defaults: Record<string, string>; active: boolean } | undefined>();
+  #toolInvocation = new AsyncLocalStorage<{ threadId: string; defaults: Record<string, string>; declaredNames: string[]; active: boolean } | undefined>();
   toolInvocationDefaults(threadId: string): Record<string, string> {
     const current = this.#toolInvocation.getStore();
     return current?.active && current.threadId === threadId ? current.defaults : {};
   }
-  withToolInvocationDefaults<T>(threadId: string, values: Record<string, string> | undefined, callback: () => Promise<T>): Promise<T> {
+  toolInvocationVariables(threadId: string): string[] {
+    const current = this.#toolInvocation.getStore();
+    return current?.active && current.threadId === threadId ? current.declaredNames : [];
+  }
+  withToolInvocationDefaults<T>(threadId: string, values: Record<string, string> | undefined, declaredNames: string[], callback: () => Promise<T>): Promise<T> {
     // Every invocation gets a separate scope, including a named call made
     // by a configured tool. Do not copy its defaults into a sibling call.
     const defaults = Object.fromEntries(Object.entries(values ?? {}).filter(([, value]) => typeof value === "string"));
-    const scope = { threadId, defaults, active: true };
+    const scope = { threadId, defaults, declaredNames: [...new Set(declaredNames)], active: true };
     return this.#toolInvocation.run(scope, async () => {
       try { return await callback(); } finally { scope.active = false; }
     });

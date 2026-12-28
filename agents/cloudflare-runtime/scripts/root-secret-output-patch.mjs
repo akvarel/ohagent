@@ -15,8 +15,10 @@ export function rootSecretOutputPatch(part, source, replace) {
         };
         // Tool configuration is below agent defaults and above prompt defaults.
         const known = Object.assign(Object.create(null), defaults, agent?.env, this.data.env);
-        const declared = this.runtime.nestedPromptVariables(this.threadId) ??
-            (this.prompt?.variables ?? []).map(variable => variable.name);
+        const declared = new Set([
+            ...(this.runtime.nestedPromptVariables(this.threadId) ?? (this.prompt?.variables ?? []).map(variable => variable.name)),
+            ...this.runtime.toolInvocationVariables(this.threadId),
+        ]);
         for (const name of declared) {
             if (!Object.hasOwn(known, name)) {
                 const value = this.runtime.instanceEnv(name);
