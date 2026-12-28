@@ -28,6 +28,25 @@ import type { ProviderRequest, ProviderResponse, ProviderStreamChunk, DecisionPr
 import { z } from "zod";
 import type { PackedModule } from "./registry";
 
+const mixedWakeA = defineAgent({ name: "mixed_wake_a", description: "Mixed wake, prompt A",
+  sideA: { prompt: "mixed_wake_prompt", stopOnResponse: true }, sideB: { human: true } });
+const mixedWakeB = defineAgent({ name: "mixed_wake_b", description: "Mixed wake, prompt B",
+  sideA: { human: true }, sideB: { prompt: "mixed_wake_prompt", stopOnResponse: true } });
+const mixedWakePrompt = definePrompt({ name: "mixed_wake_prompt", toolDescription: "Inspect mixed-side wakes", prompt: "Mixed wake fixture",
+  model: "mixed_wake_model", includeChat: true });
+const mixedWakeModel = defineModel({ name: "mixed_wake_model", model: "mixed-wake", provider: (_config, context) => {
+  async function generate(req: ProviderRequest): Promise<ProviderResponse> {
+    const state = context?.state;
+    if (!state) throw Error("Missing fixture state");
+    const calls = Number(await state.getValue("mixed-wake-calls") ?? 0) + 1;
+    await state.setValue("mixed-wake-calls", calls);
+    return { finishReason: "stop", content: JSON.stringify({ fixture: "mixed-wake", calls,
+      history: req.messages.filter(message => message.role !== "system").map(message => ({ role: message.role, content: message.content })) }),
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+  }
+  return { name: "Fixture", specificationVersion: "1", generate,
+    async stream(req) { return fixtureProviderStream(await generate(req)); } };
+} });
 const agent = defineAgent({ name: "probe", description: "Synthetic proof of transport",
   sideA: { prompt: "probe_prompt", maxSteps: 4, stopOnResponse: true,
     subagents: [
@@ -281,6 +300,16 @@ const serializedEffect = defineEffect("Fixture effect that accepts same-thread i
       await new Promise(resolve => setTimeout(resolve, 12));
     await state.setValue("effect-finished", true);
   });
+const mixedWakeEffect = defineEffect("Fixture mixed-side wake", z.object({
+  humanRole: z.enum(["user", "assistant"]), park: z.boolean()
+}), async (state, args) => {
+  const human = await state.injectMessage({ role: args.humanRole, content: "mixed-human" });
+  const role = args.humanRole === "user" ? "assistant" : "user";
+  await state.queueMessage({ role, content: "mixed-model-first" });
+  await state.queueMessage({ role, content: "mixed-model-second", silent: true });
+  await state.setValue("mixed-wake-accepted", human.id);
+  if (args.park) await new Promise<void>(() => {});
+});
 const alarmQueue = defineEffect("Queue two fixture inputs from a scheduled wake", z.object({}), async state => {
   await state.injectMessage({ role: "assistant", content: "fixture:alarm-effect-fired" });
   await state.queueMessage({ role: "user", content: "handler-crash-fixture" });
@@ -370,8 +399,8 @@ const mirror = defineHandler({ description: "Echo on handler-backed turns",
   } });
 
 export const fixturePack: PackedModule = {
-  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["scoped_graph_parent", "account_flags_probe", "probe", "handler_probe", "lifecycle_queue_probe", "lifecycle_queue_handler", "required_env_probe", "tool_env_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "scoped_bootstrap_parent", "tool_order_probe", "root_extension_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_mandatory", "tool_choice_parent"], packedAt: 0 },
-  agents: { scoped_graph_parent: async () => scopedGraphParent, scoped_graph_child: async () => scopedGraphChild, scoped_graph_peer: async () => scopedGraphPeer, account_flags_probe: async () => accountFlagsAgent, account_flags_child: async () => accountFlagsChild, tool_env_probe: async () => toolEnvAgent, required_env_probe: async () => requiredEnvAgent, lifecycle_queue_handler: async () => lifecycleQueueHandlerAgent, lifecycle_queue_probe: async () => lifecycleQueueAgent, tool_choice_closed: async () => choiceNoneAgent, tool_choice_mandatory: async () => choiceRequiredAgent, tool_choice_parent: async () => choiceParentAgent,
+  __meta: { packageId: "ohagent-standard-fixture", version: "1.0.0", entryAgents: ["mixed_wake_a", "mixed_wake_b", "scoped_graph_parent", "account_flags_probe", "probe", "handler_probe", "lifecycle_queue_probe", "lifecycle_queue_handler", "required_env_probe", "tool_env_probe", "snapshot_probe", "transfer_parent", "perspectives_probe", "focused_history_probe", "immediate_object_probe", "scoped_bootstrap_parent", "tool_order_probe", "root_extension_probe", "subprompt_probe", "handoff_only", "handoff_wrong_surface", "handoff_reverse", "handoff_nested", "tool_choice_closed", "tool_choice_mandatory", "tool_choice_parent"], packedAt: 0 },
+  agents: { mixed_wake_a: async () => mixedWakeA, mixed_wake_b: async () => mixedWakeB, scoped_graph_parent: async () => scopedGraphParent, scoped_graph_child: async () => scopedGraphChild, scoped_graph_peer: async () => scopedGraphPeer, account_flags_probe: async () => accountFlagsAgent, account_flags_child: async () => accountFlagsChild, tool_env_probe: async () => toolEnvAgent, required_env_probe: async () => requiredEnvAgent, lifecycle_queue_handler: async () => lifecycleQueueHandlerAgent, lifecycle_queue_probe: async () => lifecycleQueueAgent, tool_choice_closed: async () => choiceNoneAgent, tool_choice_mandatory: async () => choiceRequiredAgent, tool_choice_parent: async () => choiceParentAgent,
     handoff_nested: async () => handoffNested, handoff_only: async () => handoffOnly, handoff_wrong_surface: async () => handoffWrongSurface,
     handoff_reverse: async () => handoffReverse,
     subprompt_probe: async () => subpromptAgent, probe: async () => agent, handler_probe: async () => handlerAgent, child_probe: async () => childAgent,
@@ -380,7 +409,7 @@ export const fixturePack: PackedModule = {
     focused_history_probe: async () => focusedAgent, tool_order_probe: async () => toolOrderAgent, root_extension_probe: async () => rootExtensionAgent,
     immediate_object_probe: async () => immediateParent, immediate_child_probe: async () => immediateChild,
     scoped_bootstrap_parent: async () => scopedParent, scoped_bootstrap_child: async () => scopedChild },
-  prompts: { scoped_graph_root: async () => scopedGraphRoot, scoped_graph_nested: async () => scopedGraphNested, account_flags_prompt: async () => accountFlagsPrompt, account_flags_nested: async () => accountFlagsNested, nested_instance_tool_prompt: async () => nestedInstanceToolPrompt, nested_user_env_probe: async () => nestedUserEnvProbe, nested_secret_echo: async () => nestedSecretEcho, missing_prompt_env: async () => missingPromptEnv, scoped_prompt_env: async () => scopedPromptEnv, nested_env_prompt: async () => nestedToolEnvPrompt, tool_env_prompt: async () => toolEnvPrompt, required_env_prompt: async () => requiredEnvPrompt, lifecycle_queue_prompt: async () => lifecycleQueuePrompt, tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
+  prompts: { mixed_wake_prompt: async () => mixedWakePrompt, scoped_graph_root: async () => scopedGraphRoot, scoped_graph_nested: async () => scopedGraphNested, account_flags_prompt: async () => accountFlagsPrompt, account_flags_nested: async () => accountFlagsNested, nested_instance_tool_prompt: async () => nestedInstanceToolPrompt, nested_user_env_probe: async () => nestedUserEnvProbe, nested_secret_echo: async () => nestedSecretEcho, missing_prompt_env: async () => missingPromptEnv, scoped_prompt_env: async () => scopedPromptEnv, nested_env_prompt: async () => nestedToolEnvPrompt, tool_env_prompt: async () => toolEnvPrompt, required_env_prompt: async () => requiredEnvPrompt, lifecycle_queue_prompt: async () => lifecycleQueuePrompt, tool_choice_none: async () => choiceNone, tool_choice_required: async () => choiceRequired, tool_choice_router: async () => choiceRouter,
     handoff_nested_root: async () => handoffNestedRoot, handoff_nested_relay: async () => handoffNestedRelay,
     handoff_nested_leaf: async () => handoffNestedLeaf, handoff_fixture_prompt: async () => handoffFixturePrompt, handoff_reverse_prompt: async () => handoffReversePrompt, subprompt_parent: async () => subpromptParent, subprompt_relay: async () => subpromptRelay,
     subprompt_vision: async () => subpromptVision, subprompt_text: async () => subpromptText, subprompt_stripped: async () => subpromptStripped,
@@ -390,7 +419,7 @@ export const fixturePack: PackedModule = {
     nested_reasoning_keep: async () => nestedReasoningKeep, nested_reasoning_omit: async () => nestedReasoningOmit, perspective_a: async () => perspectiveA, perspective_b: async () => perspectiveB, perspective_focused: async () => perspectiveFocused,
     immediate_parent_prompt: async () => immediateParentPrompt, immediate_child_prompt: async () => immediateChildPrompt,
     scoped_bootstrap_parent_prompt: async () => scopedParentPrompt, scoped_bootstrap_child_prompt: async () => scopedChildPrompt },
-  models: { scoped_graph_model: async () => scopedGraphModel, account_flags_model: async () => accountFlagsModel, tool_env_model: async () => toolEnvModel, required_env_model: async () => requiredEnvModel, lifecycle_queue_model: async () => lifecycleQueueModel, tool_choice_model: async () => choiceModel, tool_choice_fallback: async () => choiceFallback, handoff_fixture_model: async () => handoffFixtureModel, subprompt_router_model: async () => subpromptRouterModel,
+  models: { mixed_wake_model: async () => mixedWakeModel, scoped_graph_model: async () => scopedGraphModel, account_flags_model: async () => accountFlagsModel, tool_env_model: async () => toolEnvModel, required_env_model: async () => requiredEnvModel, lifecycle_queue_model: async () => lifecycleQueueModel, tool_choice_model: async () => choiceModel, tool_choice_fallback: async () => choiceFallback, handoff_fixture_model: async () => handoffFixtureModel, subprompt_router_model: async () => subpromptRouterModel,
     subprompt_vision_model: async () => subpromptVisionModel, subprompt_text_model: async () => subpromptTextModel, scripted: async () => model, transfer_model: async () => transferModel, snapshot_model: async () => snapshotModel,
     tool_order_model: async () => toolOrderModel, tool_order_fallback: async () => toolOrderFallback, perspectives_model: async () => perspectivesModel, immediate_model: async () => immediateModel,
     scoped_bootstrap_model: async () => scopedModel },
@@ -409,7 +438,7 @@ export const fixturePack: PackedModule = {
     nested_history_system: async () => nestedHistorySystem, nested_history_filter: async () => nestedHistoryFilter,
     nested_history_prefilter: async () => nestedHistoryPrefilter, nested_trace_create: async () => nestedTraceCreate, nested_trace_created: async () => nestedTraceCreated },
   handlers: { lifecycle_queue_handler: async () => lifecycleQueueHandler, mirror: async () => mirror, transfer_sender: async () => transferSender },
-  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect, serialized_effect: async () => serializedEffect },
+  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect, serialized_effect: async () => serializedEffect, mixed_wake_effect: async () => mixedWakeEffect },
   threadEndpoints: {
     "test/scoped-graph.get": async () => scopedGraphInspect,
     "test/scoped-graph.post": async () => scopedGraphSet,
@@ -454,6 +483,11 @@ export const fixturePack: PackedModule = {
     }),
     "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/mixed-wake.post": async () => defineThreadEndpoint(async (req, state) => {
+      const args = z.object({ humanRole: z.enum(["user", "assistant"]), park: z.boolean() }).parse(await req.json());
+      const effectId = await state.scheduleEffect("mixed_wake_effect", args, 300);
+      return Response.json({ effectId });
+    }),
     "test/serialized-effect.post": async () => defineThreadEndpoint(async (req, state) => {
       const { park } = await req.json() as { park: boolean };
       const effectId = await state.scheduleEffect("serialized_effect", { park }, 300);

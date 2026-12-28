@@ -72,6 +72,7 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
         const remaining = this.messages.filter(message => !removed.has(message.id));
         this.store.saveMessageDeletion(this.data.id, remaining, removed);
         this.messages = remaining;`);
+      source = replace(source, "async drainQueue() {", "async drainQueue(activeSide) {");
       // A retry after persisting a queued message has the same message ID.
       // Never clear messages before their durable writes have completed.
       source = replace(source, `        this.store.saveQueue(this.data.id, []);
@@ -99,8 +100,9 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
                 }, entry.id);
             }
         }
-        // Preserve the wake until a handler for this input owns a durable
-        // claim. A prompt or human side still consumes its queue normally.
+        // A handler consumes its wake at the durable claim. A prompt or
+        // human side may consume only its own wake, not a pending turn for
+        // the opposite side. All messages are materialized first in order.
         const persisted = new Map(this.messages.map(message => [message.id, message]));
         const drained = new Set(queue.filter(entry => {
             if (entry.kind !== 'message') return true;
@@ -111,7 +113,7 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
             const origin = recorded === 'a' || recorded === 'b' ? recorded : message.role === 'assistant' ? 'a' : 'b';
             const target = origin === 'a' ? 'b' : 'a';
             const config = target === 'a' ? this.agent.sideA : this.agent.sideB;
-            return entry.side !== target || !config?.handler;
+            return entry.side !== target || (entry.side === activeSide && !config?.handler);
         }).map(entry => entry.id));
         if (drained.size)
             this.store.saveQueue(this.data.id, this.store.loadQueue(this.data.id).filter(entry => !drained.has(entry.id)));
@@ -461,6 +463,8 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     }
     source = stopPatch(part, streamPatch(part, namespacePatch(part, source, replace), replace), replace);
     if (part === "runtime") {
+      source = replace(source, "const tools = await this.thread.drainQueue();",
+        "const tools = await this.thread.drainQueue(this.currentSide);");
       // For a focused prompt, establish the previous-turn cutoff once. If
       // recomputed after every provider call, a fresh tool-call message moves
       // the cutoff and its matching result is then discarded as an orphan.
@@ -621,6 +625,8 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");
+  if (part === "thread") declaration = replace(declaration, "drainQueue(): Promise<QueueEntry[]>;",
+    "drainQueue(activeSide: 'a' | 'b'): Promise<QueueEntry[]>;");
   if (part === "contract") declaration = replace(declaration, "export type RuntimeEvent = ",
     "export type RuntimeEvent = { type: 'handler_failed'; threadId: string; messageId: string; handler: string } | ");
   if (part === "store") {

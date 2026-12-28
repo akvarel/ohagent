@@ -672,6 +672,58 @@ test("a Durable Object alarm fires a scheduled effect in an idle thread", async 
   await waitFor(id, hasText("effect-fired"));
 });
 
+test("mixed-side effect wakes reach the intended prompt after an earlier human wake", { timeout: 25000 }, async () => {
+  for (const [agent, humanRole, park] of [["mixed_wake_a", "assistant", false], ["mixed_wake_b", "user", true]]) {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const id = await make(agent);
+    const name = JSON.stringify([id.tenant, id.tree]);
+    const read = async kind => {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const rows = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+      return rows.length ? JSON.parse(rows[0].payload) : null;
+    };
+    const accepted = await endpoint(id, "/test/mixed-wake", { token: "fixture-owner", method: "POST", data: { humanRole, park } });
+    assert.equal(accepted.status, 200);
+    let marker;
+    const until = Date.now() + 3500;
+    do {
+      marker = (await read("kv"))?.["mixed-wake-accepted"];
+      if (marker) break;
+      await sleep(20);
+    } while (Date.now() < until);
+    assert(marker);
+    let pending;
+    if (park) {
+      pending = await read("queue");
+      assert.deepEqual(pending.map(q => q.content), ["mixed-human", "mixed-model-first", "mixed-model-second"]);
+      assert.equal(pending[0].id, marker);
+      assert.deepEqual(pending.map(q => q.side), ["a", "b", "b"]);
+      await mf.dispose();
+      mf = await start(dir, false, false, true);
+    }
+    const result = await waitFor(id, s => s.status.state === "idle" && hasText('"fixture":"mixed-wake"')(s),
+      { timeout: 6500, interval: 80 });
+    const trace = result.messages.filter(m => m.content?.startsWith('{"fixture":"mixed-wake"'));
+    assert.equal(trace.length, 1, "two same-side inputs share one prompt turn");
+    assert.deepEqual(JSON.parse(trace[0].content), { fixture: "mixed-wake", calls: 1,
+      history: [{ role: "assistant", content: "mixed-human" }, { role: "user", content: "mixed-model-first" },
+        { role: "user", content: "mixed-model-second" }] });
+    const input = result.messages.filter(m => m.content?.startsWith("mixed-"));
+    assert.deepEqual(input.map(m => m.content), ["mixed-human", "mixed-model-first", "mixed-model-second"]);
+    assert.equal(input[0].id, marker);
+    if (pending) assert.deepEqual(input.map(m => m.id), pending.map(q => q.id));
+    assert.equal(input[2].silent, true);
+    assert.deepEqual(await read("queue"), []);
+    assert.deepEqual((await read("effect_receipts")).map(r => [r.id, r.outcome]),
+      [[accepted.body.effectId, park ? "interrupted" : "completed"]]);
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    assert.equal((await read("kv"))["mixed-wake-calls"], 1);
+    assert.deepEqual(await read("queue"), []);
+  }
+});
+
 test("a scheduled effect fences same-thread turns and preserves injected and queued wakes", { timeout: 25000 }, async () => {
   for (const park of [false, true]) {
     await mf.dispose();
@@ -4239,7 +4291,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
     "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "@ohagent/standardagent-portability-fixture/portable_probe", "local_probe", "ohagent-standard-fixture/account_flags_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
-    "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/lifecycle_queue_handler", "ohagent-standard-fixture/lifecycle_queue_probe", "ohagent-standard-fixture/perspectives_probe",
+    "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/lifecycle_queue_handler", "ohagent-standard-fixture/lifecycle_queue_probe", "ohagent-standard-fixture/mixed_wake_a", "ohagent-standard-fixture/mixed_wake_b", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/required_env_probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/scoped_graph_parent", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
     "ohagent-standard-fixture/tool_choice_parent",
@@ -4251,7 +4303,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal(catalog.body.agents.find(a => a.id === "@fixtures/secondary/probe").primary, false);
   assert.deepEqual((await managed("/agents?primary=true")).body.agents.map(a => a.id).sort(),
     ["ohagent-standard-fixture/focused_history_probe", "ohagent-standard-fixture/handler_probe",
-      "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
+      "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/mixed_wake_a", "ohagent-standard-fixture/mixed_wake_b", "ohagent-standard-fixture/perspectives_probe", "ohagent-standard-fixture/probe",
       "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
       "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent"]);
   assert.equal((await managed("/threads", "fixture-owner", "POST", { agent_id: "ohagent-standard-fixture/child_probe" })).status, 404);
