@@ -4083,7 +4083,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
   assert.equal(catalog.status, 200);
   assert.equal((await managed("/agents", "invalid")).status, 401);
   assert.deepEqual(catalog.body.agents.map(a => a.id).sort(), [
-    "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "@ohagent/standardagent-portability-fixture/portable_probe", "local_probe", "ohagent-standard-fixture/focused_history_probe",
+    "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "@ohagent/standardagent-portability-fixture/portable_probe", "local_probe", "ohagent-standard-fixture/account_flags_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/lifecycle_queue_handler", "ohagent-standard-fixture/lifecycle_queue_probe", "ohagent-standard-fixture/perspectives_probe",
     "ohagent-standard-fixture/probe", "ohagent-standard-fixture/required_env_probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
@@ -4140,6 +4140,57 @@ test("client thread creation stays idle, tags and owner persist, and access foll
     await sleep(12);
   } while (Date.now() < until);
   assert(messages.some(m => m.content === "handler:managed message"));
+});
+
+test("account relationship flags gate immediate, hook and model/code lifecycle paths", async () => {
+  async function makeFlags(token, env = {}) {
+    const made = await managed("/threads", token, "POST", { agent_id: "ohagent-standard-fixture/account_flags_probe", env });
+    assert.equal(made.status, 200, JSON.stringify(made));
+    return "/threads/" + made.body.threadId;
+  }
+  const owner = await makeFlags("fixture-owner"), visitor = await makeFlags("fixture-visitor");
+  const shadow = await makeFlags("fixture-owner", { FIXTURE_FLAG_ACCOUNT: "", FIXTURE_FLAG_AGENT: "false" });
+  async function inspect(path, token = "fixture-owner") {
+    const result = await managed(path + "/test/account-flags", token);
+    assert.equal(result.status, 200, JSON.stringify(result)); return result.body;
+  }
+  const enabled = ["account_immediate", "account_visible", "account_hidden", "agent_enabled"];
+  const before = await inspect(owner);
+  assert.deepEqual(before.creationHooks, enabled);
+  assert.deepEqual(before.children.map(c => c.relationship), ["account_immediate"]);
+  assert.deepEqual((await inspect(visitor, "fixture-visitor")).creationHooks, ["agent_enabled"]);
+  assert.deepEqual((await inspect(shadow)).children, []);
+  assert.equal((await inspect(shadow)).creationHooks, null);
+  await mf.dispose(); mf = await start(dir);
+  assert.deepEqual(await inspect(owner), before);
+  async function turnFlags(path, content, token = "fixture-owner") {
+    assert.equal((await managed(path + "/messages", token, "POST", { role: "user", content })).status, 202);
+    const until = Date.now() + 4000; let rows, final;
+    do {
+      rows = (await managed(path + "/messages?depth=1", token)).body.messages;
+      final = rows.find(m => (m.depth ?? 0) === 0 && m.role === "assistant" && m.content?.startsWith('{"hooks":'));
+      if (final) break;
+      await sleep(20);
+    } while (Date.now() < until);
+    assert(final, JSON.stringify(rows));
+    return { final: JSON.parse(final.content), rows };
+  }
+  const hiddenAndVisible = { hooks: [...enabled, "prompt_enabled"], visible: ["account_immediate", "account_visible", "agent_enabled", "prompt_enabled"] };
+  const result = await turnFlags(owner, "flip account flags");
+  assert.deepEqual((await inspect(owner)).beforeFlip, hiddenAndVisible);
+  const nested = result.rows.find(m => m.role === "tool" && m.tool_call_id === "account-nested");
+  assert.deepEqual(JSON.parse(nested.content), { hooks: enabled, visible: [] });
+  assert.equal(result.rows.find(m => m.tool_call_id === "account-flip").content, "direct:success");
+  assert.equal(result.rows.find(m => m.tool_call_id === "account-stale").tool_status, "error");
+  const queueClaim = (await inspect(owner)).queuedClaims.find(c => c.arguments.name === "queued rejected");
+  assert(queueClaim);
+  assert.equal(result.rows.find(m => m.tool_call_id === queueClaim.id).tool_status, "error");
+  assert.deepEqual(result.final, { hooks: ["agent_enabled", "prompt_enabled"], visible: ["agent_enabled", "prompt_enabled"] });
+  assert.deepEqual((await inspect(owner)).children.map(c => c.relationship), ["account_immediate", "account_hidden"]);
+  assert.deepEqual((await turnFlags(visitor, "inspect flags", "fixture-visitor")).final,
+    { hooks: ["agent_enabled", "prompt_enabled"], visible: ["agent_enabled", "prompt_enabled"] });
+  assert.deepEqual((await turnFlags(shadow, "inspect flags")).final,
+    { hooks: ["prompt_enabled"], visible: ["prompt_enabled"] });
 });
 
 test("managed thread account environment resolves by stored owner and tenant, not caller", async () => {
@@ -4401,6 +4452,32 @@ async function scopedBootstrapTurn(id, content) {
   }
   assert.fail("scoped bootstrap fixture did not finish");
 }
+
+test("deferred scoped creation revalidates account eligibility and required hooks after restart", async () => {
+  const roots = await Promise.all([scopedBootstrapParent(), scopedBootstrapParent(), scopedBootstrapParent()]);
+  const requests = [];
+  for (const root of roots) {
+    const result = await scopedBootstrapTurn(root, "account-scope");
+    assert.equal(result.metadata.error_code, "subagent_env_required");
+    requests.push("/threads/" + root + "/variables/" + result.metadata.error_data.requestId);
+  }
+  assert.equal((await managed("/threads/" + roots[1] + "/test/account-flags", "fixture-owner", "POST")).status, 200);
+  assert.equal((await managed("/threads/" + roots[2] + "/test/account-flags?enable-hook=1", "fixture-owner", "POST")).status, 200);
+  await mf.dispose(); mf = await start(dir);
+  const values = { FIXTURE_SCOPED_A: "fixture-flag-a", FIXTURE_SCOPED_Z: "fixture-flag-z" };
+  const accepted = await managed(requests[0], "fixture-owner", "POST", { values });
+  assert.equal(accepted.status, 202, JSON.stringify(accepted));
+  const child = accepted.body.childThreadId;
+  assert.equal((await managed("/threads/" + child)).body.thread.parent, roots[0]);
+  for (let index = 1; index < roots.length; index++) {
+    const rejected = await managed(requests[index], "fixture-owner", "POST", { values });
+    assert.equal(rejected.status, 409);
+    assert.equal(rejected.body.error.code, "variable_request_changed");
+    assert.deepEqual((await managed("/threads/" + roots[index] + "/test/account-flags")).body.children, []);
+  }
+  // Existing fixture tests expect an empty scoped-child catalog at their start.
+  for (const root of roots) assert.equal((await managed("/threads/" + root, "fixture-owner", "DELETE")).status, 200);
+});
 
 test("missing required scoped child variables return an authorized names-only request after restart", async () => {
   const root = await scopedBootstrapParent();

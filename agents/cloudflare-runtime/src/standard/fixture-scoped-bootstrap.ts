@@ -22,6 +22,9 @@ export const scopedAttachmentFixture = defineThreadEndpoint(async (req, state) =
 
 export const scopedParent = defineAgent({ name: "scoped_bootstrap_parent", description: "Synthetic scoped bootstrap caller",
   sideA: { prompt: "scoped_bootstrap_parent_prompt", stopOnResponse: true, subagents: [
+    { agent: "scoped_bootstrap_child", as: "account_scoped_worker", optional: "FIXTURE_FLAG_ACCOUNT",
+      scopedEnv: ["FIXTURE_SCOPED_Z", "FIXTURE_SCOPED_A"], parentCommunication: "explicit", initUserMessageProperty: "task" },
+    { agent: "account_flags_child", as: "deferred_hook", optional: "FIXTURE_FLAG_DEFERRED_HOOK", hidden: true, parentCommunication: "explicit" },
     { agent: "scoped_bootstrap_child", as: "worker", scopedEnv: ["FIXTURE_SCOPED_Z", "FIXTURE_SCOPED_A"],
       parentCommunication: "explicit", initUserMessageProperty: "task" },
     { agent: "scoped_bootstrap_child", as: "file_worker", scopedEnv: ["FIXTURE_SCOPED_Z", "FIXTURE_SCOPED_A"],
@@ -66,7 +69,7 @@ export const scopedModel = defineModel({ name: "scoped_bootstrap_model", model: 
         const args = { ...(named && display !== undefined && { display }), ...(input !== "files-only" && { task }), ...(withFiles && { files: selected }) };
         return { finishReason: "tool_calls", usage, content: null, toolCalls: [{
           id: "fixture-create-scoped", name: "subagent_create", arguments: {
-            agent: input === "blocking" ? "waiting_worker" : named ? "named_worker" : withFiles ? "file_worker" : "worker",
+            agent: input === "account-scope" ? "account_scoped_worker" : input === "blocking" ? "waiting_worker" : named ? "named_worker" : withFiles ? "file_worker" : "worker",
             name: input === "named-missing-name" ? "   " : "Fixture scoped worker", arguments: input === "missing-arguments" ? {} : args },
         }] };
       }
