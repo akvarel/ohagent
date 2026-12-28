@@ -16,6 +16,7 @@ const privateProbe = defineAgent({ name: "private_probe", description: "Internal
   sideA: { prompt: "probe_prompt", maxSteps: 3, stopOnResponse: true }, sideB: { human: true } });
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Foreign prompt with same local name",
   prompt: "SECOND package system", model: "scripted", includeChat: true, tools: ["record"],
+  variables: [{ name: "FIXTURE_GRAPH_FOREIGN", type: "secret", description: "Synthetic foreign scoped variable", required: false, scoped: true }],
   hooks: ["queued_prompt_trace_before", "queued_prompt_trace_after"],
   requiredSchema: z.object({ task: z.string().optional(), question: z.string().trim().min(1).optional(),
     paths: z.union([z.string(), z.array(z.string())]).optional() }) });

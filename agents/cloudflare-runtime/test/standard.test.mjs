@@ -4087,7 +4087,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "@ohagent/standardagent-portability-fixture/portable_probe", "local_probe", "ohagent-standard-fixture/account_flags_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/lifecycle_queue_handler", "ohagent-standard-fixture/lifecycle_queue_probe", "ohagent-standard-fixture/perspectives_probe",
-    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/required_env_probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/snapshot_probe",
+    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/required_env_probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/scoped_graph_parent", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
     "ohagent-standard-fixture/tool_choice_parent",
     "ohagent-standard-fixture/tool_env_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",
@@ -4453,6 +4453,66 @@ async function scopedBootstrapTurn(id, content) {
   }
   assert.fail("scoped bootstrap fixture did not finish");
 }
+
+test("transitive scoped graph blocks inherited thread values but permits downward flow from the defining child", async () => {
+  const names = ["FIXTURE_GRAPH_NESTED", "FIXTURE_GRAPH_LEAF", "FIXTURE_GRAPH_FOREIGN", "FIXTURE_GRAPH_UNRELATED"];
+  const values = (prefix, scoped = false) => Object.fromEntries(names.map((name, i) => [name, scoped && i < 3 ? null : prefix + name]));
+  const made = await managed("/threads", "fixture-owner", "POST", {
+    agent_id: "ohagent-standard-fixture/scoped_graph_parent", env: values("parent-initial-"),
+  });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  const root = made.body.threadId;
+  async function inspect(id) {
+    const r = await managed("/threads/" + id + "/test/scoped-graph");
+    assert.equal(r.status, 200, JSON.stringify(r)); return r.body;
+  }
+  async function set(id, prefix) {
+    assert.equal((await managed("/threads/" + id + "/test/scoped-graph", "fixture-owner", "POST", { prefix })).status, 200);
+  }
+  const created = await inspect(root);
+  const graph = created.children.find(c => c.relationship === "graph").id;
+  const peer = created.children.find(c => c.relationship === "peer").id;
+  const descendant = (await inspect(graph)).children.find(c => c.relationship === "descendant").id;
+  assert.deepEqual((await inspect(graph)).values, values("parent-initial-", true));
+  assert.deepEqual((await inspect(peer)).values, values("parent-initial-"));
+  assert.deepEqual((await inspect(descendant)).values, values("parent-initial-", true));
+  async function runGraph(expectPresent) {
+    const path = "/threads/" + graph + "/messages";
+    assert.equal((await managed(path, "fixture-owner", "POST", { role: "user", content: "check graph scope" })).status, 202);
+    let rows;
+    for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+      rows = (await managed(path)).body.messages;
+      if (rows.filter(m => m.content === "scope-graph-done").length === (expectPresent ? 2 : 1)) break;
+    }
+    const result = rows.filter(m => m.name === "scoped_graph_nested" && m.role === "tool").at(-1);
+    assert.deepEqual(JSON.parse(result.content), { nested: expectPresent, leaf: expectPresent });
+  }
+  await runGraph(false);
+  await set(root, "parent-next-");
+  assert.deepEqual((await inspect(graph)).values, values("parent-next-", true));
+  assert.deepEqual((await inspect(peer)).values, values("parent-next-"));
+  await set(graph, "child-own-");
+  assert.deepEqual((await inspect(graph)).values, values("child-own-"));
+  assert.deepEqual((await inspect(descendant)).values, values("child-own-"));
+  await set(root, "parent-final-");
+  const childFinal = { ...values("child-own-"), FIXTURE_GRAPH_UNRELATED: "parent-final-FIXTURE_GRAPH_UNRELATED" };
+  assert.deepEqual((await inspect(graph)).values, childFinal);
+  assert.deepEqual((await inspect(descendant)).values, childFinal);
+  assert.deepEqual((await inspect(peer)).values, values("parent-final-"));
+  await mf.dispose(); mf = await start(dir);
+  assert.deepEqual((await inspect(graph)).values, childFinal);
+  assert.deepEqual((await inspect(descendant)).values, childFinal);
+  await runGraph(true);
+  assert.equal((await managed("/threads/" + graph + "/messages", "fixture-owner", "POST", { role: "user", content: "spawn late descendant" })).status, 202);
+  let late;
+  for (let until = Date.now() + 4000; Date.now() < until; await sleep(12)) {
+    late = (await inspect(graph)).children.find(c => c.relationship === "late_descendant");
+    if (late) break;
+  }
+  assert(late);
+  assert.deepEqual((await inspect(late.id)).values, childFinal);
+  assert.equal((await managed("/threads/" + root, "fixture-owner", "DELETE")).status, 200);
+});
 
 test("explicit scoped grants copy resolved account and definition values while ungranted scoped inputs stay account-local", async () => {
   const reopen = async version => { await mf.dispose(); mf = await start(dir, false, false, false, false, false, version); };
