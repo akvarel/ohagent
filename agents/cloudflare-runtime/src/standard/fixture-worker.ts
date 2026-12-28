@@ -91,8 +91,9 @@ const host = standardHost(new Map([
       if ((env as { FIXTURE_SHORT_WATCHDOG?: string }).FIXTURE_SHORT_WATCHDOG === "yes") return 3000;
     },
     failFixtureDeletionAfterFence: req => req.headers.get("x-fixture-delete-failure") === "after-fence",
-    managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
+    managedTenant: caller => caller.id === "other-tenant" || caller.role === "fixture-other-owner" ? "tenant-2" : "tenant-1",
     managedAdmin: caller => caller.id === "admin",
+    skillMutationAllowed: (_env, scope) => scope.tenant === "tenant-1" && scope.userId === "owner",
     userEnvLookup(_env, { tenant, userId }, name) {
       const version = (_env as { FIXTURE_ACCOUNT_SCOPE_VERSION?: string }).FIXTURE_ACCOUNT_SCOPE_VERSION;
       if (version && version !== "off" && tenant === "tenant-1" && userId === "owner") {
@@ -118,6 +119,7 @@ const host = standardHost(new Map([
     },
     async authenticate(req) {
       const token = req.headers.get("authorization");
+      if (token === "Bearer fixture-owner-other") return { id: "owner", username: "owner", role: "fixture-other-owner" };
       const identities = new Map([
         ["Bearer fixture-owner", "owner"], ["Bearer fixture-visitor", "visitor"],
         ["Bearer fixture-admin", "admin"], ["Bearer fixture-other", "other-tenant"],

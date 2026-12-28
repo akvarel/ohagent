@@ -20,6 +20,7 @@
     "@t-works/standardagents-runtime": "0.2.5",
     "quickjs-emscripten-core": "0.32.0",
     "sucrase": "3.35.0",
+    "yaml": "2.8.2",
     "zod": "4.6.7"
   },
   "devDependencies": {

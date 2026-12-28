@@ -53,6 +53,8 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
   } else {
     let source = await readFile(join(dist, name), "utf8");
     if (part === "thread") {
+      source = replace(source, "throw new Error('state.skills is not implemented by this runtime');",
+        "return this.runtime.skillsFor(this.threadId);");
       source = 'import { publicAgentId } from "../registry.ts";\nimport { messageDeletionIds } from "../message-lineage.ts";\n' + source;
       source = replace(source, "return this.data.agent_id;", "return publicAgentId(this.data.agent_id);");
       source = replace(source, 'import { ThreadFiles } from "./files.js";\n', "");

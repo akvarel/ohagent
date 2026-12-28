@@ -4284,6 +4284,94 @@ test("discovered global definitions and packed routes run with isolated lookup i
   assert.deepEqual((await managed("/threads/" + thread + "/local-scope")).body, { own: "local-record", foreign: "error" });
 });
 
+test("Agent Skills private library is durable across the owner's packages and scoped to the principal", async () => {
+  const create = async (agent, token = "fixture-owner") => {
+    const r = await managed("/threads", token, "POST", { agent_id: agent });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    return "/threads/" + r.body.threadId + "/test/skills";
+  };
+  const path = await create("ohagent-standard-fixture/handler_probe");
+  const second = await create("@fixtures/secondary/probe");
+  const visitor = await create("ohagent-standard-fixture/handler_probe", "fixture-visitor");
+  const foreign = await create("ohagent-standard-fixture/handler_probe", "fixture-other");
+  const sameIdOtherTenant = await create("ohagent-standard-fixture/handler_probe", "fixture-owner-other");
+  const skill = (description, body = "Body only on demand") => [
+    { path: "SKILL.md", content: "---\nname: invoice-check\ndescription: " + description + "\nversion: '1.2'\n---\n" + body },
+    { path: "scripts/check.js", content: "return 42;" },
+  ];
+  const call = (p, op, extra = {}, token = "fixture-owner") => managed(p, token, "POST", { op, ...extra });
+  assert.deepEqual(await call(path, "list"), { status: 200, body: [] });
+  const files = skill(">\n  Check a supplier invoice\n  against the source totals.");
+  const installed = await call(path, "install", { files, name: "untrusted-name" });
+  assert.equal(installed.status, 200, JSON.stringify(installed));
+  assert.equal(installed.body.name, "invoice-check");
+  assert.equal(installed.body.description.trim(), "Check a supplier invoice against the source totals.");
+  assert.equal(installed.body.version, "1.2");
+  assert.equal(installed.body.enabled, true);
+  assert.deepEqual(installed.body.files, ["SKILL.md", "scripts/check.js"]);
+  assert(!JSON.stringify(installed.body).includes("Body only on demand"));
+  assert.deepEqual((await call(second, "list")).body, [installed.body]);
+  assert.deepEqual((await call(second, "get", { name: "invoice-check" })).body,
+    { metadata: installed.body, skillMd: files[0].content });
+  assert.deepEqual(await call(second, "read", { name: "invoice-check", path: "scripts/check.js" }),
+    { status: 200, body: "return 42;" });
+  assert.deepEqual(await call(second, "read", { name: "invoice-check", path: "missing.txt" }), { status: 200, body: null });
+  assert.equal((await call(second, "read", { name: "invoice-check", path: "../SKILL.md" })).status, 422);
+  assert.deepEqual(await call(visitor, "list", {}, "fixture-visitor"), { status: 200, body: [] });
+  assert.deepEqual(await call(foreign, "list", {}, "fixture-other"), { status: 200, body: [] });
+  assert.deepEqual(await call(sameIdOtherTenant, "list", {}, "fixture-owner-other"), { status: 200, body: [] });
+  assert.equal((await call(sameIdOtherTenant, "install", { files }, "fixture-owner-other")).status, 422);
+  const anonymous = await make("handler_probe");
+  const anonymousList = await endpoint(anonymous, "/test/skills", { token: "fixture-owner", method: "POST", data: { op: "list" } });
+  assert.deepEqual(anonymousList, { status: 200, body: [] });
+  assert.equal((await endpoint(anonymous, "/test/skills", { token: "fixture-owner", method: "POST",
+    data: { op: "install", files } })).status, 422);
+  const messageRoute = path.replace("/test/skills", "/messages");
+  assert.equal((await managed(messageRoute, "fixture-owner", "POST", { role: "user", content: "fixture-skill-list" })).status, 202);
+  let messages;
+  const deadline = Date.now() + 3000;
+  do {
+    messages = (await managed(messageRoute)).body.messages;
+    if (messages?.some(m => m.content === 'fixture-skill-list:["invoice-check"]')) break;
+    await sleep(20);
+  } while (Date.now() < deadline);
+  assert(messages?.some(m => m.content === 'fixture-skill-list:["invoice-check"]'), "the actual handler sees its owner's enabled skill");
+  assert.equal((await call(path, "get", { name: "invoice-check" }, "fixture-admin")).status, 422);
+  assert.equal((await call(visitor, "install", { files }, "fixture-visitor")).status, 422);
+  assert.equal((await call(path, "install", { files: [{ path: "SKILL.md", content: "---\nname: Bad_Name\ndescription: x\n---" }] })).status, 422);
+  for (const badPath of ["../escape", "/absolute", "scripts/../escape", "scripts\\evil", "SKILL.md"])
+    assert.equal((await call(path, "install", { files: [...files, { path: badPath, content: "bad" }] })).status, 422);
+  assert.equal((await call(path, "install", { files: [{ path: "SKILL.md", content: "---\nname: invoice-check\nname: other\ndescription: x\n---" }] })).status, 422);
+  for (const header of ["name: invoice-check\ndescription: ''", "name: invoice-check\ndescription: " + "x".repeat(1025),
+    "name: invoice--check\ndescription: x", "name: " + "a".repeat(65) + "\ndescription: x",
+    "name: invoice-check\ndescription: &d test\nmetadata: *d"]) {
+    assert.equal((await call(path, "install", { files: [{ path: "SKILL.md", content: "---\n" + header + "\n---" }] })).status, 422);
+  }
+  assert.deepEqual((await call(second, "list")).body, [installed.body], "invalid replacements do not mutate the installed revision");
+  assert.deepEqual(await call(second, "enable", { name: "invoice-check", enabled: false }), { status: 200, body: true });
+  assert.deepEqual((await call(path, "list")).body, []);
+  const disabled = (await call(path, "list", { includeDisabled: true })).body[0];
+  assert.equal(disabled.enabled, false);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual((await call(second, "list", { includeDisabled: true })).body, [disabled]);
+  const replacement = await call(second, "install", { files: skill("Updated description", "new body") });
+  assert.equal(replacement.status, 200);
+  assert.equal(replacement.body.enabled, false, "replacement does not silently re-enable a disabled skill");
+  assert.equal((await call(path, "get", { name: "invoice-check" })).body.skillMd.endsWith("new body"), true);
+  assert.deepEqual(await call(path, "enable", { name: "invoice-check", enabled: true }), { status: 200, body: true });
+  assert.equal((await call(path, "list")).body[0].description, "Updated description");
+  assert.equal((await managed(path.replace("/test/skills", ""), "fixture-owner", "DELETE")).status, 200);
+  assert.equal((await call(second, "list")).body[0].description, "Updated description", "thread deletion does not delete the principal library");
+  assert.deepEqual(await call(second, "remove", { name: "invoice-check" }), { status: 200, body: true });
+  assert.deepEqual(await call(second, "remove", { name: "invoice-check" }), { status: 200, body: false });
+  assert.deepEqual(await call(second, "get", { name: "invoice-check" }), { status: 200, body: null });
+  // Shared fixture persistence is used by later catalog/owner pagination tests.
+  for (const [created, token] of [[second, "fixture-owner"], [visitor, "fixture-visitor"],
+    [foreign, "fixture-other"], [sameIdOtherTenant, "fixture-owner-other"]])
+    assert.equal((await managed(created.replace("/test/skills", ""), token, "DELETE")).status, 200);
+});
+
 test("client agent catalog lists entry agents, reports backing and applies the primary filter", async () => {
   const catalog = await managed("/agents");
   assert.equal(catalog.status, 200);

@@ -12,6 +12,8 @@ import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
 import { GLOBAL_SCOPE, publicAgentId, registerCatalog } from "./registry";
 import type { LocalModule, PackedModule } from "./registry";
 import { SqliteThreadStore } from "./store";
+import { privateSkillShard, skillMutation, skillNamespace, SqliteSkillLibrary } from "./skills";
+import type { SkillMutation, SkillOperation, SkillScope } from "./skills";
 import { StreamTickets, publishMessage, publishRuntimeEvent, ticketPath, upgradeStream, wantsUpgrade } from "./client-stream";
 import { clientCreateThread, clientUpdateThread, describeAgent, readAgent, threadListEntry, threadPagination, threadSummary } from "./client-threads";
 import { clientMessageResponse, hasClientMessageRoute } from "./client-messages";
@@ -31,6 +33,9 @@ export interface StandardEndpointIngress {
   // the current HTTP caller, client-supplied variables, or request headers.
   // Return undefined for an unconfigured name; throw if authority fails.
   userEnvLookup?(env: StandardEnv, scope: { tenant: string; userId: string }, name: string): string | undefined;
+  // Private skill mutations are opt-in at the trusted application boundary.
+  skillMutationAllowed?(env: StandardEnv, scope: SkillScope & { threadId: string; agentId: string },
+    mutation: SkillMutation): boolean;
   pauseFixtureHandlerClaim?(message: Message, env: StandardEnv): Promise<void> | undefined;
   beforeFixtureMessageWrite?(messages: readonly Message[]): void;
   beforeFixtureModelSettlement?(message: Message): void;
@@ -140,10 +145,29 @@ class CloudRuntime extends Runtime {
   override isBusy(threadId: string) {
     return this.#effectFlows.has(threadId) || super.isBusy(threadId);
   }
+  #skillCaller = new AsyncLocalStorage<{ caller: string | null; access: boolean; active: boolean } | undefined>();
+  withSkillCaller<T>(auth: ThreadEndpointAuth, callback: () => Promise<T>): Promise<T> {
+    const scope = { caller: auth.caller?.id ?? null, access: auth.threadAccess, active: true };
+    return this.#skillCaller.run(scope, async () => {
+      try { return await callback(); } finally { scope.active = false; }
+    });
+  }
+  skillsFor(threadId: string) {
+    const captured = this.#skillCaller.getStore();
+    return skillNamespace(op => {
+      const current = this.#skillCaller.getStore();
+      // A retained namespace cannot outlive or switch the endpoint authorization.
+      if (captured && current && captured !== current) return Promise.reject(Error("Skill access denied"));
+      const caller = captured ?? current;
+      if (caller && (!caller.active || !caller.access)) return Promise.reject(Error("Skill access denied"));
+      return this.skillDispatch(threadId, op, caller ? caller.caller : undefined);
+    });
+  }
   #bootstrap = new Map<string, Promise<void>>();
   constructor(options: RuntimeOptions, private readonly catalog: Catalog,
     private readonly rootPackage: string, private readonly namespace: AsyncLocalStorage<string>,
-    private readonly accountEnv: (userId: string, name: string) => string | undefined) {
+    private readonly accountEnv: (userId: string, name: string) => string | undefined,
+    private readonly skillDispatch: (threadId: string, op: SkillOperation, caller?: string | null) => Promise<unknown>) {
     super(options);
     Object.defineProperty(this, "registry", {
       get: () => catalog.scope(namespace.getStore() ?? rootPackage),
@@ -207,7 +231,8 @@ class CloudRuntime extends Runtime {
     return handoffStatus;
   }
   override start(thread: Thread, side: "a" | "b" = "a") {
-    return this.#nestedPrompt.run(undefined, () => this.#toolInvocation.run(undefined, () => this.#startThread(thread, side)));
+    return this.#skillCaller.run(undefined, () =>
+      this.#nestedPrompt.run(undefined, () => this.#toolInvocation.run(undefined, () => this.#startThread(thread, side))));
   }
   #startThread(thread: Thread, side: "a" | "b") {
     // Effect code can enqueue input or inject a persisted message without
@@ -277,6 +302,44 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
     #runtime: CloudRuntime | undefined;
     #tickets: StreamTickets | undefined;
     #deleting = new Map<string, Promise<string[]>>();
+    #skillLibrary: SqliteSkillLibrary | undefined;
+
+    // This RPC is private to the Worker binding; no public route can name
+    // this dedicated shard or supply an owner to a thread skills call.
+    async privateSkillOperation(scope: SkillScope, operation: SkillOperation) {
+      if (this.ctx.id.name !== privateSkillShard(scope)) throw Error("Skill library scope conflict");
+      this.#skillLibrary ??= new SqliteSkillLibrary(this.ctx.storage);
+      return this.#skillLibrary.execute(operation);
+    }
+
+    async #dispatchSkill(threadId: string, operation: SkillOperation, caller?: string | null) {
+      const row = this.#store.load(threadId);
+      if (!row || row.terminated !== null || this.#store.deletionRoot(threadId)) throw Error("Skill scope unavailable");
+      const mutation = skillMutation(operation);
+      if (!row.user_id) {
+        if (mutation) throw Error("Skill mutation denied");
+        if (operation.op === "list") return [];
+        return null;
+      }
+      if (caller !== undefined && caller !== row.user_id) throw Error("Skill access denied");
+      // A caller cannot supply tenant/owner/shard. Reconstruct only from
+      // the canonical managed location and persisted owner.
+      const shard = this.ctx.id.name;
+      const parts: unknown = shard ? JSON.parse(shard) : null;
+      if (!Array.isArray(parts) || parts.length !== 3 || parts[0] !== "managed" ||
+          !id.safeParse(parts[1]).success || typeof parts[2] !== "string") throw Error("Skill scope unavailable");
+      const tenant = parts[1] as string;
+      const actual = this.#store.get<string | null>("", "managed_tenant", null);
+      const pinned = this.#store.get<string | null>("", "package", null);
+      if ((actual !== null && actual !== tenant) || !pinned || pinned.slice(0, pinned.lastIndexOf("@")) !== parts[2])
+        throw Error("Skill scope unavailable");
+      const scope = { tenant, userId: row.user_id };
+      if (mutation && ingress?.skillMutationAllowed?.(this.env,
+          { ...scope, threadId, agentId: row.agent_id }, mutation) !== true) throw Error("Skill mutation denied");
+      const trees = this.env.STANDARD_TREES as unknown as DurableObjectNamespace<StandardTree>;
+      return trees.getByName(privateSkillShard(scope)).privateSkillOperation(scope, operation);
+    }
+
 
     constructor(ctx: DurableObjectState, env: StandardEnv) {
       super(ctx, env);
@@ -358,7 +421,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             return ingress.userEnvLookup(this.env, { tenant: canonicalTenant, userId }, name);
           }
           return ingress.userEnvLookup(this.env, { tenant, userId }, name);
-        });
+        }, (threadId, operation, caller) => this.#dispatchSkill(threadId, operation, caller));
     }
 
     #kick() {
@@ -662,8 +725,9 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             key === "execution" || key === "activePrompt" || key === "activeSide" ? null :
               key === "activeEnvDefaults" ? {} : Reflect.get(target, key, receiver),
         });
-        const response = await this.#namespace.run(found.packageId, async () =>
-          invokeEndpoint(await found.handler(), req, atRest as unknown as ThreadState, found.params, auth));
+        const response = await this.#namespace.run(found.packageId, () =>
+          this.#runtime!.withSkillCaller(auth, async () =>
+            invokeEndpoint(await found.handler(), req, atRest as unknown as ThreadState, found.params, auth)));
         // Handlers can enqueue work or schedule effects between turns.
         this.#kick();
         return response;

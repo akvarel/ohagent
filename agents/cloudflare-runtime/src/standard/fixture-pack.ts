@@ -317,6 +317,10 @@ const alarmQueue = defineEffect("Queue two fixture inputs from a scheduled wake"
 });
 const mirror = defineHandler({ description: "Echo on handler-backed turns",
   async execute(state, input) {
+    if (input.content === "fixture-skill-list") {
+      const skills = await state.skills.list();
+      await state.injectMessage({ role: "assistant", content: "fixture-skill-list:" + JSON.stringify(skills.map(skill => skill.name)) });
+    }
     if (input.content === "queue-message-write-failure-fixture") {
       const commits = await state.getValue("queue-fixture-commits");
       await state.injectMessage({ role: "assistant", content: "queue-fixture-commits:" + (commits ?? 0) });
@@ -483,6 +487,23 @@ export const fixturePack: PackedModule = {
     }),
     "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/skills.post": async () => defineThreadEndpoint(async (req, state) => {
+      const input = await req.json() as { op: string; name?: string; includeDisabled?: boolean; enabled?: boolean;
+        path?: string; files?: { path: string; content: string }[] };
+      try {
+        switch (input.op) {
+          case "list": return Response.json(await state.skills.list({ includeDisabled: input.includeDisabled }));
+          case "get": return Response.json(await state.skills.get(input.name!));
+          case "read": return Response.json(await state.skills.readFile(input.name!, input.path!));
+          case "install": return Response.json(await state.skills.install(input.files!));
+          case "enable": return Response.json(await state.skills.setEnabled(input.name!, input.enabled!));
+          case "remove": return Response.json(await state.skills.remove(input.name!));
+          default: return Response.json({ error: "bad fixture request" }, { status: 400 });
+        }
+      } catch (error) {
+        return Response.json({ error: error instanceof Error ? error.message : "Skill operation failed" }, { status: 422 });
+      }
+    }),
     "test/mixed-wake.post": async () => defineThreadEndpoint(async (req, state) => {
       const args = z.object({ humanRole: z.enum(["user", "assistant"]), park: z.boolean() }).parse(await req.json());
       const effectId = await state.scheduleEffect("mixed_wake_effect", args, 300);
