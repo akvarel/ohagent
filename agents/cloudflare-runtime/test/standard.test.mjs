@@ -4142,6 +4142,46 @@ test("client thread creation stays idle, tags and owner persist, and access foll
   assert(messages.some(m => m.content === "handler:managed message"));
 });
 
+test("managed thread account environment resolves by stored owner and tenant, not caller", async () => {
+  async function create(token, env = {}) {
+    const made = await managed("/threads", token, "POST", { agent_id: "ohagent-standard-fixture/tool_env_probe", env });
+    assert.equal(made.status, 200, JSON.stringify(made));
+    return "/threads/" + made.body.threadId;
+  }
+  const owner = await create("fixture-owner"), visitor = await create("fixture-visitor");
+  const other = await create("fixture-other"), shadow = await create("fixture-owner", { FIXTURE_ACCOUNT_ENV: "public-thread-label" });
+  async function inspect(path, token = "fixture-owner") {
+    const result = await managed(path + "/test/user-env", token);
+    assert.equal(result.status, 200, JSON.stringify(result));
+    assert(result.body.instance && result.body.absent && result.body.instanceAbsent && result.body.unavailable && result.body.unavailableInstance);
+    return result.body;
+  }
+  const first = await inspect(owner);
+  assert(first.owner && first.empty && !first.instanceFallback);
+  assert.deepEqual(await inspect(owner, "fixture-admin"), first);
+  assert((await inspect(visitor, "fixture-visitor")).visitor);
+  assert((await inspect(other, "fixture-other")).other);
+  assert((await inspect(shadow)).shadow);
+  assert.equal((await managed(owner + "/test/user-env", "fixture-visitor")).status, 403);
+  const anonymous = await make("tool_env_probe");
+  const anonymousEnv = await endpoint(anonymous, "/test/user-env", { token: "fixture-owner" });
+  assert(anonymousEnv.body.instanceFallback && !anonymousEnv.body.empty && anonymousEnv.body.user === null);
+  await mf.dispose(); mf = await start(dir);
+  assert.deepEqual(await inspect(owner), first);
+  assert((await inspect(other, "fixture-other")).other);
+  assert.equal((await managed(owner + "/messages", "fixture-owner", "POST", { role: "user", content: "account scope" })).status, 202);
+  let messages; const until = Date.now() + 4000;
+  do {
+    messages = (await managed(owner + "/messages?depth=1")).body.messages;
+    if (messages.some(m => m.content === "tool-env-done")) break;
+    await sleep(20);
+  } while (Date.now() < until);
+  assert(messages.some(m => m.content === "tool-env-done"));
+  assert.equal(messages.find(m => m.tool_call_id === "account-tool").content, "account:[redacted:FIXTURE_ACCOUNT_ENV]:true");
+  assert.equal(messages.find(m => m.tool_call_id === "account-nested").content, "nested account:[redacted:FIXTURE_ACCOUNT_ENV]:true");
+  assert(!JSON.stringify(messages).includes("synthetic-account-owner-4271"));
+});
+
 test("managed create persists immediate descendants without starting any execution", async () => {
   const agent_id = "ohagent-standard-fixture/handler_probe";
   const made = await managed("/threads", "fixture-owner", "POST", { agent_id, env: { IMMEDIATE_FIXTURE: "true" } });

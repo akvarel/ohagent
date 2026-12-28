@@ -13,7 +13,7 @@ let failedScopedQueue = false;
 const host = standardHost(new Map([
   ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
 ]),
-  (_env, key) => key === "OPENAI_API_KEY" ? "synthetic-no-network" : undefined,
+  (_env, key) => key === "OPENAI_API_KEY" ? "synthetic-no-network" : key === "FIXTURE_ACCOUNT_ENV" ? "synthetic-instance-3561" : key === "FIXTURE_ACCOUNT_UNAVAILABLE" ? "synthetic-fallback-3581" : undefined,
   // Synthetic routing and identities ONLY. Never expose this fixture or
   // use the test location header as an authorization decision in an app.
   {
@@ -86,6 +86,15 @@ const host = standardHost(new Map([
     failFixtureDeletionAfterFence: req => req.headers.get("x-fixture-delete-failure") === "after-fence",
     managedTenant: caller => caller.id === "other-tenant" ? "tenant-2" : "tenant-1",
     managedAdmin: caller => caller.id === "admin",
+    userEnvLookup(_env, { tenant, userId }, name) {
+      if (name === "FIXTURE_ACCOUNT_UNAVAILABLE") throw Error("synthetic authority unavailable with private details");
+      if (["FIXTURE_PROMPT_COMMON", "FIXTURE_AGENT_NESTED_SECRET", "FIXTURE_ACCOUNT_CONFIG"].includes(name)) return "synthetic-lower-account";
+      if (name === "FIXTURE_ACCOUNT_EMPTY" && tenant === "tenant-1" && userId === "owner") return "";
+      if (name !== "FIXTURE_ACCOUNT_ENV") return undefined;
+      if (tenant === "tenant-1" && userId === "owner") return "synthetic-account-owner-4271";
+      if (tenant === "tenant-1" && userId === "visitor") return "synthetic-account-visitor-5318";
+      if (tenant === "tenant-2" && userId === "other-tenant") return "synthetic-account-other-6213";
+    },
     async locate(req) {
       const tree = req.headers.get("x-fixture-tree");
       return tree ? { tenant: req.headers.get("x-fixture-tenant") ?? "tenant-1", tree } : null;

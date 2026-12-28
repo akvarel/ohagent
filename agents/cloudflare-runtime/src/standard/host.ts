@@ -26,6 +26,11 @@ export interface StandardEndpointIngress {
   // a verified identity; do not let an external caller select the partition.
   managedTenant?(caller: ThreadUser, env: StandardEnv): string | Promise<string>;
   managedAdmin?(caller: ThreadUser, env: StandardEnv): boolean | Promise<boolean>;
+  // Optional trusted synchronous account-environment authority. The scope
+  // is the thread's persisted owner and canonical managed tenant, never
+  // the current HTTP caller, client-supplied variables, or request headers.
+  // Return undefined for an unconfigured name; throw if authority fails.
+  userEnvLookup?(env: StandardEnv, scope: { tenant: string; userId: string }, name: string): string | undefined;
   pauseFixtureHandlerClaim?(message: Message, env: StandardEnv): Promise<void> | undefined;
   beforeFixtureMessageWrite?(messages: readonly Message[]): void;
   beforeFixtureModelSettlement?(message: Message): void;
@@ -124,11 +129,21 @@ class CloudRuntime extends Runtime {
   }
   #bootstrap = new Map<string, Promise<void>>();
   constructor(options: RuntimeOptions, private readonly catalog: Catalog,
-    private readonly rootPackage: string, private readonly namespace: AsyncLocalStorage<string>) {
+    private readonly rootPackage: string, private readonly namespace: AsyncLocalStorage<string>,
+    private readonly accountEnv: (userId: string, name: string) => string | undefined) {
     super(options);
     Object.defineProperty(this, "registry", {
       get: () => catalog.scope(namespace.getStore() ?? rootPackage),
     });
+  }
+  userEnv(userId: string | null, name: string): string | undefined {
+    if (userId === null) return undefined;
+    if (typeof userId !== "string" || !userId) throw Error("Account environment scope unavailable");
+    let value: string | undefined;
+    try { value = this.accountEnv(userId, name); }
+    catch { throw Error("Account environment authority unavailable"); }
+    if (value !== undefined && typeof value !== "string") throw Error("Invalid account environment value");
+    return value;
   }
   private packageOf(ref: string) { return parseQualifiedName(ref)[0] ?? this.rootPackage; }
   registryFor(ref: string) { return this.catalog.scope(this.packageOf(ref)); }
@@ -311,7 +326,22 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           if (ingress?.testClientApi && !this.#store.deletionRoot(event.threadId))
             publishRuntimeEvent(this.ctx, event);
         } },
-        catalog, packageId, this.#namespace);
+        catalog, packageId, this.#namespace, (userId, name) => {
+          if (!ingress?.userEnvLookup) return undefined;
+          const tenant = this.#store.get<string | null>("", "managed_tenant", null);
+          // Legacy anonymous trees have no account scope. Existing managed
+          // trees from before this adapter have a canonical named shard.
+          // Never guess a tenant from a user's environment.
+          if (!tenant) {
+            const shard = this.ctx.id.name;
+            if (!shard) throw Error("Account environment scope unavailable");
+            const [kind, canonicalTenant, canonicalPackage] = JSON.parse(shard);
+            if (kind !== "managed" || canonicalPackage !== packageId || !id.safeParse(canonicalTenant).success)
+              throw Error("Account environment scope unavailable");
+            return ingress.userEnvLookup(this.env, { tenant: canonicalTenant, userId }, name);
+          }
+          return ingress.userEnvLookup(this.env, { tenant, userId }, name);
+        });
     }
 
     #kick() {
@@ -405,12 +435,17 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       await this.#kick();
     }
 
-    async createManagedThread(packageId: string, agent: string, owner: string, tags: string[], env: Record<string, string>) {
+    async createManagedThread(tenant: string, packageId: string, agent: string, owner: string, tags: string[], env: Record<string, string>) {
+      const expected = this.#store.get<string | null>("", "managed_tenant", null);
+      if ((expected !== null && expected !== tenant) ||
+          (this.ctx.id.name !== undefined && this.ctx.id.name !== managedName(tenant, packageId)))
+        throw Error("Managed tenant scope conflict");
       const qualified = packageId + "/" + agent;
       const { catalog, project } = await this.#getProject(packageId);
       if (!project.entryAgents.has(agent)) throw Error("Agent is not a package entry");
       this.#store.put("", "package", project.packageId + "@" + project.version);
       this.#store.put("", "package_versions", catalog.versions());
+      this.#store.put("", "managed_tenant", tenant);
       this.#runtime ??= this.#createRuntime(catalog, packageId);
       const thread = await this.#runtime.createThread({ agentId: qualified, userId: owner, env }, true);
       this.#store.put(thread.threadId, "tags", tags);
@@ -726,7 +761,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             if (!catalog.installed.get(packageId)?.entryAgents.has(agent) || value.agent_id !== publicAgentId(packageId + "/" + agent))
               return endpointError(404, "agent_not_found", "Agent not found");
             const stored = await trees.getByName(managedName(tenant, packageId))
-              .createManagedThread(packageId, agent, caller.id, value.tags ?? [], value.env ?? {});
+              .createManagedThread(tenant, packageId, agent, caller.id, value.tags ?? [], value.env ?? {});
             return Response.json(stored);
           }
           if (url.pathname === prefix && req.method === "GET") {

@@ -28,7 +28,7 @@ export const toolEnvPrompt = definePrompt({ name: "tool_env_prompt", toolDescrip
   prompt: "Run the fixture.", model: "tool_env_model", includeChat: true,
   env: { [outerName]: "outer-only", [commonName]: "outer-common" },
   tools: ["required_env_tool", { name: "configured_env_tool", env: { [configured]: defaultSecret } },
-    "unconfigured_env_tool", { name: "throwing_env_tool", env: { [configured]: throwingSecret } }, "ordinary_env_tool", "nested_env_prompt", "missing_prompt_env", "nested_secret_echo", "instance_env_echo", "instance_env_caller", "nested_instance_tool_prompt",
+    "unconfigured_env_tool", { name: "throwing_env_tool", env: { [configured]: throwingSecret } }, "ordinary_env_tool", "nested_env_prompt", "missing_prompt_env", "nested_secret_echo", "instance_env_echo", "instance_env_caller", "nested_instance_tool_prompt", { name: "user_env_probe", env: { FIXTURE_ACCOUNT_CONFIG: "configured-tool" } }, "nested_user_env_probe",
     { name: "scoped_prompt_env", env: { [configName]: configuredPromptSecret } }, "prompt_scope_check"] });
 
 export const nestedToolEnvPrompt = definePrompt({ name: "nested_env_prompt", toolDescription: "Nested function default probe",
@@ -61,6 +61,34 @@ export const instanceEnvCaller = defineTool({ description: "Direct and queued to
         JSON.stringify(error.error_data) === JSON.stringify({ nested: { value: expected } }), thrown,
     }) };
   } });
+const accountName = "FIXTURE_ACCOUNT_ENV";
+const accountValue = "synthetic-account-owner-4271";
+export const userEnvProbe = defineTool({ description: "Account env probe", args: z.object({}),
+  variables: [variable(accountName, "text"), variable("FIXTURE_ACCOUNT_EMPTY", "secret")], async execute(state) {
+    const precedence = await state.env(commonName) === "outer-common" &&
+      await state.env("FIXTURE_AGENT_NESTED_SECRET") === sharedAgentSecret &&
+      await state.env("FIXTURE_ACCOUNT_CONFIG") === "configured-tool" &&
+      await state.env("FIXTURE_ACCOUNT_EMPTY") === "";
+    return { status: "success", result: "account:" + await state.env(accountName) + ":" + precedence };
+  } });
+export const nestedUserEnvProbe = definePrompt({ name: "nested_user_env_probe", toolDescription: "Nested account probe",
+  prompt: "Nested account probe", model: "tool_env_model", requiredSchema: z.object({}),
+  env: { [commonName]: "nested-account-common" },
+  variables: [variable(accountName, "text"), variable("FIXTURE_ACCOUNT_EMPTY", "secret")] });
+export const userEnvInspect = defineThreadEndpoint(async (_req, state) => {
+  const ordinary = await state.env(accountName).catch(() => undefined);
+  const instance = await state.instanceEnv?.(accountName);
+  return Response.json({ user: state.userId, owner: ordinary === accountValue,
+    visitor: ordinary === "synthetic-account-visitor-5318", other: ordinary === "synthetic-account-other-6213",
+    shadow: ordinary === "public-thread-label", instanceFallback: ordinary === "synthetic-instance-3561",
+    instance: instance === "synthetic-instance-3561",
+    empty: await state.env("FIXTURE_ACCOUNT_EMPTY").catch(() => undefined) === "",
+    absent: await state.env("FIXTURE_ACCOUNT_ABSENT").catch(() => undefined) === undefined,
+    instanceAbsent: await state.instanceEnv?.("FIXTURE_ACCOUNT_ABSENT") === undefined,
+    unavailable: await state.env("FIXTURE_ACCOUNT_UNAVAILABLE").then(() => false, e => e instanceof Error && e.message === "Account environment authority unavailable"),
+    unavailableInstance: await state.instanceEnv?.("FIXTURE_ACCOUNT_UNAVAILABLE") === "synthetic-fallback-3581",
+  });
+});
 export const nestedSecretEcho = definePrompt({ name: "nested_secret_echo", toolDescription: "Synthetic nested instance secret echo",
   prompt: "Nested instance echo", model: "tool_env_model", requiredSchema: z.object({ fail: z.boolean() }),
   variables: [variable("FIXTURE_AGENT_NESTED_SECRET", "secret"), variable("OPENAI_API_KEY", "secret")] });
@@ -126,11 +154,13 @@ export const ordinaryEnvTool = defineTool({ description: "Tests no accidental si
 
 export const toolEnvModel = defineModel({ name: "tool_env_model", model: "fixture-tool-env", provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
-    if ([defaultSecret, throwingSecret, threadSecret, nestedSecret, configuredPromptSecret, sharedAgentSecret, nestedInstanceSecret].some(value => JSON.stringify(req).includes(value)))
+    if ([defaultSecret, throwingSecret, threadSecret, nestedSecret, configuredPromptSecret, sharedAgentSecret, nestedInstanceSecret, accountValue].some(value => JSON.stringify(req).includes(value)))
       throw Error("Tool default leaked to provider");
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     const last = req.messages.at(-1);
     const system = req.messages[0]?.content;
+    if (system === "Nested account probe") return { finishReason: "stop", usage, content: "nested account:" + await context!.state!.env(accountName) + ":" +
+      (await context!.state!.env(commonName) === "nested-account-common" && await context!.state!.env("FIXTURE_ACCOUNT_EMPTY") === "") };
     if (system === "Nested tool instance" && last?.role === "user")
       return { finishReason: "tool_calls", usage, content: null, toolCalls: [
         { id: "inside-instance-echo", name: "instance_env_echo", arguments: { mode: "success" } },
@@ -155,6 +185,11 @@ export const toolEnvModel = defineModel({ name: "tool_env_model", model: "fixtur
       return { finishReason: "stop", usage, content: "scope-result:" + nestedSecret };
     }
     if (last?.role === "user") {
+      if (last.content === "account scope")
+        return { finishReason: "tool_calls", usage, content: null, toolCalls: [
+          { id: "account-tool", name: "user_env_probe", arguments: {} },
+          { id: "account-nested", name: "nested_user_env_probe", arguments: {} },
+        ] };
       if (last.content === "tool instance scope")
         return { finishReason: "tool_calls", usage, content: null, toolCalls: [
           { id: "instance-echo-success", name: "instance_env_echo", arguments: { mode: "success" } },
