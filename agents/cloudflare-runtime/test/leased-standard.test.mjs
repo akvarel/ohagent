@@ -85,6 +85,39 @@ async function start() {
           if (url.href !== "https://openrouter.ai/api/v1/chat/completions" ||
               req.headers.get("authorization") !== "Bearer " + env.LEASE_SECRET) return new Response(null,{status:401});
           const body = await req.json();
+          if (body.messages?.[0]?.content?.includes("Calculate the synthetic invoice")) {
+            const input = JSON.parse(body.messages[1].content);
+            const mode = configs[input.case]?.mode;
+            const first = body.messages.length === 2;
+            if (body.model !== "mock/standard-model" || body.messages[1].role !== "user" ||
+                body.max_completion_tokens !== 800 || (first ? body.response_format !== undefined : body.response_format?.type !== "json_object") ||
+                JSON.stringify(body).includes(env.LEASE_SECRET) || body.tools?.length !== 1 ||
+                body.tools[0].function.name !== "calculate_minor" || body.parallel_tool_calls !== false ||
+                (first ? body.tool_choice?.function?.name !== "calculate_minor" : body.tool_choice !== "none"))
+              return new Response(null,{status:400});
+            observations.requests.push(body);
+            const usage = {prompt_tokens:11,completion_tokens:4,total_tokens:15};
+            if (first) {
+              const args = {cents:input.cents,quantity:input.quantity};
+              if (mode === "wrong-args") args.cents++;
+              const call = {id:"calculation-1",type:"function",function:{name:mode === "wrong-tool" ? "other" : "calculate_minor",arguments:JSON.stringify(args)}};
+              if (mode === "tool-echo") call.function.arguments = JSON.stringify({...args,extra:env.LEASE_SECRET});
+              if (mode === "duplicate-args") call.function.arguments = '{"cents":37,"quantity":3,"cents":37}';
+              if (mode === "no-tool") return Response.json({choices:[{finish_reason:"stop",message:{content:JSON.stringify({kind:"invoice",totalMinor:37})}}],usage});
+              return Response.json({choices:[{finish_reason:"tool_calls",message:{content:null,tool_calls:mode === "multi-tool" ? [call,call] : [call]}}],usage});
+            }
+            if (body.messages.length !== 4 || body.messages[2].role !== "assistant" ||
+                body.messages[2].tool_calls?.[0]?.id !== "calculation-1" ||
+                body.messages[3].role !== "tool" || body.messages[3].tool_call_id !== "calculation-1")
+              return new Response(null,{status:400});
+            const evidence = JSON.parse(body.messages[3].content);
+            if (evidence.totalMinor !== input.cents * input.quantity) return new Response(null,{status:422});
+            if (mode === "second-fail") return new Response(null,{status:503});
+            if (mode === "second-park") await new Promise(resolve => setTimeout(resolve,12000));
+            if (mode === "second-tool") return Response.json({choices:[{finish_reason:"tool_calls",message:{content:null,tool_calls:body.messages[2].tool_calls}}],usage});
+            return Response.json({choices:[{finish_reason:"stop",message:{content:JSON.stringify({kind:"invoice",
+              totalMinor:evidence.totalMinor + (mode === "wrong-total" ? 1 : 0)})}}],usage});
+          }
           if (body.model !== "mock/standard-model" || body.messages?.length !== 2 ||
               body.messages[0].role !== "system" || !body.messages[0].content.includes("Classify the synthetic input") ||
               body.messages[1].role !== "user" || body.response_format?.type !== "json_object" ||
@@ -155,6 +188,113 @@ test("actual Queue -> job DO -> leased Standard model -> authoritative completio
   assert.deepEqual(JSON.parse(rows.find(r => r.kind === "thread").payload).env, {});
   const receipt = JSON.parse(rows.find(r => r.kind === "leased_standard_attempt_v1").payload);
   assert.deepEqual(receipt.result,{kind:"invoice",totalMinor:37});
+});
+
+test("actual Queue -> leased calculation -> QuickJS tool and final proposal", async () => {
+  const id = "tool-actual-queue";
+  const before = await observations();
+  await configure(id,{claim:await claim(id,{operation:"demo.standard.calculate"},{case:id,cents:21,quantity:4})});
+  const producer = await mf.getQueueProducer("JOBS","leased-standard");
+  await producer.send(id);
+  const until=Date.now()+7000;
+  let seen;
+  do { seen=await observations(); if (seen.completions.length>before.completions.length) break; await sleep(20); } while (Date.now()<until);
+  assert.deepEqual(seen.claims.slice(before.claims.length),[{jobId:id}]);
+  assert.equal(seen.requests.length-before.requests.length,2);
+  assert.equal(seen.completions.length-before.completions.length,1);
+  assert.deepEqual(seen.completions.at(-1).result,{kind:"invoice",totalMinor:84});
+  assert.deepEqual(JSON.parse(seen.requests.at(-1).messages[3].content),{totalMinor:84});
+});
+
+test("leased calculation runs exactly one local tool between two pinned model calls", async () => {
+  const id = "tool-queue-job";
+  const first = await claim(id,{operation:"demo.standard.calculate"},{case:id,cents:37,quantity:3});
+  const baseline = await observations();
+  await configure(id,{claim:first,rejectComplete:true});
+  assert.equal(await deliver(id),"retry");
+  const seen = await observations();
+  const requests = seen.requests.slice(baseline.requests.length);
+  assert.equal(requests.length,2);
+  assert.deepEqual(JSON.parse(requests[1].messages[3].content),{totalMinor:111});
+  assert.deepEqual(seen.completions.at(-1).result,{kind:"invoice",totalMinor:111});
+  const rows = await database(id);
+  assert(!JSON.stringify(rows).includes(secret));
+  const history = JSON.parse(rows.find(r => r.kind === "messages").payload);
+  assert.deepEqual(history.map(x=>x.role),["user","assistant","tool","assistant"]);
+  assert.equal(history[2].tool_status,"success");
+  assert.deepEqual(JSON.parse(history[3].content),{kind:"invoice",totalMinor:111});
+  await configure(id,{claim:first});
+  await restart();
+  assert.equal(await deliver(id),"ack");
+  assert.equal((await observations()).requests.length,0);
+  assert.deepEqual((await observations()).completions[0].result,{kind:"invoice",totalMinor:111});
+});
+
+test("leased calculation rejects invalid tools, arguments, extra steps and inconsistent totals", async () => {
+  for (const [mode, count] of [["no-tool",1],["wrong-tool",1],["wrong-args",1],["tool-echo",1],["duplicate-args",1],["multi-tool",1],
+    ["second-fail",2],["second-tool",2],["wrong-total",2]]) {
+    const id = "calc-"+mode, first = await claim(id,{operation:"demo.standard.calculate"},{case:id,cents:37,quantity:3});
+    const before = await observations();
+    await configure(id,{claim:first,mode});
+    assert.equal(await deliver(id),"retry",mode);
+    const seen = await observations();
+    assert.equal(seen.requests.length-before.requests.length,count,mode);
+    assert.equal(seen.completions.length,before.completions.length,mode);
+    const rows = await database(id);
+    assert(!JSON.stringify(rows).includes(secret),mode);
+    assert.equal(JSON.parse(rows.find(r=>r.kind==="leased_standard_attempt_v1").payload).result,undefined,mode);
+    const history=JSON.parse(rows.find(r=>r.kind==="messages").payload);
+    assert.equal(history.filter(m=>m.role==="tool").length,count-1,mode);
+    await configure(id,{claim:first});
+    assert.equal(await deliver(id),"retry",mode);
+    assert.equal((await observations()).requests.length,seen.requests.length,mode);
+  }
+});
+
+test("leased calculation has an aggregate request cap and safely stops before excess inference", async () => {
+  const id = "tool-large-input";
+  const first = await claim(id,{operation:"demo.standard.calculate"},
+    {case:id,cents:37,quantity:3,padding:"x".repeat(15_800)});
+  const before = await observations();
+  await configure(id,{claim:first});
+  assert.equal(await deliver(id),"retry");
+  const seen = await observations();
+  assert.equal(seen.requests.length-before.requests.length,1,"first request fits, paired history exceeds aggregate limit");
+  assert.equal(seen.completions.length,before.completions.length);
+  const rows = await database(id);
+  assert.equal(JSON.parse(rows.find(r=>r.kind==="leased_standard_attempt_v1").payload).result,undefined);
+  assert.deepEqual(JSON.parse(rows.find(r=>r.kind==="messages").payload).map(m=>m.role),["user","assistant","tool"]);
+  assert.equal(await deliver(id),"retry");
+  assert.equal((await observations()).requests.length,seen.requests.length);
+});
+
+test("leased calculation interrupted between tool and final completion never replays the same generation", { timeout: 15000 }, async () => {
+  const id="tool-interrupted", fields={operation:"demo.standard.calculate"}, input={case:id,cents:37,quantity:3};
+  const first=await claim(id,fields,input);
+  const before=await observations();
+  await configure(id,{claim:first,mode:"second-park"});
+  const pending=deliver(id).catch(()=>"disconnected");
+  const until=Date.now()+4000;
+  while ((await observations()).requests.length < before.requests.length+2 && Date.now()<until) await sleep(20);
+  assert.equal((await observations()).requests.length,before.requests.length+2);
+  const rows=await database(id);
+  assert.deepEqual(JSON.parse(rows.find(r=>r.kind==="messages").payload).map(m=>m.role),["user","assistant","tool"]);
+  assert.equal(JSON.parse(rows.find(r=>r.kind==="leased_standard_attempt_v1").payload).result,undefined);
+  await restart();
+  void pending;
+  await configure(id,{claim:first});
+  assert.equal(await deliver(id),"retry");
+  assert.equal((await observations()).requests.length,0);
+  assert.equal((await observations()).completions.length,0);
+  const second=await claim(id,{...fields,generation:2,dispatchId:"dispatch-2"},input);
+  await configure(id,{claim:second});
+  assert.equal(await deliver(id),"ack");
+  const seen=await observations();
+  assert.equal(seen.requests.length,2);
+  assert.deepEqual(seen.completions[0].result,{kind:"invoice",totalMinor:111});
+  const after=await database(id);
+  assert.equal(after.filter(r=>r.kind==="thread").length,1);
+  assert(!JSON.stringify(after).includes(secret));
 });
 
 test("committed attempt survives lost completion across workerd restart; stale or changed claims fail closed", async () => {

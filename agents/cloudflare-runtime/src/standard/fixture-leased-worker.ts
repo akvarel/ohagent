@@ -4,7 +4,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { Buffer } from "node:buffer";
 import { z } from "zod";
-import { defineAgent, defineModel, definePrompt } from "@standardagents/spec";
+import { defineAgent, defineModel, definePrompt, defineTool } from "@standardagents/spec";
 import { readJson } from "../contracts";
 import { importRecipientKey, jobIdSchema } from "../leased/envelope";
 import { createHttpsAuthority } from "../leased/https";
@@ -28,6 +28,23 @@ const pack: PackedModule = { __meta: { packageId: "leased-standard-fixture", ver
   agents: { invoice_proposal: async () => agent }, prompts: { invoice_prompt: async () => prompt },
   models: { fixture_model: async () => definition } };
 const resultSchema = z.strictObject({ kind: z.literal("invoice"), totalMinor: z.number().int().nonnegative() });
+const toolOp = "demo.standard.calculate";
+const calcAgent = defineAgent({ name: "invoice_calculation", description: "Synthetic calculation",
+  sideA: { prompt: "calculation_prompt", stopOnResponse: true, maxSteps: 2 }, sideB: { human: true } });
+const calcPrompt = definePrompt({ name: "calculation_prompt", toolDescription: "Calculate synthetic invoice", prompt: "Calculate the synthetic invoice using the declared tool. Return a JSON object with kind and totalMinor after using the tool.",
+  model: "fixture_model", tools: ["calculate_minor"], toolChoice: "auto" });
+const calcArgs = z.strictObject({ cents: z.number().int().min(0).max(100_000), quantity: z.number().int().min(1).max(1000) });
+const calc = defineTool({ description: "Multiply integer minor units by quantity", args: calcArgs, uses: [],
+  async execute(state, args) {
+    const output = await state.runCode("export default (cents, quantity) => cents * quantity",
+      { language: "javascript", execute: { args: [args.cents, args.quantity] } });
+    if (output.status !== "success") return { status: "error", error: "calculation_failed" };
+    return { status: "success", result: JSON.stringify({ totalMinor: output.result }) };
+  } });
+const calcPack: PackedModule = { __meta: { packageId: "leased-calculation-fixture", version: "1.0.0",
+  entryAgents: [calcAgent.name], packedAt: 0 }, agents: { invoice_calculation: async () => calcAgent },
+  prompts: { calculation_prompt: async () => calcPrompt }, models: { fixture_model: async () => definition },
+  tools: { calculate_minor: async () => calc } };
 interface Env {
   LEASED_JOBS: DurableObjectNamespace<LeasedJob>;
   KEY: string;
@@ -45,11 +62,25 @@ export class LeasedJob extends DurableObject<Env> {
       const operation = createLeasedStandardOperation({ storage: this.ctx.storage,
         storageKey: Buffer.from(this.env.STANDARD_STORAGE_KEY, "hex"), shardName: this.ctx.id.name,
         package: pack, agent: agent.name, model: physicalModel, validateResult: value => resultSchema.parse(value) });
+      const calculation = createLeasedStandardOperation({ storage: this.ctx.storage,
+        storageKey: Buffer.from(this.env.STANDARD_STORAGE_KEY, "hex"), shardName: this.ctx.id.name,
+        package: calcPack, agent: calcAgent.name, model: physicalModel,
+        localTool: { name: "calculate_minor", validateArguments: (value, input) => {
+          const args = calcArgs.parse(value);
+          const source = z.object({ cents: z.number(), quantity: z.number() }).parse(input);
+          if (args.cents !== source.cents || args.quantity !== source.quantity) throw Error("arithmetic_input_mismatch");
+        } },
+        validateResult: (value, _input, toolResult) => {
+          const parsed = resultSchema.parse(value);
+          const evidence = z.strictObject({ totalMinor: z.number().int().nonnegative() }).parse(toolResult);
+          if (parsed.totalMinor !== evidence.totalMinor) throw Error("arithmetic_result_mismatch");
+          return parsed;
+        } });
       return await createJobRunner({ instanceId, recipientId, aadDomain: this.env.AAD_DOMAIN,
-        keys: new Map([["active", key]]), operations: new Map([[op, operation]]),
+        keys: new Map([["active", key]]), operations: new Map([[op, operation], [toolOp, calculation]]),
         authority: createHttpsAuthority({ origin: "https://authority.example",
           claimPath: "/claim", completePath: "/complete", token: "mock-worker-service-key" }),
-        provider: createOpenRouterStandardProvider(physicalModel) })(jobId);
+        provider: createOpenRouterStandardProvider(physicalModel, "calculate_minor") })(jobId);
     } catch { return "retry"; }
     finally { this.#running = false; }
   }

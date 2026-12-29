@@ -30,6 +30,8 @@ export interface JobAuthority {
 }
 type Model = (request: string, signal: AbortSignal) => Promise<string>;
 export interface ReadOnlyOperation {
+  /** Trusted operation registration, never selected by job input. Default is one call. */
+  readonly maxProviderCalls?: 1 | 2;
   run(input: Json, model: Model, signal: AbortSignal, context: Readonly<Context>): Promise<Json>;
 }
 export type LeasedOptions = {
@@ -62,16 +64,35 @@ export function createJobRunner(opts: LeasedOptions) {
     try {
       const credential = headerCredential(secret);
       if (credential && containsLiteral(claim.input, credential)) throw Error("credential_in_input");
-      let used = false;
-      const model: Model = (request, requestSignal) => {
+      const maxCalls = operation.maxProviderCalls ?? 1;
+      if (maxCalls !== 1 && maxCalls !== 2) throw Error("provider_limit");
+      const encoder = new TextEncoder();
+      let calls = 0, requestBytes = 0, responseBytes = 0, inFlight = false, faulted = false;
+      const model: Model = async (request, requestSignal) => {
         deadline.throwIfAborted();
         requestSignal.throwIfAborted();
-        if (used || typeof request !== "string" || new TextEncoder().encode(request).length > 24_000)
-          throw new Error("provider_limit");
-        used = true;
-        return opts.provider(secret, request, AbortSignal.any([deadline, requestSignal]));
+        const size = typeof request === "string" ? encoder.encode(request).length : Infinity;
+        if (faulted || inFlight || calls >= maxCalls || size > 24_000 ||
+            requestBytes + size > (maxCalls === 2 ? 32_000 : 24_000)) {
+          faulted = true;
+          throw Error("provider_limit");
+        }
+        calls++; requestBytes += size; inFlight = true;
+        try {
+          const result = await opts.provider(secret, request, AbortSignal.any([deadline, requestSignal]));
+          const bytes = typeof result === "string" ? encoder.encode(result).length : Infinity;
+          if (faulted || bytes > 32_000 || responseBytes + bytes > (maxCalls === 2 ? 48_000 : 32_000))
+            throw Error("provider_limit");
+          deadline.throwIfAborted();
+          requestSignal.throwIfAborted();
+          responseBytes += bytes;
+          return result;
+        } catch { faulted = true; throw Error("provider_rejected"); }
+        finally { inFlight = false; }
       };
       output = boundedOutput(await operation.run(claim.input, model, deadline, Object.freeze({ ...ctx })), 32_000);
+      if (faulted || inFlight) throw Error("provider_limit");
+      if (credential && containsLiteral(output, credential)) throw Error("credential_in_result");
     } finally { secret.fill(0); }
     // A configured authority must validate current user permission and the lease
     // fence; an envelope alone is not authorization for completion.

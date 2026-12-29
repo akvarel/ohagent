@@ -1411,6 +1411,47 @@ decoded input JSON or response text/decoded JSON are rejected. This is not
 protection against arbitrary transformed secrets in untrusted code or output.
 Only trusted build-time packages are eligible.
 
+An explicit second, operator-registered profile permits exactly two sequential
+non-streaming model calls and one reviewed read-only local tool between them.
+The profile binds the tool name into the durable attempt identity; no claim
+input can select a larger budget or override the registered package. The
+first request forces the one declared function; the second retains its exact
+tool schema and paired call/result, disables further tool use, and requests
+a final JSON object. These are the documented
+[OpenRouter Chat Completions tool fields](https://openrouter.ai/docs/guides/features/tool-calling);
+actual provider/model support has not been exercised. The response is checked
+for a single authorized tool call, bounded duplicate-free arguments, and
+application-specific argument binding before Standard runtime dispatch. The
+next model input must match the original system/user messages, tool schema,
+call ID/name/arguments and the durably successful local tool result. The
+fixture's QuickJS function multiplies integer minor units by quantity; the
+result validator checks the final proposed total against that calculation
+before persistence and completion. No arbitrary tool, provider-side tool,
+hook, effect, attachment, or external business write is enabled. Trusted
+native package review is still required: a declaration of locality does not
+prove that arbitrary tool code is read-only.
+
+The default runner permits one call. The opt-in profile permits at most two,
+no overlap, at most 24,000 projected request UTF-8 bytes per call and 32,000
+aggregate, plus at most 32,000 normalized response bytes per call and 48,000
+aggregate. The HTTP adapter also limits each request to 24,000 body bytes
+and each raw response to 32,000 bytes, caps each completion at 800 tokens,
+never redirects, and shares the existing 20-second/lease deadline.
+An error or exceeded budget cannot be swallowed into a successful completion.
+These are transport bounds, not a quoted cost or provider-specific token
+guarantee. Plaintext credential checks also cover tool calls and final
+results; they are literal checks, not arbitrary secret transformation detection.
+
+Workerd exercises actual Queue delivery, paired SQLite history, invalid or
+missing tools, multiple calls in a response, mismatched and duplicate
+arguments, credential echoes, wrong final totals and second-call failure.
+A large input fits the first request but is refused before a second call
+would exceed the aggregate budget. Eviction while the second provider call
+is parked leaves the first tool result and started attempt, with no replay in
+the same generation. An authorized newer generation reruns the read-only
+calculation; a committed result instead survives completion rejection and
+restart without either model call. No live credentials or provider requests.
+
 Before dispatch, a SQLite checkpoint binds the authenticated tenant, operation,
 package revision, model, job and generation to the exact dispatch context and
 input digest. A successful result commits to the same attempt before the
@@ -1436,7 +1477,7 @@ and empty thread environment are inspected. No real documents, tokens,
 OpenRouter calls, Flatly ledger, Cloudflare account or deployment are involved.
 Production lease transport/authorization and key rotation, plaintext document
 retention/encryption policy beyond the current per-thread env encryption,
-actual packaged Flatly agent and broader tool/multicall/attachment execution
+actual packaged Flatly agent and broader tool/multicall/attachment execution beyond the bounded one-tool profile
 within an authorized lease budget remain open.
 
 ## Full release: open requirements
@@ -1450,7 +1491,7 @@ within an authorized lease budget remain open.
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and remaining active message deletion boundaries (published pending model and input IDs, creation-hook races and stale unclaimed handler iteration verified), other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | [Agent Skills](https://standardagentspec.org/0.2.0/specification/threads/#74-agent-skills) | Private library methods, durable owner/tenant isolation across packages, validated YAML/paths, opt-in mutation authorization, disabled filtering, actual handler access and restart verified. Root/nested ambient name-description projection and explicit tool disclosure are verified, without implicit body reads. Remaining: real owner authorization, scope/freshness races and broader resource limits, optional reviewed shared library if exposed. Ordinary tenant code must never mutate shared skills. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass, including reentrant callbacks during codec and async resolution, post-fault effect fencing and checkpoint classification. Remaining: broader isolation coverage, diagnostics, other clone types and graph semantics (standalone ArrayBuffer, representative typed arrays, special record keys, signed zero, invalid dates and host-to-guest native Promise values verified), and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
-| Flatly wiring | Local workerd Queue → authenticated synthetic claim/decrypt in a job-scoped DO → one-call trusted Standard JSON proposal → fenced synthetic completion is verified, including attempt reuse after rejected completion acknowledgement and no replay after interrupted generation. Remaining: real Flatly transport/permissions/current-generation checks and delegated result token, key rotation, real agent/package and bounded multicall/tool/attachment support, document retention policy, and a separately authorized dev Worker end-to-end run. No production deployment. |
+| Flatly wiring | Local workerd Queue → authenticated synthetic claim/decrypt in a job-scoped DO → one-call trusted Standard JSON proposal, or two calls with one reviewed QuickJS calculation → fenced synthetic completion is verified, including attempt reuse after rejected completion acknowledgement and no replay after interrupted generation. Remaining: real Flatly transport/permissions/current-generation checks and delegated result token, key rotation, real agent/package and broader multicall/tool/attachment support, document retention policy, and a separately authorized dev Worker end-to-end run. No production deployment. |
 
 The UserState and related user endpoints are currently described as a draft
 rather than a frozen spec surface. Optional runtime streams are not exposed.
