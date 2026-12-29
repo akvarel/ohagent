@@ -60,7 +60,8 @@ export class SqliteThreadStore {
     private readonly afterFixtureModelDraftWrite?: (draft: Message, messages: readonly Message[]) => void,
     private readonly afterFixtureProviderOriginWrite?: (message: Message) => void,
     readonly pauseFixtureQueuedHandoffAfterResult?: (name: string) => Promise<void> | undefined,
-    private readonly beforeFixtureEffectClaimCommit?: (effect: ScheduledEffect) => void) {
+    private readonly beforeFixtureEffectClaimCommit?: (effect: ScheduledEffect) => void,
+    private readonly beforeFixtureDraftDeletionCommit?: (draft: Message, messages: readonly Message[]) => void) {
     this.sql = storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_documents(id TEXT, kind TEXT, payload TEXT NOT NULL, PRIMARY KEY(id,kind))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS sa_document_parts(id TEXT, kind TEXT, part INT, data BLOB NOT NULL, PRIMARY KEY(id,kind,part))");
@@ -279,6 +280,9 @@ export class SqliteThreadStore {
       }
     });
   }
+  modelDraft(id: string) {
+    return this.get<Message | null>(id, "model_draft", null);
+  }
   // Persist only the published identity, never raw live provider deltas.
   beginModelDraft(id: string, draft: Message) {
     this.storage.transactionSync(() => {
@@ -334,10 +338,12 @@ export class SqliteThreadStore {
       const retained = Object.fromEntries(Object.entries(origins).filter(([messageId]) => !removed.has(messageId)));
       if (Object.keys(retained).length !== Object.keys(origins).length) this.put(id, "provider_origins", retained);
       const draft = this.get<Message | null>(id, "model_draft", null);
-      if (draft?.parent_id && removed.has(draft.parent_id)) this.put(id, "model_draft", null);
+      if (draft && (removed.has(draft.id) || draft.parent_id && removed.has(draft.parent_id)))
+        this.put(id, "model_draft", null);
       const queue = this.loadQueue(id);
       const remaining = queue.filter(entry => entry.kind !== "message" || !removed.has(entry.id));
       if (remaining.length !== queue.length) this.saveQueue(id, remaining);
+      if (draft && removed.has(draft.id)) this.beforeFixtureDraftDeletionCommit?.(draft, messages);
     });
   }
   beginHandler(id: string, messages: Message[], message: Message) {

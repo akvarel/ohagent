@@ -3084,6 +3084,79 @@ test("active message deletion fences the deleted nested stream and its late resu
   }
 });
 
+test("deleting a published model draft fences late chunks, result and tool dispatch", { timeout: 30000 }, async () => {
+  const owner = { token: "fixture-owner" };
+  for (const [nested, park, cut] of [[false, false], [true, false], [false, true], [true, true], [false, false, "hook"], [false, false, "rollback"], [true, false, "error"]]) {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const id = await make(nested ? "subprompt_probe" : "probe");
+    if (nested) assert.equal((await endpoint(id, "/test/subprompt", { ...owner, method: "POST" })).status, 200);
+    const previous = await turn(id, nested ? JSON.stringify({ name: "subprompt_vision", question: "independent draft prior" }) : "independent prior",
+      s => s.status.state === "idle" && s.messages.some(m => m.content === (nested ? "fixture done" : "fixture-ok")));
+    const c = connect(await upgrade(id, "?depth=2&reasoning=true", owner));
+    let pending;
+    const read = () => endpoint(id, "/messages?depth=2&includeSilent=true", owner);
+    const name = JSON.stringify([id.tenant, id.tree]);
+    const marker = async () => {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const rows = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='model_draft'", id.thread);
+      return rows.length ? JSON.parse(rows[0].payload) : null;
+    };
+    let cutoff;
+    try {
+      const input = nested ? JSON.stringify({ name: "subprompt_relay", question: (park ? "parked " : cut === "error" ? "failed " : "") + "stream trace input" }) :
+        park ? "stream-stop-fixture-noncooperative" : "stream-delete-fixture" + (cut ? "-" + cut : "");
+      assert.equal((await endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content: input } })).status, 202);
+      const delta = await frameUntil(c, f => f.type === "message_chunk" && f.depth === (nested ? 2 : 0));
+      pending = c.frames.find(f => f.type === "message_data" && f.message_id === delta.message_id).data;
+      assert.equal(pending.status, "pending");
+      await frameUntil(c, f => f.type === "reasoning_chunk" && f.message_id === pending.id);
+      assert.equal((await marker()).id, pending.id);
+      const remove = (token = owner.token) => endpoint(id, "/messages/" + pending.id, { token, method: "DELETE" });
+      assert.equal((await remove("fixture-visitor")).status, 403);
+      assert.equal((await marker()).id, pending.id);
+      if (cut === "hook") {
+        assert.equal((await endpoint(id, "/test/continue-stream", { ...owner, method: "POST" })).status, 200);
+        await frameUntil(c, f => f.type === "event" && f.eventType === "fixture_before_draft_settlement");
+      }
+      if (cut === "rollback") {
+        const before = (await read()).body.messages;
+        assert.equal((await remove()).status, 500);
+        assert.equal((await marker()).id, pending.id, "marker clearance rolled back");
+        assert.deepEqual((await read()).body.messages, before);
+      }
+      cutoff = c.frames.length;
+      assert.deepEqual(await remove(), { status: 200, body: { success: true } });
+      assert.equal(await marker(), null);
+      assert.equal((await remove()).status, 404);
+      assert(!(await read()).body.messages.some(m => m.id === pending.id));
+      if (!park) {
+        assert.equal((await endpoint(id, cut === "hook" ? "/test/continue-delete-hook" : "/test/continue-stream", { ...owner, method: "POST" })).status, 200);
+        const end = await waitFor(id, s => s.status.state === "idle");
+        await frameUntil(c, f => f.type === "thread_status" && f.status.state === "idle" && f.status.since === end.status.since);
+        assert(!c.frames.slice(cutoff).some(f => f.message_id === pending.id));
+      }
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    if (park) await waitFor(id, s => s.status.state === "failed" && s.status.reason === "execution_lost", { timeout: 8000 });
+    const after = (await read()).body.messages;
+    assert(!after.some(m => m.id === pending.id || m.parent_id === pending.id ||
+      m.tool_call_id === "deleted-draft-tool" || m.tool_calls?.includes("deleted-draft-tool")));
+    assert.equal(await marker(), null);
+    if (!nested) {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const kv = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='kv'", id.thread);
+      assert.equal(kv.length ? JSON.parse(kv[0].payload).fixture : undefined, undefined, "late record tool did not run");
+    }
+    for (const m of previous.messages) assert.deepEqual(after.find(x => x.id === m.id), m);
+    const next = await turn(id, nested ? JSON.stringify({ name: "subprompt_vision", question: "independent draft next" }) : "independent next",
+      s => s.status.state === "idle" && s.messages.length > after.length &&
+        s.messages.at(-1)?.content === (nested ? "fixture done" : "fixture-ok"));
+    assert(!next.messages.some(m => m.id === pending.id));
+  }
+});
+
 test("workerd recovery settles the published root and nested draft identities without replay", async () => {
   const owner = { token: "fixture-owner" };
   for (const nested of [false, true]) {

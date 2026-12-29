@@ -2,6 +2,7 @@ import { effectClaimPatch } from "./effect-claim-patch.mjs";
 import { rootReasoningProvenancePatch } from "./root-reasoning-provenance-patch.mjs";
 import { nestedReasoningProvenancePatch } from "./nested-reasoning-provenance-patch.mjs";
 import { activeDeletionPatch } from "./active-deletion-patch.mjs";
+import { pendingModelDeletionPatch } from "./pending-model-deletion-patch.mjs";
 import { queuedPromptRecordPatch } from "./queued-prompt-record-patch.mjs";
 import { subpromptRecordPatch } from "./subprompt-record-patch.mjs";
 import { scopedBootstrapDeclarations, scopedBootstrapPatch } from "./scoped-bootstrap-patch.mjs";
@@ -641,6 +642,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = scopedAccountValuesPatch(part, source, replace);
     source = scopedDefinitionGraphPatch(part, source, replace);
     source = effectClaimPatch(part, source, replace);
+    source = pendingModelDeletionPatch(part, source, replace);
     if (part === "runtime") {
       // Both root and nested requests use the same context assembly. Keep
       // progressive skill disclosure before the system hook and out of history.

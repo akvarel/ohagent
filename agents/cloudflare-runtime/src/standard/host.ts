@@ -52,6 +52,7 @@ export interface StandardEndpointIngress {
   pauseFixtureHandoffAfterCommit?(content: string, env: StandardEnv): Promise<void> | undefined;
   pauseFixtureQueuedHandoffAfterResult?(name: string, env: StandardEnv): Promise<void> | undefined;
   beforeFixtureEffectClaimCommit?(effect: ScheduledEffect): void;
+  beforeFixtureDraftDeletionCommit?(draft: Message, messages: readonly Message[]): void;
   fixtureRecoveryAlarmMs?(env: StandardEnv): number | undefined;
   deferFixtureScopedKick?(env: StandardEnv): boolean;
   failFixtureDeletionAfterFence?(req: Request): boolean;
@@ -435,7 +436,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         ingress?.testClientApi ? ingress.afterFixtureProviderOriginWrite : undefined,
         ingress?.testClientApi && ingress.pauseFixtureQueuedHandoffAfterResult
           ? name => ingress.pauseFixtureQueuedHandoffAfterResult?.(name, env) : undefined,
-        ingress?.testClientApi ? ingress.beforeFixtureEffectClaimCommit : undefined);
+        ingress?.testClientApi ? ingress.beforeFixtureEffectClaimCommit : undefined,
+        ingress?.testClientApi ? ingress.beforeFixtureDraftDeletionCommit : undefined);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }

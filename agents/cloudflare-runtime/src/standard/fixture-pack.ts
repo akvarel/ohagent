@@ -66,7 +66,7 @@ const grandchildAgent = defineAgent({ name: "grandchild_probe", description: "Sy
   sideA: { prompt: "probe_prompt", stopOnResponse: true }, sideB: { human: true } });
 const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Synthetic probe",
   prompt: "Deterministic standard agent fixture", model: "scripted", includeChat: true,
-  tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe", "queue_handoff"], hooks: ["fixture_system", "fixture_handoff_rollback"] });
+  tools: ["arithmetic", "record", "recall", "schedule", "scope_probe", "probe", "@fixtures/secondary/probe", "queue_handoff"], hooks: ["fixture_system", "fixture_handoff_rollback", "fixture_model_delete_hook"] });
 const model = defineModel({ name: "scripted", model: "scripted", provider: (_config, context) => {
   async function generate(req: ProviderRequest): Promise<ProviderResponse> {
     const usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -95,7 +95,7 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
   return { name: "Fixture", specificationVersion: "1", generate, async stream(request) {
     const last = request.messages.at(-1);
     const input = last?.role === "user" ? JSON.stringify(last.content) : "";
-    if (!input.includes("stream-reply-fixture") && !input.includes("stream-error-fixture") && !input.includes("stream-stop-fixture") && !input.includes("stream-settle-failure-fixture"))
+    if (!input.includes("stream-reply-fixture") && !input.includes("stream-error-fixture") && !input.includes("stream-stop-fixture") && !input.includes("stream-settle-failure-fixture") && !input.includes("stream-delete-fixture"))
       return fixtureProviderStream(await generate(request));
     if (input.includes("stream-stop-fixture") || input.includes("stream-settle-failure-fixture")) {
       const n = await context?.state?.getValue("stream-recovery-count") as number | null;
@@ -122,9 +122,14 @@ const model = defineModel({ name: "scripted", model: "scripted", provider: (_con
         if (Date.now() >= until) throw Error("Stream fixture gate timed out");
         await new Promise(resolve => setTimeout(resolve, 10));
       }
-      yield { type: "content-delta", delta: input.includes("stream-settle-failure-fixture") ? "rollback answer" : "answer" };
+      yield { type: "content-delta", delta: input.includes("stream-settle-failure-fixture") ? "rollback answer" :
+        input.includes("stream-delete-fixture-hook") ? "hook answer" : "answer" };
       yield { type: "reasoning-delta", delta: "done" };
-      yield { type: "finish", finishReason: "stop", usage: { promptTokens: 7, completionTokens: 8, totalTokens: 15 },
+      if (input.includes("stream-delete-fixture")) {
+        yield { type: "tool-call-start", id: "deleted-draft-tool", name: "record" };
+        yield { type: "tool-call-done", id: "deleted-draft-tool", arguments: {} };
+      }
+      yield { type: "finish", finishReason: input.includes("stream-delete-fixture") ? "tool_calls" : "stop", usage: { promptTokens: 7, completionTokens: 8, totalTokens: 15 },
         reasoningDetails: [{ type: "encrypted", id: "fixture-detail", data: "fixture-opaque" }] };
     })();
   } };
@@ -223,6 +228,18 @@ const fixtureSystem = defineHook({
   id: "fixture_system", hook: "after_system_message",
   async execute(_state, systemMessage) { return systemMessage + " / fixture-hook"; },
 });
+const fixtureModelDeleteHook = defineHook({ id: "fixture_model_delete_hook", hook: "before_create_message",
+  async execute(state, message) {
+    if (message.role === "assistant" && message.content === "visible hook answer") {
+      state.emit("fixture_before_draft_settlement", null);
+      const until = Date.now() + 3000;
+      while (!await state.getValue("continue-delete-hook")) {
+        if (Date.now() >= until) throw Error("Deletion fixture hook gate timed out");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    return message;
+  } });
 const fixtureMessageCommit = defineHook({
   id: "fixture_message_commit", hook: "after_create_message",
   async execute(state, message) {
@@ -437,7 +454,7 @@ export const fixturePack: PackedModule = {
     reasoning_echo: async () => reasoningEcho, tool_order_throw: async () => orderThrow, tool_order_follow: async () => orderFollow, tool_order_nested_follow: async () => orderNestedFollow,
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
     transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },
-  hooks: { skill_projection_system: async () => skillProjectionHook, account_flags_hook: async () => accountFlagsHook, account_flags_creation_hook: async () => accountFlagsCreationHook, account_flags_child_created: async () => accountFlagsChildCreated, required_env_system: async () => requiredEnvHook, handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit,
+  hooks: { skill_projection_system: async () => skillProjectionHook, account_flags_hook: async () => accountFlagsHook, account_flags_creation_hook: async () => accountFlagsCreationHook, account_flags_child_created: async () => accountFlagsChildCreated, required_env_system: async () => requiredEnvHook, handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit, fixture_model_delete_hook: async () => fixtureModelDeleteHook,
     fixture_handoff_rollback: async () => fixtureHandoffRollback, fixture_queued_result: async () => fixtureQueuedResult, fixture_depth: async () => fixtureDepth, snapshot_system: async () => snapshotSystem,
     order_started: async () => orderStarted, order_before: async () => orderBefore, order_failure: async () => orderFailure,
     order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter, root_extension_filter: async () => rootExtensionFilter,
@@ -562,6 +579,10 @@ export const fixturePack: PackedModule = {
     }),
     "test/stream-recovery.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json(await state.getValue("stream-recovery-count"))),
+    "test/continue-delete-hook.post": async () => defineThreadEndpoint(async (_req, state) => {
+      await state.setValue("continue-delete-hook", true);
+      return Response.json({ ok: true });
+    }),
     "test/continue-stream.post": async () => defineThreadEndpoint(async (_req, state) => {
       await state.setValue("continue-model-stream", true);
       return Response.json({ ok: true });

@@ -8,6 +8,7 @@ import { secondaryFixture } from "./secondary-fixture";
 
 let failedFirstWrite = false;
 let failedMessageDeletion = false;
+let failedDraftDeletion = false;
 let failedScopedQueue = false;
 let failedEffectClaim = false;
 const directoryProfiles = new Map<string, unknown>();
@@ -51,6 +52,12 @@ const host = standardHost(new Map([
     },
     beforeFixtureModelSettlement(message) {
       if (message.content === "visible rollback answer") throw Error("Injected model settlement transaction failure");
+    },
+    beforeFixtureDraftDeletionCommit(draft, messages) {
+      if (!failedDraftDeletion && messages.some(m => m.role === "user" && m.content === "stream-delete-fixture-rollback")) {
+        failedDraftDeletion = true;
+        throw Error("Injected draft deletion transaction failure");
+      }
     },
     beforeFixtureEffectClaimCommit(effect) {
       if (!failedEffectClaim && (effect.args as { label?: string })?.label === "rollback") {
