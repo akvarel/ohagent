@@ -330,6 +330,35 @@ test("QuickJS clones arguments, host bridge values and export results in workerd
   assert.equal(late.body.result, 42);
 });
 
+test("QuickJS clones ArrayBuffer across arguments, globals, imports, bridges and results", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/binary-clone", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.deepEqual(body, { status: "success",
+    result: { input: [9, 255, 7], supplied: [8, 32], imported: [7, 42], got: [6, 52], other: [5, 62], empty: [] },
+    calls: [[[9, 255, 7], []], [[8, 32], [7, 42]]],
+    reports: [[6, 52]], handleReports: [[6, 52]], logs: [[[5, 62]]],
+    originals: [[0, 255, 7], [31, 32], [41, 42], [51, 52], [61, 62]] });
+});
+
+test("QuickJS decodes only supported binary types, independently of constructor properties", async () => {
+  const id = await make("handler_probe");
+  const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });
+  const typed = await run("typed-clone");
+  assert.equal(typed.status, 200);
+  assert.deepEqual(typed.body, { status: "success", calls: 1, backing: [99, 2, 255, 88],
+    copied: [5, 255], big: ["-9", "123456789012345"], floats: ["-0", "NaN", "Infinity", "-Infinity"],
+    clamped: [255, 0, 4] });
+  for (const name of ["typed-wire-reject", "binary-wire-reject"]) {
+    const rejected = await run(name);
+    assert.equal(rejected.status, 200);
+    assert.equal(rejected.body.calls, 0, name);
+    assert.equal(rejected.body.status, "error", name);
+    assert.equal(rejected.body.error.name, "SerializationError", name);
+  }
+  assert.equal((await run("value")).body.result, 42);
+});
+
 test("QuickJS keeps module-only bindings off the ambient global and uses fresh guest state", async () => {
   const id = await make("handler_probe");
   const { status, body } = await endpoint(id, "/test/code/isolate", { token: "fixture-owner" });

@@ -459,6 +459,87 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     execution.terminate();
     return Response.json(await execution);
   }
+  if (scenario === "binary-clone") {
+    const input = new Uint8Array([0, 255, 7]).buffer;
+    const supplied = new Uint8Array([31, 32]).buffer;
+    const imported = new Uint8Array([41, 42]).buffer;
+    const resultBuffer = new Uint8Array([51, 52]).buffer;
+    const asyncBuffer = new Uint8Array([61, 62]).buffer;
+    const asBytes = (value: unknown) => value instanceof ArrayBuffer ? [...new Uint8Array(value)] : null;
+    const calls: unknown[] = [];
+    const reports: unknown[] = [];
+    const execution = state.runCode(`
+      import { imported, sync, later } from "fixture";
+      export default async input => {
+        new Uint8Array(input)[0] = 9;
+        new Uint8Array(supplied)[0] = 8;
+        new Uint8Array(imported)[0] = 7;
+        const got = sync(input, new ArrayBuffer(0));
+        const other = await later(supplied, imported);
+        new Uint8Array(got)[0] = 6;
+        new Uint8Array(other)[0] = 5;
+        report(got); console.log(other);
+        return { input, supplied, imported, got, other, empty: new ArrayBuffer(0) };
+      };
+    `, { language: "javascript", execute: { args: [input] }, globals: { supplied },
+      imports: { fixture: { imported, sync(...args: unknown[]) {
+        calls.push(args.map(asBytes));
+        if (args[0] instanceof ArrayBuffer) new Uint8Array(args[0])[0] = 99;
+        return resultBuffer;
+      }, async later(...args: unknown[]) {
+        calls.push(args.map(asBytes)); return asyncBuffer;
+      } } }, report: value => reports.push(asBytes(value)) });
+    const outcome = await execution;
+    if (outcome.status !== "success") return Response.json(outcome);
+    return Response.json({ status: outcome.status,
+      result: Object.fromEntries(Object.entries(outcome.result as Record<string, unknown>)
+        .map(([key, value]) => [key, asBytes(value)])),
+      calls, reports, handleReports: execution.reports.map(asBytes),
+      logs: outcome.logs.map(log => log.args.map(asBytes)),
+      originals: [input, supplied, imported, resultBuffer, asyncBuffer].map(asBytes) });
+  }
+  if (scenario === "typed-clone") {
+    let calls = 0;
+    const backing = new Uint8Array([99, 2, 255, 88]);
+    const view = backing.subarray(1, 3);
+    Object.defineProperty(view, "constructor", { value: { name: "Date" } });
+    const outcome = await state.runCode(`
+      export default value => {
+        if (!(value instanceof Uint8Array)) throw Error("wrong input kind");
+        value[0] = 5;
+        Object.defineProperty(value, "constructor", { value: { name: "Date" } });
+        const copied = echo(value);
+        return { copied, big: new BigInt64Array([-9n, 123456789012345n]),
+          floats: new Float64Array([-0, NaN, Infinity, -Infinity]),
+          clamped: new Uint8ClampedArray([300, -1, 4]) };
+      };
+    `, { language: "javascript", execute: { args: [view] },
+      globals: { echo(value: unknown) { calls++; return value; } } });
+    if (outcome.status !== "success") return Response.json({ ...outcome, calls });
+    const { copied, big, floats, clamped } = outcome.result as {
+      copied: Uint8Array; big: BigInt64Array; floats: Float64Array; clamped: Uint8ClampedArray;
+    };
+    return Response.json({ status: outcome.status, calls, backing: [...backing],
+      copied: copied instanceof Uint8Array ? [...copied] : null,
+      big: big instanceof BigInt64Array ? [...big].map(String) : null,
+      floats: floats instanceof Float64Array ? [...floats].map(v => Object.is(v, -0) ? "-0" : String(v)) : null,
+      clamped: clamped instanceof Uint8ClampedArray ? [...clamped] : null });
+  }
+  if (scenario === "typed-wire-reject" || scenario === "binary-wire-reject") {
+    let calls = 0;
+    // Fixed malformed wire data exercises the receiver without calling a host API.
+    const wire = scenario === "typed-wire-reject" ? { $: "t", t: "Date", v: ["1"] } :
+      { $: "r", v: [256] };
+    const outcome = await state.runCode(`
+      JSON.stringify = () => ${JSON.stringify(JSON.stringify(wire))};
+      export default () => {
+        try { sink(1); } catch (e) { return 42; }
+        return 0;
+      };
+    `, { language: "javascript", globals: { sink() { calls++; } } });
+    // The guest also forged its final export; only rejection/no host call matters.
+    return Response.json({ status: outcome.status, calls, error: outcome.error });
+  }
   if (scenario !== "clone") return Response.json({ error: "Unknown fixture scenario" }, { status: 404 });
 
   const args = { list: ["original"], set: new Set(["host"]) };
