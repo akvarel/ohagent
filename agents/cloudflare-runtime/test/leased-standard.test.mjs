@@ -50,8 +50,31 @@ async function start() {
       queueConsumers: { delivery: { maxBatchSize: 1, maxBatchTimeout: 0.1 } },
       queueProducers: { JOBS: { queueName: "delivery" } } },
     { name: "network-fixture", modules: true, bindings: { CASES: JSON.stringify(cases), LEASE_SECRET: secret },
-      script: `const observations = { claims: [], requests: [], completions: [] };
+      durableObjects: { COMPLETION_LEDGER: { className: "CompletionLedger", useSQLite: true } },
+      script: `import { DurableObject } from "cloudflare:workers";
+        const observations = { claims: [], requests: [], completions: [] };
         let configs;
+        // A separate synthetic authority owns this ledger, not the runner DO.
+        // Exact duplicate completions are acknowledged without a new row.
+        export class CompletionLedger extends DurableObject {
+          constructor(state,env) {
+            super(state,env);
+            this.storage = state.storage;
+            this.storage.sql.exec("CREATE TABLE IF NOT EXISTS committed (key TEXT PRIMARY KEY, payload TEXT NOT NULL, receipt TEXT NOT NULL)");
+          }
+          async fetch(req) {
+            const {key,body} = await req.json();
+            const payload = JSON.stringify(body);
+            const state = this.storage.transactionSync(() => {
+              const previous = this.storage.sql.exec("SELECT payload FROM committed WHERE key=?",key).toArray()[0];
+              if (previous) return previous.payload === payload ? "duplicate" : "conflict";
+              this.storage.sql.exec("INSERT INTO committed VALUES(?,?,?)",key,payload,crypto.randomUUID());
+              return "committed";
+            });
+            await this.storage.sync();
+            return Response.json({state});
+          }
+        }
         export default { async fetch(req, env) {
           configs ??= JSON.parse(env.CASES);
           const url = new URL(req.url);
@@ -77,6 +100,14 @@ async function start() {
                   req.headers.get("idempotency-key") !== "run-v1:" + expected.jobId)
                 return new Response(null, {status:409});
               observations.completions.push(body);
+              if (config.commitCompletion) {
+                const key = "run-v1:" + expected.jobId;
+                const name = JSON.stringify([expected.tenantId, expected.jobId]);
+                const ledger = env.COMPLETION_LEDGER.get(env.COMPLETION_LEDGER.idFromName(name));
+                const committed = await ledger.fetch("http://ledger/commit",{method:"POST",body:JSON.stringify({key,body})});
+                const {state} = await committed.json();
+                if (state !== "committed" && state !== "duplicate") return new Response(null,{status:409});
+              }
               if (config.rejectComplete) return new Response(null, {status:503});
               return Response.json({state:"accepted"});
             }
@@ -329,6 +360,125 @@ test("committed attempt survives lost completion across workerd restart; stale o
   const rows = await database(id);
   assert.equal(rows.filter(r => r.kind === "thread").length, 1);
   assert(!JSON.stringify(rows).includes(secret));
+});
+
+// These faults are injected into the real SQLite document table, not a mock
+// store or a provider exception. The trigger runs within the receipt write.
+async function receiptFault(id, completed) {
+  const db = await mf.unsafeGetDurableObjectStorage("leased-standard", "LeasedJob", { name: shard(id) });
+  await db.exec(`CREATE TRIGGER fixture_receipt_fault AFTER INSERT ON sa_documents
+    WHEN NEW.kind = 'leased_standard_attempt_v1' AND
+      json_extract(NEW.payload, '$.generation') = 2 AND
+      json_type(NEW.payload, '$.result') IS ${completed ? "NOT NULL" : "NULL"}
+    BEGIN SELECT RAISE(ABORT, 'fixture_receipt_fault'); END`);
+}
+async function clearReceiptFault(id) {
+  const db = await mf.unsafeGetDurableObjectStorage("leased-standard", "LeasedJob", { name: shard(id) });
+  await db.exec("DROP TRIGGER fixture_receipt_fault");
+}
+function readAttempt(rows) { return JSON.parse(rows.find(r => r.kind === "leased_standard_attempt_v1").payload); }
+
+test("leased pre-dispatch write rollback preserves prior attempt and allows exact retry", async () => {
+  const id = "rollback-before-dispatch";
+  const first = await claim(id);
+  await configure(id, {claim:first});
+  assert.equal(await deliver(id), "ack");
+  const prior = await database(id);
+  assert.deepEqual(readAttempt(prior).result, {kind:"invoice",totalMinor:37});
+  const next = await claim(id,{generation:2,dispatchId:"dispatch-2"},{case:id,cents:41});
+  await receiptFault(id, false);
+  const baseline = await observations();
+  await configure(id,{claim:next});
+  assert.equal(await deliver(id),"retry");
+  assert.deepEqual(await database(id),prior,"old receipt and every conversation row roll back together");
+  const failed = await observations();
+  assert.equal(failed.requests.length,baseline.requests.length);
+  assert.equal(failed.completions.length,baseline.completions.length);
+  await restart();
+  assert.deepEqual(await database(id),prior,"rollback survives eviction");
+  await clearReceiptFault(id);
+  assert.equal(await deliver(id),"ack","no started checkpoint, so exact generation can retry");
+  const observed = await observations();
+  assert.equal(observed.requests.length,1);
+  assert.equal(observed.completions.length,1);
+  assert.deepEqual(observed.completions[0].result,{kind:"invoice",totalMinor:41});
+  const after = await database(id);
+  assert.equal(readAttempt(after).generation,2);
+  assert.equal(after.filter(r=>r.kind==="thread").length,1);
+  assert(!after.some(r=>r.id && prior.some(old=>old.id===r.id)),"prior history removed only on committed replacement");
+});
+
+test("leased final receipt write rollback forbids same-generation inference replay", async () => {
+  const id = "rollback-after-calculation", fields={operation:"demo.standard.calculate"};
+  const first = await claim(id,fields,{case:id,cents:37,quantity:3});
+  await configure(id,{claim:first});
+  assert.equal(await deliver(id),"ack");
+  const next = await claim(id,{...fields,generation:2,dispatchId:"dispatch-2"},{case:id,cents:41,quantity:3});
+  await receiptFault(id,true);
+  const baseline = await observations();
+  await configure(id,{claim:next});
+  assert.equal(await deliver(id),"retry");
+  const seen = await observations();
+  assert.equal(seen.requests.length-baseline.requests.length,2);
+  assert.equal(seen.completions.length,baseline.completions.length,"no completion before durable result receipt");
+  const rows = await database(id);
+  assert.equal(readAttempt(rows).generation,2);
+  assert.equal(readAttempt(rows).result,undefined);
+  const history=JSON.parse(rows.find(r=>r.kind==="messages").payload);
+  assert.deepEqual(history.map(m=>m.role),["user","assistant","tool","assistant"]);
+  assert.equal(history[2].tool_status,"success");
+  assert.deepEqual(JSON.parse(history[3].content),{kind:"invoice",totalMinor:123});
+  await restart();
+  assert.deepEqual(await database(id),rows);
+  await clearReceiptFault(id);
+  assert.equal(await deliver(id),"retry","a full conversation is not a committed attempt result");
+  assert.equal((await observations()).requests.length,0);
+  assert.equal((await observations()).completions.length,0);
+  const newer = await claim(id,{...fields,generation:3,dispatchId:"dispatch-3"},{case:id,cents:41,quantity:3});
+  await configure(id,{claim:newer});
+  assert.equal(await deliver(id),"ack");
+  const recovered=await observations();
+  assert.equal(recovered.requests.length,2);
+  assert.equal(recovered.completions.length,1);
+  assert.deepEqual(recovered.completions[0].result,{kind:"invoice",totalMinor:123});
+  const after=await database(id);
+  assert.equal(readAttempt(after).generation,3);
+  assert.equal(after.filter(r=>r.kind==="thread").length,1);
+  assert(!JSON.stringify(after).includes(secret));
+});
+
+test("authority commits before an unsuccessful acknowledgement; retry makes no new model call or ledger write", async () => {
+  const id = "authority-commit-lost-ack";
+  const first = await claim(id,{operation:"demo.standard.calculate"},{case:id,cents:21,quantity:4});
+  await configure(id,{claim:first,commitCompletion:true,rejectComplete:true});
+  async function ledger() {
+    const db = await mf.unsafeGetDurableObjectStorage("network-fixture","CompletionLedger",{
+      name:JSON.stringify(["tenant-1",id])});
+    return db.exec("SELECT key,payload,receipt FROM committed ORDER BY key");
+  }
+  const baseline = await observations();
+  assert.equal(await deliver(id),"retry","authority response fails after its durable commit");
+  const failed = await observations();
+  assert.equal(failed.requests.length-baseline.requests.length,2);
+  assert.equal(failed.completions.length-baseline.completions.length,1);
+  const local = await database(id);
+  const saved = await ledger();
+  assert.equal(saved.length,1);
+  assert.equal(saved[0].key,"run-v1:"+id);
+  assert.match(saved[0].receipt,/^[a-f0-9-]{36}$/);
+  assert.deepEqual(JSON.parse(saved[0].payload),failed.completions.at(-1));
+  assert.deepEqual(JSON.parse(saved[0].payload).result,{kind:"invoice",totalMinor:84});
+  assert.deepEqual(readAttempt(local).result,{kind:"invoice",totalMinor:84});
+  await configure(id,{claim:first,commitCompletion:true});
+  await restart();
+  assert.deepEqual(await ledger(),saved,"business-side row survives independently of runner restart");
+  assert.deepEqual(await database(id),local);
+  assert.equal(await deliver(id),"ack");
+  const retry=await observations();
+  assert.equal(retry.requests.length,0);
+  assert.deepEqual(retry.completions,[JSON.parse(saved[0].payload)]);
+  assert.deepEqual(await ledger(),saved,"exact completion replay must not create another record");
+  assert.deepEqual(await database(id),local,"cached result requires no change to conversation history");
 });
 
 test("invalid, echoed or ambiguous model results cannot become completions or replay a generation", async () => {

@@ -1475,6 +1475,26 @@ provider calls (including actual eviction while the provider waits), concurrent 
 authorized new generation. The durable synthetic history, attempt receipt
 and empty thread environment are inspected. No real documents, tokens,
 OpenRouter calls, Flatly ledger, Cloudflare account or deployment are involved.
+Two additional fault cuts use real SQLite AFTER INSERT triggers on the
+attempt receipt in workerd. A failed generation-replacement checkpoint
+rolls back the previous conversation and receipt together, performs no
+inference or completion, and permits the exact new generation to retry
+after restart. A failed final receipt write leaves the started generation
+and its completed diagnostic conversation (including the QuickJS tool);
+that conversation is not a completion receipt. The same generation never
+replays inference, even after restart and removal of the fault. Only a
+newer authoritative generation can attempt the computation again.
+Removing the outer checkpoint transaction makes the first test fail.
+
+A separate synthetic authority owns its own SQLite ledger and commits
+the proposed record before returning HTTP 503. It persists across workerd
+restart, accepts only the exact duplicate completion for that ledger key,
+and retains its original receipt and record without another business write.
+The runner reuses its committed result, performs zero new model calls and
+does not alter conversation history. This verifies the composed recovery
+contract in the fixture, not the actual Flatly ledger, guaranteed delivery
+or exactly-once external effects across different generations.
+
 Production lease transport/authorization and key rotation, plaintext document
 retention/encryption policy beyond the current per-thread env encryption,
 actual packaged Flatly agent and broader tool/multicall/attachment execution beyond the bounded one-tool profile
@@ -1491,7 +1511,7 @@ within an authorized lease budget remain open.
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and remaining active message deletion boundaries (published pending model and input IDs, creation-hook races and stale unclaimed handler iteration verified), other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | [Agent Skills](https://standardagentspec.org/0.2.0/specification/threads/#74-agent-skills) | Private library methods, durable owner/tenant isolation across packages, validated YAML/paths, opt-in mutation authorization, disabled filtering, actual handler access and restart verified. Root/nested ambient name-description projection and explicit tool disclosure are verified, without implicit body reads. Remaining: real owner authorization, scope/freshness races and broader resource limits, optional reviewed shared library if exposed. Ordinary tenant code must never mutate shared skills. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass, including reentrant callbacks during codec and async resolution, post-fault effect fencing and checkpoint classification. Remaining: broader isolation coverage, diagnostics, other clone types and graph semantics (standalone ArrayBuffer, representative typed arrays, special record keys, signed zero, invalid dates and host-to-guest native Promise values verified), and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
-| Flatly wiring | Local workerd Queue → authenticated synthetic claim/decrypt in a job-scoped DO → one-call trusted Standard JSON proposal, or two calls with one reviewed QuickJS calculation → fenced synthetic completion is verified, including attempt reuse after rejected completion acknowledgement and no replay after interrupted generation. Remaining: real Flatly transport/permissions/current-generation checks and delegated result token, key rotation, real agent/package and broader multicall/tool/attachment support, document retention policy, and a separately authorized dev Worker end-to-end run. No production deployment. |
+| Flatly wiring | Local workerd Queue → authenticated synthetic claim/decrypt in a job-scoped DO → one-call trusted Standard JSON proposal, or two calls with one reviewed QuickJS calculation → fenced synthetic completion is verified, including attempt reuse after rejected completion acknowledgement and no replay after interrupted generation. Real SQLite receipt-write failure, generation-replacement rollback, final-result fencing and exact replay after a separately durable synthetic authority commit followed by HTTP 503 are verified across restart. Remaining: real Flatly transport/permissions/current-generation checks and delegated result token, key rotation, real agent/package and broader multicall/tool/attachment support, document retention policy, and a separately authorized dev Worker end-to-end run. No production deployment. |
 
 The UserState and related user endpoints are currently described as a draft
 rather than a frozen spec surface. Optional runtime streams are not exposed.
