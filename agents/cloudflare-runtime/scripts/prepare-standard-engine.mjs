@@ -240,13 +240,14 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         }
     }`);
       source = replace(source, "    pending.add(deferred);", `    pending.add(deferred);
-    const open = () => context.alive && pending.has(deferred) && deferred.alive && !bridgeHeapFailures.has(context);
+    const active = () => context.alive && pending.has(deferred) && deferred.alive;
+    const open = () => active() && !bridgeHeapFailures.has(context);
     const reject = (error) => {
-        if (!open())
+        if (!active())
             return;
         // A failed native transfer is terminal for this execution. Do not
         // allocate a new guest error or let a catch block hide the heap limit.
-        if (error instanceof GuestHeapLimitError) {
+        if (bridgeHeapFailures.has(context) || error instanceof GuestHeapLimitError) {
             bridgeHeapFailures.add(context);
             guestWaiters.get(context)?.();
             return;
@@ -266,6 +267,10 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
             return;
         try {
             marshalIn(context, codec, value).consume(deferred.resolve);
+            // Promise resolution can invoke a guest then getter. Wake the
+            // parked pump even when that getter latched a bridge failure.
+            if (bridgeHeapFailures.has(context))
+                guestWaiters.get(context)?.();
         }
         catch (error) {
             reject(error);
@@ -366,9 +371,14 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         error: { name: 'InternalError', message: \`\${OUT_OF_MEMORY}: memory limit \${memoryLimitBytes} bytes\` },
     });
     const runtime = QuickJS.newRuntime({ memoryLimitBytes: MEMORY_CEILING_BYTES });
+    let context, codec;
     let checkpoints = 0;
     runtime.setInterruptHandler(() => {
         if (handle.termination.requested) return true;
+        // A guest may keep running inside a getter after its nested bridge
+        // failed. Interrupt it at the next checkpoint without replacing the
+        // already-terminal heap failure with a CPU-limit termination.
+        if (context && bridgeHeapFailures.has(context)) return true;
         if (++checkpoints < 1000) return false;
         handle.terminate("Worker sandbox resource limit");
         return true;
@@ -377,8 +387,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     let codec;
     try {
         codec = guestCodec(context);
-        harden(context);`, `    let context, codec;
-    try {
+        harden(context);`, `    try {
         // Build only the fixed VM/codec before lowering the cap. A budget
         // smaller than bootstrap must settle without running guest code or
         // passing a partially created native context to cleanup.

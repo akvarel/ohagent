@@ -5,14 +5,30 @@ export function sandboxTransferPatch(source, replace) {
   if (start < 0 || end < 0) throw Error("Unexpected sandbox input boundary");
   source = source.slice(0, start) + `class GuestHeapLimitError extends Error {}
 const isGuestHeapFailure = error => error?.name === 'InternalError' && error.message === OUT_OF_MEMORY;
+const checkBridgeHeap = context => {
+    if (bridgeHeapFailures.has(context))
+        throw new GuestHeapLimitError();
+};
+// Guest getters and mutable intrinsics can enter a second bridge from
+// inside the codec. The nested bridge latches heap failure but may return
+// undefined to the guest. The outer QuickJS call can then succeed; discard
+// its owned result before decoding, publishing or fulfilling anything.
+const guardTransfer = (context, result) => {
+    if (bridgeHeapFailures.has(context)) {
+        (result.error ?? result.value).dispose();
+        throw new GuestHeapLimitError();
+    }
+    return result;
+};
 
 const unwrapInput = (context, result) => {
+    guardTransfer(context, result);
     try {
         return context.unwrapResult(result);
     }
     catch (error) {
         // Match the native exception read from the pinned QuickJS result.
-        if (isGuestHeapFailure(error))
+        if (bridgeHeapFailures.has(context) || isGuestHeapFailure(error))
             throw new GuestHeapLimitError();
         throw error;
     }
@@ -21,11 +37,12 @@ const unwrapInput = (context, result) => {
 const checkedInputHandle = (context, handle) => {
     const exception = context.ffi.QTS_ResolveException(context.ctx.value, handle.value);
     if (!exception)
-        return handle;
+        return guardTransfer(context, { value: handle }).value;
     handle.dispose();
     return unwrapInput(context, { error: context.getMemory(context.rt.value).heapValueHandle(exception) });
 };
 const marshalIn = (context, codec, value) => {
+    checkBridgeHeap(context);
     const functions = [];
     const json = JSON.stringify(encodeTree(value, functions));
     const tree = checkedInputHandle(context, context.newString(json));
@@ -57,9 +74,16 @@ const marshalIn = (context, codec, value) => {
     encoded.value.dispose();
     return decodeTree(JSON.parse(json));
 };`, `const decodeOutput = (context, encoded) => {
+    guardTransfer(context, encoded);
     if (encoded.error) {
-        const dumped = context.dump(encoded.error);
-        encoded.error.dispose();
+        let dumped;
+        try {
+            dumped = context.dump(encoded.error);
+        }
+        finally {
+            encoded.error.dispose();
+            checkBridgeHeap(context);
+        }
         if (isGuestHeapFailure(dumped))
             throw new GuestHeapLimitError();
         throw new SerializationError(dumped?.message ?? 'Could not serialize guest value');
@@ -69,8 +93,10 @@ const marshalIn = (context, codec, value) => {
 };
 // Bridge argument handles are borrowed. Configured export transfer is
 // handled at settlement below, where the runtime owns the result handle.
-const marshalOut = (context, codec, handle) =>
-    decodeOutput(context, context.callFunction(codec.encode, context.undefined, handle));`);
+const marshalOut = (context, codec, handle) => {
+    checkBridgeHeap(context);
+    return decodeOutput(context, context.callFunction(codec.encode, context.undefined, handle));
+};`);
   source = replace(source, `    try {
         return finish('success', { result: marshalOut(context, codec, value) });
     }

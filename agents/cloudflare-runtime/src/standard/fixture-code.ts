@@ -262,6 +262,60 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     await hostPromise;
     return Response.json(outcome);
   }
+  if (scenario.startsWith("reentrant-bridge-heap-")) {
+    const [path, budget] = scenario.slice("reentrant-bridge-heap-".length).split("-");
+    let loaded = 0, called = 0, continued = 0;
+    const sink: unknown[] = [];
+    // The getter runs inside the guest codec, not before entering the
+    // outer host bridge. Its nested bridge may latch a terminal heap
+    // failure while the outer serialization still produces valid JSON.
+    const value = "({ get amount() { " + (path === "loop" ? "if (!loadValue()) { for (;;) {} }" : "loadValue();") + " return " +
+      (path === "throw" || path === "exportThrow" ? "Symbol('unsupported')" : "7") + "; } })";
+    // A guest may also mutate an intrinsic used by the incoming value
+    // codec; the async decoder executes while the guest turn is parked.
+    const reentrantDecode = path === "decodeSync" || path === "decodeAsync";
+    const source = path === "thenAsync" ? `
+      export default async () => {
+        let nested = false;
+        Object.defineProperty(Object.prototype, "then", { configurable: true, get() {
+          if (!nested) { nested = true; loadValue(); }
+          return undefined;
+        } });
+        const value = await loadObjectAsync();
+        markContinued();
+        return value.amount;
+      };` : reentrantDecode ? `
+      export default async () => {
+        const original = JSON.parse; let nested = false;
+        JSON.parse = (...args) => {
+          if (!nested) { nested = true; loadValue(); }
+          return original(...args);
+        };
+        const value = ${path === "decodeAsync" ? "await loadAsync()" : "loadSmall()"};
+        markContinued();
+        return value;
+      };` : path === "export" || path === "exportThrow" ? "export default " + value :
+      "export default () => { const value = " + value + "; " +
+      (path === "prefix" ? "console.info('before'); report('before'); " : "") +
+      (path === "console" ? "console.info(42, value); " :
+        path === "report" ? "report(value); " :
+        path === "throw" ? "try { consumeValue(value); } catch {} " : "consumeValue(value, 42); ") +
+      "markContinued(); return 42; };";
+    const execution = state.runCode(source, { language: "javascript",
+      memoryLimitBytes: budget === "high" ? 2 * 1024 * 1024 : 256 * 1024,
+      globals: { loadValue() {
+          loaded++;
+          if (path === "cancel") execution.terminate("nested bridge canceled");
+          return "x".repeat(512 * 1024);
+        },
+        loadSmall() { return 42; },
+        loadAsync() { return new Promise<number>(resolve => setTimeout(() => resolve(42), 5)); },
+        loadObjectAsync() { return new Promise<{ amount: number }>(resolve => setTimeout(() => resolve({ amount: 42 }), 5)); },
+        consumeValue(...args: unknown[]) { called++; return args.length; },
+        markContinued() { continued++; } },
+      report(value) { sink.push(value); } });
+    return Response.json({ ...await execution, loaded, called, continued, sink, running: execution.running });
+  }
   if (scenario.startsWith("bridge-arg-heap-")) {
     const mode = scenario.slice("bridge-arg-heap-".length);
     let constructed = 0, called = 0, continued = 0;

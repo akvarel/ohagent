@@ -265,7 +265,27 @@ without invoking the host. Built-in console capture follows the same
 boundary: the healthy call records both arguments and a subsequent log;
 the exhausted call records neither a partial log nor a later log. The
 borrowed guest argument handles remain owned by the native callback.
-Other bridge and near-cap allocation paths are still open.
+The codec can itself execute a guest getter or a mutated intrinsic.
+A nested synchronous bridge may latch a terminal heap fault while its
+outer codec still returns valid JSON. The runtime now checks the
+latched fault at owned native value-transfer boundaries and disposes
+the outer result before invoking a host function, recording a console
+call, emitting a report, resolving a bridge promise, or publishing an
+export result. An ordinary clone error after the nested fault cannot
+mask the memory outcome. Async rejection/reentrant promise resolution
+also wakes the parked pump, and a guest loop after the nested fault
+interrupts at the next engine checkpoint without replacing it with a
+CPU-limit termination. Explicit caller cancellation retains precedence.
+Workerd fixtures exercise object getters during outer arguments,
+console and report capture, export values (including an unsupported
+value), incoming synchronous and asynchronous bridge decoding through a
+mutated intrinsic, a then getter during async bridge resolution, and
+a synchronous loop after failure. The same programs succeed at 2 MiB
+except the intentionally unsupported export; 256 KiB produces the
+effective memory limit and no later effect or result. Completed
+console/report calls before the fault remain visible. Another run on
+the same thread succeeds. Other bridge and near-cap allocation paths,
+including additional structured-clone types, are still open.
 
 The workerd [cancellation tests](https://standardagentspec.org/0.2.0/infrastructure/runtime/#149-conformance-checklist)
 exercise a guest parked at an await boundary, with reports collected in order
@@ -1300,7 +1320,7 @@ capabilities remain unverified.
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and additional active message deletion boundaries, other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | [Agent Skills](https://standardagentspec.org/0.2.0/specification/threads/#74-agent-skills) | Private library methods, durable owner/tenant isolation across packages, validated YAML/paths, opt-in mutation authorization, disabled filtering, actual handler access and restart verified. Root/nested ambient name-description projection and explicit tool disclosure are verified, without implicit body reads. Remaining: real owner authorization, scope/freshness races and broader resource limits, optional reviewed shared library if exposed. Ordinary tenant code must never mutate shared skills. |
-| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
+| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass, including reentrant callbacks during codec and async resolution, post-fault effect fencing and checkpoint classification. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 
 The UserState and related user endpoints are currently described as a draft

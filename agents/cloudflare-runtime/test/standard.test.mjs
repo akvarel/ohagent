@@ -504,6 +504,52 @@ test("QuickJS separates export serialization heap exhaustion from clone errors i
   assert.deepEqual((await run("async", "high")).clone, [32 * 1024, 7, 7]);
 });
 
+test("QuickJS fences reentrant bridge heap failures before outer host effects or export success", async () => {
+  const id = await make("handler_probe");
+  const run = async (path, budget) => {
+    const { status, body } = await endpoint(id, "/test/code/reentrant-bridge-heap-" + path + "-" + budget,
+      { token: "fixture-owner" });
+    assert.equal(status, 200, JSON.stringify({ path, budget, body }));
+    assert.equal(body.running, false, path);
+    assert.equal(body.loaded, 1, path);
+    return body;
+  };
+  for (const path of ["arg", "console", "report", "export", "throw", "exportThrow", "prefix", "decodeSync", "decodeAsync", "thenAsync", "loop"]) {
+    const high = await run(path, "high");
+    if (path === "exportThrow") {
+      assert.equal(high.status, "error", JSON.stringify(high));
+      assert.equal(high.error.name, "SerializationError");
+      assert(!Object.hasOwn(high, "result"));
+    } else {
+      assert.equal(high.status, "success", JSON.stringify({ path, high }));
+      assert.deepEqual(high.result, path === "export" ? { amount: 7 } : 42);
+    }
+    assert.equal(high.called, ["arg", "prefix", "loop"].includes(path) ? 1 : 0, path);
+    assert.equal(high.continued, path.startsWith("export") ? 0 : 1, path);
+    assert.deepEqual(high.logs.map(log => log.args),
+      path === "console" ? [[42, { amount: 7 }]] : path === "prefix" ? [["before"]] : []);
+    assert.deepEqual(high.reports, path === "report" ? [{ amount: 7 }] : path === "prefix" ? ["before"] : []);
+    assert.deepEqual(high.sink, high.reports);
+    const low = await run(path, "low");
+    assert.equal(low.status, "memory", JSON.stringify({ path, low }));
+    assert.equal(low.error.name, "InternalError", path);
+    assert.match(low.error.message, /limit 262144 bytes$/, path);
+    assert(!Object.hasOwn(low, "result"), path);
+    assert.equal(low.called, 0, path);
+    assert.equal(low.continued, 0, path);
+    assert.deepEqual(low.logs.map(log => log.args), path === "prefix" ? [["before"]] : [], path);
+    assert.deepEqual(low.reports, path === "prefix" ? ["before"] : [], path);
+    assert.deepEqual(low.sink, low.reports, path);
+  }
+  const canceled = await run("cancel", "low");
+  assert.equal(canceled.status, "terminated");
+  assert.equal(canceled.error.message, "nested bridge canceled");
+  assert.equal(canceled.called, 0);
+  assert.equal(canceled.continued, 0);
+  assert(!Object.hasOwn(canceled, "result"));
+  assert.equal((await run("arg", "high")).called, 1);
+});
+
 test("QuickJS settles guest bridge argument encoding heap exhaustion in workerd", async () => {
   const id = await make("handler_probe");
   const run = async mode => {
