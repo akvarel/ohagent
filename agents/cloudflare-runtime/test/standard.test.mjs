@@ -330,6 +330,19 @@ test("QuickJS clones arguments, host bridge values and export results in workerd
   assert.equal(late.body.result, 42);
 });
 
+test("QuickJS preserves record keys, signed zero and invalid dates across the bridge", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/record-clone", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  const describe = label => ({ label, special: label, constructor: "data", toString: 7, plain: true,
+    numbers: ["-0", "NaN", "Infinity", "-Infinity", "0"], dates: ["NaN", "0"] });
+  const originals = ["args", "global", "import", "sync", "async"].map(describe);
+  const guest = describe("guest");
+  assert.deepEqual(body, { status: "success", observed: originals,
+    result: [guest, describe("sync"), describe("async")], calls: [guest, guest],
+    reports: [guest], handleReports: [guest], logs: [[guest]], originals });
+});
+
 test("QuickJS clones ArrayBuffer across arguments, globals, imports, bridges and results", async () => {
   const id = await make("handler_probe");
   const { status, body } = await endpoint(id, "/test/code/binary-clone", { token: "fixture-owner" });

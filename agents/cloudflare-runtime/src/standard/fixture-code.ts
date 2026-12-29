@@ -459,6 +459,55 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     execution.terminate();
     return Response.json(await execution);
   }
+  if (scenario === "record-clone") {
+    const make = (label: string) => Object.assign(Object.create(null), {
+      label, nested: Object.fromEntries([["__proto__", { label }], ["constructor", "data"], ["toString", 7]]),
+      numbers: [-0, NaN, Infinity, -Infinity, 0],
+      dates: [new Date(NaN), new Date(0)],
+    });
+    const describe = (value: any) => ({
+      label: value?.label,
+      special: value && Object.hasOwn(value.nested, "__proto__") && value.nested.__proto__.label,
+      constructor: value?.nested.constructor, toString: value?.nested.toString,
+      plain: !!value && Object.getPrototypeOf(value.nested) === Object.prototype,
+      numbers: value?.numbers.map((n: number) => Object.is(n, -0) ? "-0" : String(n)),
+      dates: value?.dates.map((d: Date) => d instanceof Date ? String(d.getTime()) : "not-date"),
+    });
+    const input = make("args"), supplied = make("global"), imported = make("import");
+    const syncValue = make("sync"), asyncValue = make("async");
+    const calls: unknown[] = [], reports: unknown[] = [];
+    const execution = state.runCode(`
+      import { imported, sync, later } from "fixture";
+      export default async input => {
+        const inspect = value => ({
+          label: value.label, special: Object.hasOwn(value.nested, "__proto__") && value.nested.__proto__.label,
+          constructor: value.nested.constructor, toString: value.nested.toString,
+          plain: Object.getPrototypeOf(value.nested) === Object.prototype,
+          numbers: value.numbers.map(n => Object.is(n, -0) ? "-0" : String(n)),
+          dates: value.dates.map(d => d instanceof Date ? String(d.getTime()) : "not-date")
+        });
+        const observed = [input, supplied, imported].map(inspect);
+        const guest = {label: "guest", nested: {["__proto__"]: {label: "guest"}, constructor: "data", toString: 7},
+          numbers: [-0, NaN, Infinity, -Infinity, 0], dates: [new Date(NaN), new Date(0)]};
+        const got = sync(guest), other = await later(guest);
+        observed.push(inspect(got), inspect(other));
+        report(guest); console.log(guest);
+        if (Object.hasOwn(input.nested, "__proto__")) input.nested.__proto__.label = "mutated";
+        return { observed, guest, got, other };
+      };
+    `, { language: "javascript", execute: { args: [input] }, globals: { supplied },
+      imports: { fixture: { imported, sync(value: unknown) {
+        calls.push(describe(value)); return syncValue;
+      }, async later(value: unknown) { calls.push(describe(value)); return asyncValue; } } },
+      report: value => reports.push(describe(value)) });
+    const outcome = await execution;
+    if (outcome.status !== "success") return Response.json(outcome);
+    const result = outcome.result as any;
+    return Response.json({ status: outcome.status, observed: result.observed,
+      result: [result.guest, result.got, result.other].map(describe), calls, reports,
+      handleReports: execution.reports.map(describe), logs: outcome.logs.map(log => log.args.map(describe)),
+      originals: [input, supplied, imported, syncValue, asyncValue].map(describe) });
+  }
   if (scenario === "binary-clone") {
     const input = new Uint8Array([0, 255, 7]).buffer;
     const supplied = new Uint8Array([31, 32]).buffer;
