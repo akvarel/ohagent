@@ -1233,10 +1233,28 @@ other owner and same user ID in another tenant isolation, admin endpoint
 denial, denied mutations, user-less scope, actual handler access, YAML
 validation, disable/replace/enable/remove, thread deletion independent
 of library lifetime, and restart. No shared library is configured in
-this profile. Ambient name/description projection, optional reviewed
-shared scope/precedence if configured, real owner authorization and
-broader mutation/concurrent fault cases remain open. No arbitrary
-untrusted native package isolation is claimed by this adapter.
+this profile. No arbitrary untrusted native package isolation is
+claimed by this adapter.
+
+For progressive disclosure the shared root/nested context assembly
+reads a fresh enabled metadata snapshot before each system-message
+hook. It appends only the owner-provided name and description as a
+labelled JSON data block, using the existing known-secret redactor
+on each value. It never fetches SKILL.md or bundled files for ambient
+context and never silently adds model-facing tools. A declared
+skill-reading tool may explicitly load an applicable skill using
+`state.skills`. Empty libraries, user-less runs and other principals'
+at-rest calls add nothing. Workerd traces verify the same metadata
+in both root and nested requests and their system hooks; bodies and
+scripts appear in the nested provider only after the declared tool
+returns them. Disabled metadata is absent, re-enabled replacement
+metadata is fresh after storage restart, and same-tenant other owner,
+same user ID in another tenant, anonymous and admin at-rest paths
+do not reveal it. The snapshot is per request, not a promise to
+revoke data already assembled or sent. Optional reviewed shared
+scope/precedence if configured, real owner authorization, broader
+mutation/concurrency faults and arbitrary package-authored disclosure
+remain open.
 
 ## Full release: open requirements
 
@@ -1247,7 +1265,7 @@ untrusted native package isolation is claimed by this adapter.
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Named lifecycle create/message/list calls from prompt tools and handlers now honor hidden versus model-visible relationships and pre-claim restart. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Root and nested prompt required-variable gating before context/provider dispatch, nested prompt default isolation, and root/nested function calls with named/queued dispatch and per-call default isolation are verified in the tested cases. Known secret text/output masking is verified for the documented root, nested and tool-declared sources, not arbitrary access or provider payloads. Managed account environment lookup and explicit scoped grants are covered with a synthetic trusted authority; remaining: real account directory integration, broader conditional flag reevaluation and hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and broader scoped graph/bootstrap discovery (direct GET/POST and bounded transitive inheritance covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Named queued handoff between model steps, its committed-before-result restart with/without an untouched successor, and result-committed/claim-cleared restart before run-status settlement (including recorded Stop), and a pre-commit ownership/receipt transaction rollback with/without an untouched successor are verified. Named queued prompt recovery at the nested provider boundary, schema rejection, and originating package scope are verified. Test remaining queued handoff recovery boundaries, broader nested effect recovery, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and additional active message deletion boundaries, other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
-| [Agent Skills](https://standardagentspec.org/0.2.0/specification/threads/#74-agent-skills) | Private library methods, durable owner/tenant isolation across packages, validated YAML/paths, opt-in mutation authorization, disabled filtering, actual handler access and restart verified. Remaining: real owner authorization, ambient metadata projection and on-demand disclosure in model context, broader concurrency and resource limits, optional reviewed shared library if exposed. Ordinary tenant code must never mutate shared skills. |
+| [Agent Skills](https://standardagentspec.org/0.2.0/specification/threads/#74-agent-skills) | Private library methods, durable owner/tenant isolation across packages, validated YAML/paths, opt-in mutation authorization, disabled filtering, actual handler access and restart verified. Root/nested ambient name-description projection and explicit tool disclosure are verified, without implicit body reads. Remaining: real owner authorization, scope/freshness races and broader resource limits, optional reviewed shared library if exposed. Ordinary tenant code must never mutate shared skills. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass. Remaining: broader isolation coverage, diagnostics, other clone types, and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
 

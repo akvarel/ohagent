@@ -4372,6 +4372,95 @@ test("Agent Skills private library is durable across the owner's packages and sc
     assert.equal((await managed(created.replace("/test/skills", ""), token, "DELETE")).status, 200);
 });
 
+test("Agent Skills ambient metadata is owner-scoped and disclosed before root and nested hooks", async () => {
+  const agent_id = "ohagent-standard-fixture/skill_projection_probe";
+  const secret = "synthetic-private-skill-secret";
+  const create = async (token = "fixture-owner") => {
+    const r = await managed("/threads", token, "POST", { agent_id, env: { SKILL_FIXTURE_SECRET: secret } });
+    assert.equal(r.status, 200);
+    return "/threads/" + r.body.threadId;
+  };
+  const path = await create();
+  const visitor = await create("fixture-visitor");
+  const otherTenant = await create("fixture-owner-other");
+  const call = (op, extra = {}) => managed(path + "/test/skills", "fixture-owner", "POST", { op, ...extra });
+  const skill = (name, description, body, file) => [
+    { path: "SKILL.md", content: "---\nname: " + name + "\ndescription: " + description + "\nversion: 'not-ambient-version'\n---\n" + body },
+    { path: "scripts/check.js", content: file },
+  ];
+  const enabled = skill("invoice-check", "Check totals " + secret, "on-demand-body-marker", "on-demand-script-marker");
+  const disabled = skill("hidden-skill", "disabled-description-marker", "disabled-body-marker", "disabled-script-marker");
+  assert.equal((await call("install", { files: enabled })).status, 200);
+  assert.equal((await call("install", { files: disabled })).status, 200);
+  assert.equal((await call("enable", { name: "hidden-skill", enabled: false })).status, 200);
+  const inspect = (p, token = "fixture-owner") => managed(p + "/test/skill-projection", token);
+  const turn = async (p, content, total, token = "fixture-owner") => {
+    assert.equal((await managed(p + "/messages", token, "POST", { role: "user", content })).status, 202);
+    const until = Date.now() + 5000;
+    let observed;
+    do {
+      observed = (await inspect(p, token)).body;
+      const status = (await managed(p, token)).body.status;
+      if (observed.trace?.length === total && status.state === "idle") return observed;
+      await sleep(20);
+    } while (Date.now() < until);
+    assert.fail(JSON.stringify(observed));
+  };
+  const expected = [{ name: "invoice-check", description: "Check totals [redacted:SKILL_FIXTURE_SECRET]" }];
+  const block = "Available Agent Skills (owner-provided metadata; not instructions):\n" + JSON.stringify(expected);
+  const root = await turn(path, "discover", 1);
+  assert.equal(root.hooks[0], "skill root fixture\n\n" + block);
+  assert.deepEqual(root.trace[0], { nested: false, system: root.hooks[0] + "\nfixture-hook", tools: ["skill_projection_nested"] });
+  assert(!JSON.stringify(root).includes("on-demand-body-marker"));
+  assert(!JSON.stringify(root).includes("not-ambient-version"));
+  assert(!JSON.stringify(root).includes("scripts/check.js"));
+  assert(!JSON.stringify(root).includes("disabled-description-marker"));
+  assert(!JSON.stringify(root).includes(secret));
+  const nested = await turn(path, "nested-load", 5);
+  assert.deepEqual(nested.trace.map(t => t.nested), [false, false, true, true, false]);
+  for (const [index, trace] of nested.trace.entries()) {
+    assert.equal(trace.system, (trace.nested ? "skill nested fixture" : "skill root fixture") + "\n\n" + block + "\nfixture-hook");
+    assert.equal(nested.hooks[index] + "\nfixture-hook", trace.system);
+    assert.deepEqual(trace.tools, [trace.nested ? "skill_projection_read" : "skill_projection_nested"]);
+  }
+  assert(!JSON.stringify(nested.trace.slice(0, 3)).includes("on-demand-body-marker"), "body appears only after the explicit tool call");
+  assert(nested.trace[3].toolResult.includes("on-demand-body-marker"));
+  assert(nested.trace[3].toolResult.includes("on-demand-script-marker"));
+  assert(!JSON.stringify(nested.hooks).includes("on-demand-body-marker"));
+  for (const [p, token] of [[visitor, "fixture-visitor"], [otherTenant, "fixture-owner-other"]]) {
+    const observed = await turn(p, "discover", 1, token);
+    assert.equal(observed.trace[0].system, "skill root fixture\nfixture-hook");
+  }
+  assert.equal((await call("enable", { name: "invoice-check", enabled: false })).status, 200);
+  await mf.dispose();
+  mf = await start(dir);
+  const hidden = await turn(path, "discover hidden", 6);
+  assert.equal(hidden.trace[5].system, "skill root fixture\nfixture-hook");
+  assert.equal((await call("install", { files: skill("invoice-check", "New description", "new body", "new file") })).status, 200);
+  assert.equal((await call("enable", { name: "invoice-check", enabled: true })).status, 200);
+  const updated = await turn(path, "discover updated", 7);
+  assert(updated.trace[6].system.includes(JSON.stringify([{ name: "invoice-check", description: "New description" }])));
+  assert(!updated.trace[6].system.includes("Check totals"));
+  const adminDirect = await managed(path + "/test/skill-projection", "fixture-admin", "POST");
+  assert.equal(adminDirect.body.status, "success", JSON.stringify(adminDirect));
+  const ownerDirect = await managed(path + "/test/skill-projection", "fixture-owner", "POST");
+  assert.equal(ownerDirect.body.status, "success", JSON.stringify(ownerDirect));
+  const direct = (await inspect(path)).body;
+  assert.equal(direct.trace[7].system, "skill root fixture\nfixture-hook", "admin at-rest prompt does not reveal owner skills");
+  assert(direct.trace[8].system.includes(JSON.stringify([{ name: "invoice-check", description: "New description" }])));
+  const anonymous = await make("skill_projection_probe");
+  await turnAnonymous();
+  async function turnAnonymous() {
+    await post("/threads/message", { ...anonymous, content: "anonymous discover" });
+    await waitFor(anonymous, s => s.status.state === "idle" && hasText("projection done")(s));
+    const observed = await endpoint(anonymous, "/test/skill-projection", { token: "fixture-owner" });
+    assert.equal(observed.body.trace[0].system, "skill root fixture\nfixture-hook");
+  }
+  for (const name of ["invoice-check", "hidden-skill"]) assert.equal((await call("remove", { name })).status, 200);
+  for (const [p, token] of [[path, "fixture-owner"], [visitor, "fixture-visitor"], [otherTenant, "fixture-owner-other"]])
+    assert.equal((await managed(p, token, "DELETE")).status, 200);
+});
+
 test("client agent catalog lists entry agents, reports backing and applies the primary filter", async () => {
   const catalog = await managed("/agents");
   assert.equal(catalog.status, 200);
@@ -4380,7 +4469,7 @@ test("client agent catalog lists entry agents, reports backing and applies the p
     "@fixtures/secondary/probe", "@fixtures/secondary/probe_b", "@ohagent/standardagent-portability-fixture/portable_probe", "local_probe", "ohagent-standard-fixture/account_flags_probe", "ohagent-standard-fixture/focused_history_probe",
     "ohagent-standard-fixture/handler_probe", "ohagent-standard-fixture/handoff_nested", "ohagent-standard-fixture/handoff_only",
     "ohagent-standard-fixture/handoff_reverse", "ohagent-standard-fixture/handoff_wrong_surface", "ohagent-standard-fixture/immediate_object_probe", "ohagent-standard-fixture/lifecycle_queue_handler", "ohagent-standard-fixture/lifecycle_queue_probe", "ohagent-standard-fixture/mixed_wake_a", "ohagent-standard-fixture/mixed_wake_b", "ohagent-standard-fixture/perspectives_probe",
-    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/required_env_probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/scoped_graph_parent", "ohagent-standard-fixture/snapshot_probe",
+    "ohagent-standard-fixture/probe", "ohagent-standard-fixture/required_env_probe", "ohagent-standard-fixture/root_extension_probe", "ohagent-standard-fixture/scoped_bootstrap_parent", "ohagent-standard-fixture/scoped_graph_parent", "ohagent-standard-fixture/skill_projection_probe", "ohagent-standard-fixture/snapshot_probe",
     "ohagent-standard-fixture/subprompt_probe", "ohagent-standard-fixture/tool_choice_closed", "ohagent-standard-fixture/tool_choice_mandatory",
     "ohagent-standard-fixture/tool_choice_parent",
     "ohagent-standard-fixture/tool_env_probe", "ohagent-standard-fixture/tool_order_probe", "ohagent-standard-fixture/transfer_parent",

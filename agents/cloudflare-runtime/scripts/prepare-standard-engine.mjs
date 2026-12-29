@@ -624,6 +624,12 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = scopedAccountValuesPatch(part, source, replace);
     source = scopedDefinitionGraphPatch(part, source, replace);
     source = effectClaimPatch(part, source, replace);
+    if (part === "runtime") {
+      // Both root and nested requests use the same context assembly. Keep
+      // progressive skill disclosure before the system hook and out of history.
+      source = replace(source, "let system = await this.runtime.renderPrompt(thread, prompt, new Set());",
+        "let system = await this.runtime.renderPrompt(thread, prompt, new Set());\n        system += await this.runtime.ambientSkillMetadata(thread);");
+    }
     await writeFile(target, "// Adapted for ohAgent from @t-works/standardagents-runtime (MIT).\n" + source);
   }
   let declaration = await readFile(join(dist, part + ".d.ts"), "utf8");
