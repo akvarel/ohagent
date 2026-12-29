@@ -3157,6 +3157,107 @@ test("deleting a published model draft fences late chunks, result and tool dispa
   }
 });
 
+test("deleting an accepted pending input fences its materialization and preserves independent work", { timeout: 25000 }, async () => {
+  const owner = { token: "fixture-owner" };
+  for (const [restart, successor] of [[false, false], [false, true], [true, true]]) {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const id = await make("mixed_wake_a");
+    const previous = await turn(id, "prior input", s => s.status.state === "idle" && hasText('"calls":1')(s));
+    const read = () => endpoint(id, "/messages?depth=2&includeSilent=true", owner);
+    const name = JSON.stringify([id.tenant, id.tree]);
+    const stored = async kind => {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const rows = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+      return rows.length ? JSON.parse(rows[0].payload) : null;
+    };
+    const c = connect(await upgrade(id, "", owner));
+    let pending, nextId, filePath;
+    try {
+      const accepted = await endpoint(id, "/messages", { ...owner, method: "POST",
+        data: { role: "user", content: "delete-pending-input", attachments: [
+          { name: "pending.txt", mimeType: "text/plain", data: "YWJj" }
+        ] } });
+      assert.equal(accepted.status, 202);
+      pending = accepted.body.messageId;
+      const frame = await frameUntil(c, f => f.type === "message_data" && f.message_id === pending);
+      assert.equal(frame.data.status, "pending");
+      filePath = frame.data.attachments[0].path;
+      await frameUntil(c, f => f.type === "event" && f.eventType === "fixture_before_pending_input_commit" && f.data.id === pending);
+      assert.deepEqual((await read()).body.messages, previous.messages);
+      if (successor) {
+        const next = await endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content: "independent successor" } });
+        assert.equal(next.status, 202);
+        nextId = next.body.messageId;
+      }
+      const remove = (token = owner.token) => endpoint(id, "/messages/" + pending, { token, method: "DELETE" });
+      assert.equal((await remove("fixture-visitor")).status, 403);
+      assert.deepEqual((await stored("queue")).map(q => q.id), successor ? [pending, nextId] : [pending]);
+      assert.deepEqual(await remove(), { status: 200, body: { success: true } });
+      assert.deepEqual((await stored("queue")).map(q => q.id), successor ? [nextId] : []);
+      assert.equal((await remove()).status, 404);
+      const cutoff = c.frames.length;
+      if (!restart) {
+        assert.equal((await endpoint(id, "/test/continue-delete-hook", { ...owner, method: "POST" })).status, 200);
+        const settled = await waitFor(id, s => s.status.state === "idle" && s.status.since !== previous.status.since &&
+          (!successor || hasText('"calls":2')(s)));
+        await frameUntil(c, f => f.type === "thread_status" && f.status.state === "idle" && f.status.since === settled.status.since);
+        assert(!c.frames.slice(cutoff).some(f => f.message_id === pending));
+      }
+    } finally { c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    if (successor) await waitFor(id, s => s.status.state === "idle" && hasText('"calls":2')(s), { timeout: 8000 });
+    const after = (await read()).body.messages;
+    assert.equal(after.length, previous.messages.length + (successor ? 2 : 0));
+    assert.deepEqual(after.slice(0, previous.messages.length), previous.messages);
+    assert(!after.some(m => m.id === pending));
+    assert.equal((await stored("kv"))["mixed-wake-calls"], successor ? 2 : 1, "no phantom model turn");
+    assert.deepEqual(await stored("queue"), []);
+    if (successor) {
+      assert.equal(after.at(-2).id, nextId);
+      assert.equal(after.at(-2).content, "independent successor");
+      assert(!after.at(-1).content.includes("delete-pending-input"));
+    }
+    const file = await mf.dispatchFetch("http://runtime/standard/threads/" + id.thread + "/fs" + filePath, {
+      headers: { authorization: "Bearer " + owner.token, "x-fixture-tree": id.tree, "x-fixture-tenant": id.tenant }
+    });
+    assert.equal(file.status, 200);
+    assert.equal(await file.text(), "abc");
+    const healthy = await turn(id, "after pending deletion", s => s.status.state === "idle" &&
+      hasText(successor ? '"calls":3' : '"calls":2')(s));
+    assert(!healthy.messages.some(m => m.id === pending));
+  }
+});
+
+test("deleting an already materialized successor prevents its stale handler delivery", { timeout: 15000 }, async () => {
+  const owner = { token: "fixture-owner" };
+  const id = await make("handler_probe");
+  const submit = content => endpoint(id, "/messages", { ...owner, method: "POST", data: { role: "user", content } });
+  assert.equal((await endpoint(id, "/test/serialized-effect", { ...owner, method: "POST", data: { park: false } })).status, 200);
+  await waitFor(id, s => hasText("effect-injected")(s) && !hasText("handler:effect-injected")(s));
+  const blocking = await submit("handler-throw-fixture");
+  const removed = await submit("delete-while-handler-running");
+  const successor = await submit("independent handler successor");
+  assert.equal(blocking.status, 202);
+  assert.equal(removed.status, 202);
+  assert.equal(successor.status, 202);
+  assert.equal((await endpoint(id, "/test/serialized-effect-release", { ...owner, method: "POST" })).status, 200);
+  const started = await waitFor(id, s => hasText("handler:before-throw")(s));
+  assert(started.messages.some(m => m.id === removed.body.messageId && !m.metadata.handler_delivered));
+  assert(started.messages.some(m => m.id === successor.body.messageId && !m.metadata.handler_delivered));
+  assert.equal((await endpoint(id, "/messages/" + removed.body.messageId, { ...owner, method: "DELETE" })).status, 200);
+  assert.equal((await endpoint(id, "/test/continue-handler", { ...owner, method: "POST" })).status, 200);
+  const finished = await waitFor(id, s => s.status.state === "idle" && hasText("handler:independent handler successor")(s));
+  assert(!finished.messages.some(m => m.id === removed.body.messageId || m.content === "handler:delete-while-handler-running"));
+  assert.equal(finished.messages.filter(m => m.content === "handler:independent handler successor").length, 1);
+  assert.equal(finished.messages.find(m => m.id === successor.body.messageId).metadata.handler_delivered, true);
+  await mf.dispose();
+  mf = await start(dir);
+  const saved = (await endpoint(id, "/messages?includeSilent=true", owner)).body.messages;
+  assert.deepEqual(saved, finished.messages);
+});
+
 test("workerd recovery settles the published root and nested draft identities without replay", async () => {
   const owner = { token: "fixture-owner" };
   for (const nested of [false, true]) {

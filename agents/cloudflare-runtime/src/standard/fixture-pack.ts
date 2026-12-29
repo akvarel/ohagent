@@ -29,7 +29,7 @@ import type { ProviderRequest, ProviderResponse, ProviderStreamChunk, DecisionPr
 import { z } from "zod";
 import type { PackedModule } from "./registry";
 
-const mixedWakeA = defineAgent({ name: "mixed_wake_a", description: "Mixed wake, prompt A",
+const mixedWakeA = defineAgent({ name: "mixed_wake_a", description: "Mixed wake, prompt A", hooks: ["fixture_pending_input_hook"],
   sideA: { prompt: "mixed_wake_prompt", stopOnResponse: true }, sideB: { human: true } });
 const mixedWakeB = defineAgent({ name: "mixed_wake_b", description: "Mixed wake, prompt B",
   sideA: { human: true }, sideB: { prompt: "mixed_wake_prompt", stopOnResponse: true } });
@@ -235,6 +235,18 @@ const fixtureModelDeleteHook = defineHook({ id: "fixture_model_delete_hook", hoo
       const until = Date.now() + 3000;
       while (!await state.getValue("continue-delete-hook")) {
         if (Date.now() >= until) throw Error("Deletion fixture hook gate timed out");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    return message;
+  } });
+const fixturePendingInputHook = defineHook({ id: "fixture_pending_input_hook", hook: "before_create_message",
+  async execute(state, message) {
+    if (message.role === "user" && message.content === "delete-pending-input") {
+      state.emit("fixture_before_pending_input_commit", { id: message.id });
+      const until = Date.now() + 5000;
+      while (!await state.getValue("continue-delete-hook")) {
+        if (Date.now() >= until) throw Error("Input deletion fixture hook gate timed out");
         await new Promise(resolve => setTimeout(resolve, 10));
       }
     }
@@ -454,7 +466,7 @@ export const fixturePack: PackedModule = {
     reasoning_echo: async () => reasoningEcho, tool_order_throw: async () => orderThrow, tool_order_follow: async () => orderFollow, tool_order_nested_follow: async () => orderNestedFollow,
     perspective_a_tool: async () => perspectiveATool, perspective_b_tool: async () => perspectiveBTool,
     transfer_complete: async () => transferComplete, transfer_fail: async () => transferFail },
-  hooks: { skill_projection_system: async () => skillProjectionHook, account_flags_hook: async () => accountFlagsHook, account_flags_creation_hook: async () => accountFlagsCreationHook, account_flags_child_created: async () => accountFlagsChildCreated, required_env_system: async () => requiredEnvHook, handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit, fixture_model_delete_hook: async () => fixtureModelDeleteHook,
+  hooks: { skill_projection_system: async () => skillProjectionHook, account_flags_hook: async () => accountFlagsHook, account_flags_creation_hook: async () => accountFlagsCreationHook, account_flags_child_created: async () => accountFlagsChildCreated, required_env_system: async () => requiredEnvHook, handoff_fixture_base: async () => handoffFixtureBase, fixture_system: async () => fixtureSystem, fixture_message_commit: async () => fixtureMessageCommit, fixture_model_delete_hook: async () => fixtureModelDeleteHook, fixture_pending_input_hook: async () => fixturePendingInputHook,
     fixture_handoff_rollback: async () => fixtureHandoffRollback, fixture_queued_result: async () => fixtureQueuedResult, fixture_depth: async () => fixtureDepth, snapshot_system: async () => snapshotSystem,
     order_started: async () => orderStarted, order_before: async () => orderBefore, order_failure: async () => orderFailure,
     order_success: async () => orderSuccess, order_done: async () => orderDone, order_filter: async () => orderFilter, root_extension_filter: async () => rootExtensionFilter,
