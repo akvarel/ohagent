@@ -48,17 +48,18 @@ evidence, not a proof of the Workers port or a certification suite.
   tests. Thread and file rows are chunked. KV caps: 1024 keys, 512 bytes/key,
   64 KiB/value and 1 MiB/thread; single attachment limit 16 MiB. There is no
   silent eviction.
-- The standard host is separate from the existing leased runner. Flatly would
-  continue to own job leases, credential envelopes and final result acceptance.
-  The Standard Agent conversation store owns neither of those duties and the
-  sample host does not consume any Flatly credentials.
+- The standard conversation host remains separate from the application-owned
+  job ledger. A test-only leased Standard profile now composes the prior
+  claim/decrypt/complete runner and the same CloudRuntime in a private,
+  job-scoped SQLite Durable Object. Its package/model and JSON result schema
+  are operator-pinned; it does not consume Flatly credentials or call Flatly.
 
 ## Reproduce
 
 ```sh
 npm ci
 npm run bundle:standard
-node --test test/standard.test.mjs
+node --test test/standard.test.mjs test/leased-standard.test.mjs
 # All runtime profiles (Java 25 optional locally, required by CI):
 npm run check
 ```
@@ -1360,6 +1361,62 @@ has not frozen its wider UserHandle operations. Production identity
 authority, broader async revocation/deletion races and user-scope
 capabilities remain unverified.
 
+## Bounded leased Standard execution
+
+`wrangler.leased-standard.jsonc` is a dry-run-only synthetic configuration.
+The actual local Cloudflare Queue sends only an opaque job ID to a named DO
+(`instanceId`, `recipientId`, `jobId`). Its serialized private delivery method
+claims from the separately authenticated mock authority, validates/decrypts
+the ML-KEM/AES-GCM envelope, and invokes an installed Standard package through
+CloudRuntime and its normal SQLite message lifecycle. No clear credential,
+envelope or input crosses the Queue or the DO binding. The package's provider
+factory is replaced by the host's invocation-scoped provider closure; there is
+no lease in the thread environment, package state, or model messages.
+The pinned engine factory receives a non-secret host connection sentinel.
+Decrypted credential bytes are cleared on exit; JS strings and upstream calls
+are not claimed to be securely erased or reversed.
+
+The initial profile deliberately supports exactly one trusted, single-prompt
+agent, one pinned model, a single non-streaming call (one system and one text
+user message), no tools, hooks, effects, handlers, child agents, fallbacks,
+account variables, native provider options, redirects or package-selected
+routing. The adapter maps these messages directly to the pinned OpenRouter
+JSON-object request, rather than wrapping the serialized conversation in
+another user message. The mock supplies usage counts; a strict application
+result validator runs before a response can enter the conversation store and
+again before authority completion. Literal printable header credentials in
+decoded input JSON or response text/decoded JSON are rejected. This is not
+protection against arbitrary transformed secrets in untrusted code or output.
+Only trusted build-time packages are eligible.
+
+Before dispatch, a SQLite checkpoint binds the authenticated tenant, operation,
+package revision, model, job and generation to the exact dispatch context and
+input digest. A successful result commits to the same attempt before the
+authority receives completion; a same-generation retry with the exact claim
+returns only that committed result without issuing another model request.
+Same-generation changes, an interrupted generation without a result, an older
+generation or a different tenant are rejected. Only the authority can authorize
+a newer generation, accept completion, or attest durable terminal/deferred
+state. It is still responsible for handling a provider call with an ambiguous
+outcome and issuing a new generation if appropriate. Replacing an attempt
+removes its prior local conversation rows; this is not the authoritative
+application ledger or exactly-once provider execution across generations.
+
+Workerd uses real Queue delivery, named DO RPC, and SQLite with independent
+synthetic ML-KEM encapsulation/sealing and fake HTTPS authority/provider.
+Tests cover exact job ID, pinned role/body/auth/usage, successful completion,
+a rejected completion acknowledgement (HTTP 503) and same-generation retry after restart,
+mismatched and stale claims, invalid schema, literal credential echo and
+escaped echo, rejection of credential-bearing input, interrupted/failed
+provider calls (including actual eviction while the provider waits), concurrent delivery, lease expiry after invocation, and an
+authorized new generation. The durable synthetic history, attempt receipt
+and empty thread environment are inspected. No real documents, tokens,
+OpenRouter calls, Flatly ledger, Cloudflare account or deployment are involved.
+Production lease transport/authorization and key rotation, plaintext document
+retention/encryption policy beyond the current per-thread env encryption,
+actual packaged Flatly agent and broader tool/multicall/attachment execution
+within an authorized lease budget remain open.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
@@ -1371,7 +1428,7 @@ capabilities remain unverified.
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and remaining active message deletion boundaries (published pending model and input IDs, creation-hook races and stale unclaimed handler iteration verified), other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | [Agent Skills](https://standardagentspec.org/0.2.0/specification/threads/#74-agent-skills) | Private library methods, durable owner/tenant isolation across packages, validated YAML/paths, opt-in mutation authorization, disabled filtering, actual handler access and restart verified. Root/nested ambient name-description projection and explicit tool disclosure are verified, without implicit body reads. Remaining: real owner authorization, scope/freshness races and broader resource limits, optional reviewed shared library if exposed. Ordinary tenant code must never mutate shared skills. |
 | Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass, including reentrant callbacks during codec and async resolution, post-fault effect fencing and checkpoint classification. Remaining: broader isolation coverage, diagnostics, other clone types (standalone ArrayBuffer and representative typed arrays now verified), and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
-| Flatly wiring | Connect the leased runner/authorization to Standard Agent execution without storing per-attempt credentials or duplicating the Flatly ledger. Run end-to-end on a dev Worker with synthetic data before any production change. |
+| Flatly wiring | Local workerd Queue → authenticated synthetic claim/decrypt in a job-scoped DO → one-call trusted Standard JSON proposal → fenced synthetic completion is verified, including attempt reuse after rejected completion acknowledgement and no replay after interrupted generation. Remaining: real Flatly transport/permissions/current-generation checks and delegated result token, key rotation, real agent/package and bounded multicall/tool/attachment support, document retention policy, and a separately authorized dev Worker end-to-end run. No production deployment. |
 
 The UserState and related user endpoints are currently described as a draft
 rather than a frozen spec surface. Optional runtime streams are not exposed.

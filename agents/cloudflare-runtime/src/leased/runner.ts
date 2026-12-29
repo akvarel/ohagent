@@ -3,6 +3,7 @@ import { boundedOutput } from "../contracts";
 import type { Json } from "../contracts";
 import { contextSchema, envelopeSchema, jobIdSchema, openCredential } from "./envelope";
 import type { Context } from "./envelope";
+import { containsLiteral, headerCredential } from "./credential";
 
 const claimed = z.strictObject({
   state: z.literal("claimed"),
@@ -29,7 +30,7 @@ export interface JobAuthority {
 }
 type Model = (request: string, signal: AbortSignal) => Promise<string>;
 export interface ReadOnlyOperation {
-  run(input: Json, model: Model, signal: AbortSignal): Promise<Json>;
+  run(input: Json, model: Model, signal: AbortSignal, context: Readonly<Context>): Promise<Json>;
 }
 export type LeasedOptions = {
   authority: JobAuthority;
@@ -42,7 +43,7 @@ export type LeasedOptions = {
   provider: (credential: Uint8Array<ArrayBuffer>, request: string, signal: AbortSignal) => Promise<string>;
 };
 
-export function createQueueRunner(opts: LeasedOptions) {
+export function createJobRunner(opts: LeasedOptions) {
   async function deliver(id: string): Promise<"ack" | "retry"> {
     const signal = AbortSignal.timeout(20_000);
     const claim = reply.parse(await opts.authority.claim(id, signal));
@@ -59,6 +60,8 @@ export function createQueueRunner(opts: LeasedOptions) {
     const secret = await openCredential(opts.aadDomain, ctx, claim.envelope, key);
     let output: Json;
     try {
+      const credential = headerCredential(secret);
+      if (credential && containsLiteral(claim.input, credential)) throw Error("credential_in_input");
       let used = false;
       const model: Model = (request, requestSignal) => {
         deadline.throwIfAborted();
@@ -68,7 +71,7 @@ export function createQueueRunner(opts: LeasedOptions) {
         used = true;
         return opts.provider(secret, request, AbortSignal.any([deadline, requestSignal]));
       };
-      output = boundedOutput(await operation.run(claim.input, model, deadline), 32_000);
+      output = boundedOutput(await operation.run(claim.input, model, deadline, Object.freeze({ ...ctx })), 32_000);
     } finally { secret.fill(0); }
     // A configured authority must validate current user permission and the lease
     // fence; an envelope alone is not authorization for completion.
@@ -80,18 +83,20 @@ export function createQueueRunner(opts: LeasedOptions) {
     return accepted === "accepted" || accepted === "terminal" ? "ack" : "retry";
   }
 
+  return async (value: unknown): Promise<"ack" | "retry"> => {
+    const id = jobIdSchema.safeParse(value);
+    if (!id.success) return "ack";
+    // No envelope, provider errors or job input should reach queue logs.
+    try { return await deliver(id.data); } catch { return "retry"; }
+  };
+}
+
+export function createQueueRunner(opts: LeasedOptions) {
+  const deliver = createJobRunner(opts);
   return async function queue(batch: MessageBatch<unknown>): Promise<void> {
     for (const message of batch.messages) {
-      // The publisher is trusted. Badly formed IDs cannot name a job.
-      const id = jobIdSchema.safeParse(message.body);
-      if (!id.success) { message.ack(); continue; }
-      try {
-        if (await deliver(id.data) === "ack") message.ack();
-        else message.retry({ delaySeconds: 30 });
-      } catch {
-        // No envelope, provider errors or job input should reach queue logs.
-        message.retry({ delaySeconds: 30 });
-      }
+      if (await deliver(message.body) === "ack") message.ack();
+      else message.retry({ delaySeconds: 30 });
     }
   };
 }

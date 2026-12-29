@@ -12,7 +12,7 @@
     "test": "npm run bundle && npm run bundle:standard && node --test test/*.test.mjs",
     "check": "npm run typecheck && npm test",
     "prepare": "node scripts/prepare-standard-engine.mjs && node scripts/install-portability-fixture.mjs && node scripts/discover-standard-packs.mjs test/packed-project src/standard/.generated-packs.ts && node scripts/discover-standard-local.mjs test/packed-project src/standard/.generated-local.ts 1.0.0",
-    "bundle:standard": "npm run prepare && wrangler deploy --dry-run --config wrangler.standard.jsonc --outdir .bundle/standard"
+    "bundle:standard": "npm run prepare && wrangler deploy --dry-run --config wrangler.standard.jsonc --outdir .bundle/standard && wrangler deploy --dry-run --config wrangler.leased-standard.jsonc --outdir .bundle/leased-standard"
   },
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",

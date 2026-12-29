@@ -114,7 +114,7 @@ const userProfileSchema = z.object({
 });
 
 type Catalog = Awaited<ReturnType<typeof registerCatalog>>;
-class CloudRuntime extends Runtime {
+export class CloudRuntime extends Runtime {
   #deferStart = new AsyncLocalStorage<boolean>();
   #toolInvocation = new AsyncLocalStorage<{ threadId: string; defaults: Record<string, string>; declaredNames: string[]; active: boolean } | undefined>();
   toolInvocationDefaults(threadId: string): Record<string, string> {
