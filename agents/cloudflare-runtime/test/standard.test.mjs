@@ -330,6 +330,42 @@ test("QuickJS clones arguments, host bridge values and export results in workerd
   assert.equal(late.body.result, 42);
 });
 
+test("QuickJS bridges Promise values in arguments, globals, nested imports and host results", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/promise-values", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.status, "success", JSON.stringify(body));
+  assert.equal(body.parked, true);
+  assert.equal(body.running, false);
+  assert.deepEqual(body.original, { amount: 40 });
+  assert.deepEqual(body.result, { allPromises: true, values: [40, 1, 2, 3, 4],
+    failure: { message: "direct host rejection", hostStack: false }, ambient: "undefined" });
+});
+
+test("QuickJS fences pending Promise value resolution on cancellation and heap failure", async () => {
+  const id = await make("handler_probe");
+  for (const [mode, expected] of [["high", "success"], ["top-level", "success"], ["low", "memory"], ["reject", "success"], ["cancel", "terminated"]]) {
+    const { status, body } = await endpoint(id, "/test/code/promise-value-" + mode, { token: "fixture-owner" });
+    assert.equal(status, 200);
+    assert.equal(body.status, expected, JSON.stringify({ mode, body }));
+    assert.equal(body.parked, true, mode);
+    assert.equal(body.running, false, mode);
+    assert.equal(body.resumed, ["high", "top-level"].includes(mode) ? 1 : 0, mode);
+    assert.equal(body.caught, mode === "reject" ? 1 : 0, mode);
+    if (["high", "top-level"].includes(mode)) assert.equal(body.result, 512 * 1024);
+    if (mode === "reject") assert.equal(body.result, "ordinary direct rejection");
+    if (mode === "cancel") assert.match(body.error.message, /direct promise canceled/);
+    if (mode === "low") assert.match(body.error.message, /262144/);
+    if (expected !== "success") assert(!Object.hasOwn(body, "result"), mode);
+  }
+  const late = await endpoint(id, "/test/code/promise-value-late", { token: "fixture-owner" });
+  assert.equal(late.status, 200);
+  assert.equal(late.body.status, "success");
+  assert.deepEqual(late.body.result, [true, true]);
+  assert.equal(late.body.running, false);
+  assert.equal((await endpoint(id, "/test/code/value", { token: "fixture-owner" })).body.result, 42);
+});
+
 test("QuickJS preserves record keys, signed zero and invalid dates across the bridge", async () => {
   const id = await make("handler_probe");
   const { status, body } = await endpoint(id, "/test/code/record-clone", { token: "fixture-owner" });

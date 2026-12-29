@@ -459,6 +459,85 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     execution.terminate();
     return Response.json(await execution);
   }
+  if (scenario === "promise-values") {
+    let entered!: () => void;
+    let release!: (value: { amount: number }) => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const waiting = new Promise<{ amount: number }>(resolve => { release = resolve; });
+    const original = { amount: 40 };
+    const error = Error("direct host rejection");
+    error.stack = "synthetic-host-frame";
+    const rejected = Promise.reject(error);
+    // The test owns this already-rejected input independently of the VM.
+    void rejected.catch(() => undefined);
+    const execution = state.runCode(`
+      import { imported, rejected, later, asyncLater } from "fixture";
+      export default async arg => {
+        const returned = later();
+        const asyncReturned = await asyncLater();
+        const allPromises = [arg, supplied, imported.value, rejected, returned.value, asyncReturned.value].every(v => v instanceof Promise);
+        entered();
+        const got = await arg;
+        const values = [got.amount, await supplied, await imported.value, await returned.value, await asyncReturned.value];
+        got.amount = 99;
+        let failure;
+        try { await rejected; } catch (e) { failure = { message: e.message, hostStack: String(e.stack).includes("synthetic-host-frame") }; }
+        return { allPromises, values, failure, ambient: typeof globalThis.supplied };
+      };
+    `, { language: "javascript", execute: { args: [waiting] },
+      globals: { supplied: Promise.resolve(1), entered },
+      imports: { fixture: { imported: { value: Promise.resolve(2) }, rejected,
+        later() { return { value: Promise.resolve(3) }; }, async asyncLater() { return { value: Promise.resolve(4) }; } } } });
+    const parked = await Promise.race([ready.then(() => true), execution.then(() => false)]);
+    release(original);
+    return Response.json({ ...await execution, parked, original, running: execution.running });
+  }
+  if (scenario === "promise-value-late") {
+    let release!: () => void;
+    let reject!: (error: Error) => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const rejected = new Promise<void>((_, fail) => { reject = fail; });
+    // These are held by the test and settle only after VM disposal.
+    void rejected.catch(() => undefined);
+    const execution = state.runCode(`
+      export default () => [pending instanceof Promise, rejected instanceof Promise];
+    `, { language: "javascript", globals: { pending, rejected } });
+    const outcome = await execution;
+    release(); reject(Error("late unused rejection"));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return Response.json({ ...outcome, running: execution.running });
+  }
+  if (scenario.startsWith("promise-value-")) {
+    const mode = scenario.slice("promise-value-".length);
+    let entered!: () => void;
+    let release!: (value: string) => void;
+    let reject!: (error: Error) => void;
+    const ready = new Promise<void>(resolve => { entered = resolve; });
+    const waiting = new Promise<string>((resolve, fail) => { release = resolve; reject = fail; });
+    // The fixture owns the native rejection even if setup fails.
+    void waiting.catch(() => undefined);
+    let resumed = 0, caught = 0;
+    const execution = state.runCode(`
+      import { pending } from "fixture";
+      ${mode === "top-level" ? "async function compute() {" : "export default async function compute() {"}
+        if (!(pending instanceof Promise)) throw Error("not a guest promise");
+        entered();
+        try { const value = await pending; resumed(); return value.length; }
+        catch (error) { caught(); return error.message; }
+      }
+      ${mode === "top-level" ? "export default await compute();" : ""}
+    `, { language: "javascript", memoryLimitBytes: mode === "high" || mode === "top-level" ? 2 * 1024 * 1024 : 256 * 1024,
+      imports: { fixture: { pending: waiting } }, globals: { entered, resumed() { resumed++; }, caught() { caught++; } } });
+    const parked = await Promise.race([ready.then(() => true), execution.then(() => false)]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (mode === "cancel") execution.terminate("direct promise canceled");
+    else if (mode === "reject") reject(Error("ordinary direct rejection"));
+    else release("x".repeat(512 * 1024));
+    const outcome = await execution;
+    if (mode === "cancel") release("x".repeat(512 * 1024));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    return Response.json({ ...outcome, parked, resumed, caught, running: execution.running });
+  }
   if (scenario === "record-clone") {
     const make = (label: string) => Object.assign(Object.create(null), {
       label, nested: Object.fromEntries([["__proto__", { label }], ["constructor", "data"], ["toString", 7]]),

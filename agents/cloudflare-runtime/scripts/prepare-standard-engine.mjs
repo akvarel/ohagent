@@ -21,6 +21,7 @@ import { sandboxBindingsPatch } from "./sandbox-bindings-patch.mjs";
 import { sandboxTransferPatch } from "./sandbox-transfer-patch.mjs";
 import { sandboxBinaryPatch } from "./sandbox-binary-patch.mjs";
 import { sandboxRecordPatch } from "./sandbox-record-patch.mjs";
+import { sandboxPromiseValuesPatch } from "./sandbox-promise-values-patch.mjs";
 import { queuedClaimPatch } from "./queued-claim-patch.mjs";
 import { queuedLifecyclePatch } from "./queued-lifecycle-patch.mjs";
 import { requiredEnvPatch } from "./required-env-patch.mjs";
@@ -434,6 +435,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
       source = sandboxTransferPatch(source, replace);
       source = sandboxBinaryPatch(source, replace);
       source = sandboxRecordPatch(source, replace);
+      source = sandboxPromiseValuesPatch(source, replace);
       source = replace(source, `                        logs.push({ level, args: argHandles.map((arg) => marshalOut(context, codec, arg)), timestamp: Date.now() });
                         return context.undefined;`, `                        if (!bridgeHeapFailures.has(context)) {
                             try {
