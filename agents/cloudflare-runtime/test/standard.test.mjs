@@ -366,6 +366,43 @@ test("QuickJS fences pending Promise value resolution on cancellation and heap f
   assert.equal((await endpoint(id, "/test/code/value", { token: "fixture-owner" })).body.result, 42);
 });
 
+test("QuickJS preserves sparse array holes, length and enumerable data properties", async () => {
+  const id = await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/sparse-array-clone",{token:"fixture-owner"});
+  assert.equal(status,200);
+  const describe=(label,proto=label,map=null)=>({array:true,plain:true,length:12,
+    keys:["1","3","4","9","01","4294967295","__proto__",...(map===null?[]:["map"])],
+    hole:true,label,undef:true,nil:true,signedZero:true,nonIndex:"non-index",limitKey:"non-index-limit",
+    protoData:proto,hidden:false,map});
+  const guest=describe("guest","guest","own map property");
+  const labels=["args","global","import","sync","async"];
+  assert.deepEqual(body,{status:"success",observed:labels.map(x=>describe(x)),
+    result:[guest,describe("guest changed return","sync"),describe("async")],
+    calls:[guest,guest],reports:[guest],handleReports:[guest],logs:[[guest]],
+    originals:labels.map(label=>({label,inherited:"inherited",hidden:"not enumerable",length:12})),
+    sparse:{array:true,length:1000000,keys:["999999"],end:7}});
+});
+
+test("QuickJS clones a million-slot sparse array within a small guest heap", async () => {
+  const id=await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/sparse-array-compact",{token:"fixture-owner"});
+  assert.equal(status,200);
+  const describe=end=>({length:1000000,keys:["1","3","999998"],undef:true,nil:true,end,holes:true});
+  assert.deepEqual(body,{status:"success",observed:describe(7),result:describe(8),original:describe(7)});
+});
+
+test("QuickJS rejects malformed array wire before invoking a host callback", async () => {
+  const id=await make("handler_probe");
+  for (const mode of ["bad-length","missing-length","bad-entries","negative-length","fractional-length","duplicate","length-property","outside","bad-entry","bad-value"]) {
+    const {status,body}=await endpoint(id,"/test/code/array-wire-reject-"+mode,{token:"fixture-owner"});
+    assert.equal(status,200,mode);
+    assert.equal(body.calls,0,mode);
+    assert.equal(body.status,"error",mode);
+    assert.equal(body.error.name,"SerializationError",mode);
+  }
+  assert.equal((await endpoint(id,"/test/code/value",{token:"fixture-owner"})).body.result,42);
+});
+
 test("QuickJS preserves record keys, signed zero and invalid dates across the bridge", async () => {
   const id = await make("handler_probe");
   const { status, body } = await endpoint(id, "/test/code/record-clone", { token: "fixture-owner" });

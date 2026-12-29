@@ -538,6 +538,127 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     await new Promise(resolve => setTimeout(resolve, 0));
     return Response.json({ ...outcome, parked, resumed, caught, running: execution.running });
   }
+  if (scenario === "sparse-array-clone") {
+    const make = (label: string) => {
+      const value: any = new Array(12);
+      value[1] = { label };
+      value[3] = undefined;
+      value[4] = null;
+      value[9] = -0;
+      value["01"] = "non-index";
+      value["4294967295"] = "non-index-limit";
+      Object.defineProperty(value, "__proto__", { value: { label }, enumerable: true });
+      Object.defineProperty(value, "hidden", { value: "not enumerable" });
+      Object.setPrototypeOf(value, Object.create(Array.prototype, { 0: { value: "inherited", enumerable: true } }));
+      return value;
+    };
+    const inspect = (value: any) => ({
+      array: Array.isArray(value), plain: Object.getPrototypeOf(value) === Array.prototype,
+      length: value.length, keys: Object.keys(value),
+      hole: !Object.hasOwn(value, 0) && !Object.hasOwn(value, 2) && !Object.hasOwn(value, 11),
+      label: value[1]?.label, undef: Object.hasOwn(value, 3) && value[3] === undefined,
+      nil: Object.hasOwn(value, 4) && value[4] === null, signedZero: Object.is(value[9], -0),
+      nonIndex: value["01"], limitKey: value["4294967295"],
+      protoData: Object.hasOwn(value, "__proto__") && value.__proto__.label,
+      hidden: Object.hasOwn(value, "hidden"), map: Object.hasOwn(value, "map") ? value.map : null,
+    });
+    const input = make("args"), supplied = make("global"), imported = make("import");
+    const syncValue = make("sync"), asyncValue = make("async");
+    const calls: unknown[] = [], reports: unknown[] = [];
+    const execution = state.runCode(`
+      import { imported, sync, later } from "fixture";
+      export default async input => {
+        const inspect = value => ({
+          array: Array.isArray(value), plain: Object.getPrototypeOf(value) === Array.prototype,
+          length: value.length, keys: Object.keys(value),
+          hole: !Object.hasOwn(value, 0) && !Object.hasOwn(value, 2) && !Object.hasOwn(value, 11),
+          label: value[1]?.label, undef: Object.hasOwn(value, 3) && value[3] === undefined,
+          nil: Object.hasOwn(value, 4) && value[4] === null, signedZero: Object.is(value[9], -0),
+          nonIndex: value["01"], limitKey: value["4294967295"],
+          protoData: Object.hasOwn(value, "__proto__") && value.__proto__.label,
+          hidden: Object.hasOwn(value, "hidden"), map: Object.hasOwn(value, "map") ? value.map : null
+        });
+        const observed = [input, supplied, imported].map(inspect);
+        const guest = new Array(12);
+        guest[1] = {label: "guest"}; guest[3] = undefined; guest[4] = null; guest[9] = -0;
+        guest["01"] = "non-index"; guest["4294967295"] = "non-index-limit";
+        Object.defineProperty(guest, "__proto__", {value:{label:"guest"},enumerable:true});
+        Object.defineProperty(guest, "hidden", {value:"not enumerable"});
+        guest.map = "own map property";
+        Object.setPrototypeOf(guest, Object.create(Array.prototype, {0:{value:"inherited",enumerable:true}}));
+        const got = sync(guest), other = await later(guest);
+        observed.push(inspect(got), inspect(other));
+        report(guest); console.log(guest);
+        input[1].label = "guest changed input"; got[1].label = "guest changed return";
+        const sparse = new Array(1000000); sparse[999999] = 7;
+        return {observed, guest, got, other, sparse};
+      };
+    `, { language: "javascript", execute: { args: [input] }, globals: { supplied },
+      imports: { fixture: { imported, sync(value: any) {
+        calls.push(inspect(value)); value[1].label = "host changed argument"; return syncValue;
+      }, async later(value: unknown) { calls.push(inspect(value)); return asyncValue; } } },
+      report: value => reports.push(inspect(value)) });
+    const outcome = await execution;
+    if (outcome.status !== "success") return Response.json(outcome);
+    const result = outcome.result as any;
+    const sparse = result.sparse;
+    return Response.json({status:outcome.status, observed:result.observed,
+      result:[result.guest,result.got,result.other].map(inspect),calls,reports,
+      handleReports:execution.reports.map(inspect),logs:outcome.logs.map(log=>log.args.map(inspect)),
+      originals:[input,supplied,imported,syncValue,asyncValue].map(value=>({
+        label:value[1].label, inherited:value[0], hidden:value.hidden, length:value.length
+      })),
+      sparse:{ array:Array.isArray(sparse), length:sparse.length, keys:Object.keys(sparse), end:sparse[999999] }});
+  }
+  if (scenario === "sparse-array-compact") {
+    const input = new Array(1_000_000);
+    input[1] = undefined; input[3] = null; input[999998] = 7;
+    const inspect = (value: any) => ({
+      length: value.length, keys: Object.keys(value),
+      undef: Object.hasOwn(value, 1) && value[1] === undefined,
+      nil: Object.hasOwn(value, 3) && value[3] === null, end: value[999998],
+      holes: !Object.hasOwn(value, 0) && !Object.hasOwn(value, 999999),
+    });
+    const execution = state.runCode(`
+      export default input => {
+        const observed = { length: input.length, keys: Object.keys(input),
+          undef: Object.hasOwn(input, 1) && input[1] === undefined,
+          nil: Object.hasOwn(input, 3) && input[3] === null, end: input[999998],
+          holes: !Object.hasOwn(input, 0) && !Object.hasOwn(input, 999999) };
+        input[999998] = 8;
+        return {observed, input};
+      };
+    `, { language:"javascript", execute:{args:[input]}, memoryLimitBytes:512*1024 });
+    const outcome=await execution;
+    if(outcome.status!=="success") return Response.json(outcome);
+    const result=outcome.result as any;
+    return Response.json({status:outcome.status,observed:result.observed,result:inspect(result.input),original:inspect(input)});
+  }
+  if (scenario.startsWith("array-wire-reject-")) {
+    let calls = 0;
+    const cases: Record<string, unknown> = {
+      "bad-length": { $:"a", l:4294967296, v:[] },
+      "missing-length":{ $:"a", v:[] },
+      "bad-entries":{ $:"a", l:2, v:{} },
+      "negative-length": { $:"a", l:-1, v:[] },
+      "fractional-length": { $:"a", l:1.5, v:[] },
+      "duplicate": { $:"a", l:2, v:[["1",1],["1",2]] },
+      "length-property": { $:"a", l:2, v:[["length",1]] },
+      "outside": { $:"a", l:2, v:[["2",1]] },
+      "bad-entry": { $:"a", l:2, v:[[1,1]] },
+      "bad-value": { $:"a", l:2, v:[["1",{$:"unknown"}]] },
+    };
+    const wire = cases[scenario.slice("array-wire-reject-".length)];
+    if (!wire) return Response.json({error:"unknown array wire"}, {status:404});
+    const outcome = await state.runCode(`
+      JSON.stringify = () => ${JSON.stringify(JSON.stringify(wire))};
+      export default () => {
+        try { sink(1); } catch (e) { return 42; }
+        return 0;
+      };
+    `, { language:"javascript", globals:{sink(){calls++;}} });
+    return Response.json({status:outcome.status,calls,error:outcome.error});
+  }
   if (scenario === "record-clone") {
     const make = (label: string) => Object.assign(Object.create(null), {
       label, nested: Object.fromEntries([["__proto__", { label }], ["constructor", "data"], ["toString", 7]]),
