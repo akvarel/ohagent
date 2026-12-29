@@ -33,6 +33,10 @@ export interface StandardEndpointIngress {
   // the current HTTP caller, client-supplied variables, or request headers.
   // Return undefined for an unconfigured name; throw if authority fails.
   userEnvLookup?(env: StandardEnv, scope: { tenant: string; userId: string }, name: string): string | undefined;
+  // Optional trusted directory for the persisted owner. No credentials or
+  // client-controlled role claims belong in this projection. Missing records
+  // must be returned as null, not substituted with the current caller.
+  userProfileLookup?(env: StandardEnv, scope: SkillScope): unknown | Promise<unknown>;
   // Private skill mutations are opt-in at the trusted application boundary.
   skillMutationAllowed?(env: StandardEnv, scope: SkillScope & { threadId: string; agentId: string },
     mutation: SkillMutation): boolean;
@@ -96,6 +100,18 @@ function decodeKey(value: unknown) {
   return Buffer.from(value, "hex");
 }
 
+// Validate the trusted host response at the boundary, then create a fresh
+// allowlisted record. Do not copy extension properties, nested objects,
+// credentials, or authorization decisions into the portable identity.
+const userProfileSchema = z.object({
+  id: z.string().min(1), username: z.string().min(1), role: z.string().min(1),
+  roles: z.array(z.string()).optional(),
+  permissions: z.array(z.string()).nullable().optional(),
+  email: z.string().nullable().optional(),
+  display_name: z.string().nullable().optional(),
+  avatar_url: z.string().nullable().optional(),
+});
+
 type Catalog = Awaited<ReturnType<typeof registerCatalog>>;
 class CloudRuntime extends Runtime {
   #deferStart = new AsyncLocalStorage<boolean>();
@@ -145,17 +161,17 @@ class CloudRuntime extends Runtime {
   override isBusy(threadId: string) {
     return this.#effectFlows.has(threadId) || super.isBusy(threadId);
   }
-  #skillCaller = new AsyncLocalStorage<{ caller: string | null; access: boolean; active: boolean } | undefined>();
-  withSkillCaller<T>(auth: ThreadEndpointAuth, callback: () => Promise<T>): Promise<T> {
+  #ownerCaller = new AsyncLocalStorage<{ caller: string | null; access: boolean; active: boolean } | undefined>();
+  withOwnerCaller<T>(auth: ThreadEndpointAuth, callback: () => Promise<T>): Promise<T> {
     const scope = { caller: auth.caller?.id ?? null, access: auth.threadAccess, active: true };
-    return this.#skillCaller.run(scope, async () => {
+    return this.#ownerCaller.run(scope, async () => {
       try { return await callback(); } finally { scope.active = false; }
     });
   }
   skillsFor(threadId: string) {
-    const captured = this.#skillCaller.getStore();
+    const captured = this.#ownerCaller.getStore();
     return skillNamespace(op => {
-      const current = this.#skillCaller.getStore();
+      const current = this.#ownerCaller.getStore();
       // A retained namespace cannot outlive or switch the endpoint authorization.
       if (captured && current && captured !== current) return Promise.reject(Error("Skill access denied"));
       const caller = captured ?? current;
@@ -163,11 +179,22 @@ class CloudRuntime extends Runtime {
       return this.skillDispatch(threadId, op, caller ? caller.caller : undefined);
     });
   }
+  async userProfile(threadId: string, userId: string | null) {
+    if (userId === null) return null;
+    const caller = this.#ownerCaller.getStore();
+    if (caller && (!caller.active || !caller.access || caller.caller !== userId))
+      throw Error("User profile access denied");
+    const profile = await this.profileLookup(threadId, userId);
+    // The endpoint may have completed while an asynchronous directory was
+    // pending. Never grant a stale caller a profile after its scope expires.
+    if (caller && !caller.active) throw Error("User profile access denied");
+    return profile;
+  }
   async ambientSkillMetadata(thread: Thread): Promise<string> {
     // User-less runs and other principals' at-rest calls have no ambient
     // private library. Explicit skill access still enforces the full gate.
     if (thread.userId === null) return "";
-    const caller = this.#skillCaller.getStore();
+    const caller = this.#ownerCaller.getStore();
     if (caller && (!caller.active || !caller.access || caller.caller !== thread.userId)) return "";
     // Resolve only the enabled metadata snapshot for this persisted owner.
     // No files or SKILL.md bodies are fetched while building a request.
@@ -182,7 +209,8 @@ class CloudRuntime extends Runtime {
   constructor(options: RuntimeOptions, private readonly catalog: Catalog,
     private readonly rootPackage: string, private readonly namespace: AsyncLocalStorage<string>,
     private readonly accountEnv: (userId: string, name: string) => string | undefined,
-    private readonly skillDispatch: (threadId: string, op: SkillOperation, caller?: string | null) => Promise<unknown>) {
+    private readonly skillDispatch: (threadId: string, op: SkillOperation, caller?: string | null) => Promise<unknown>,
+    private readonly profileLookup: (threadId: string, userId: string) => Promise<ThreadUser | { id: string }>) {
     super(options);
     Object.defineProperty(this, "registry", {
       get: () => catalog.scope(namespace.getStore() ?? rootPackage),
@@ -246,7 +274,7 @@ class CloudRuntime extends Runtime {
     return handoffStatus;
   }
   override start(thread: Thread, side: "a" | "b" = "a") {
-    return this.#skillCaller.run(undefined, () =>
+    return this.#ownerCaller.run(undefined, () =>
       this.#nestedPrompt.run(undefined, () => this.#toolInvocation.run(undefined, () => this.#startThread(thread, side))));
   }
   #startThread(thread: Thread, side: "a" | "b") {
@@ -325,6 +353,38 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       if (this.ctx.id.name !== privateSkillShard(scope)) throw Error("Skill library scope conflict");
       this.#skillLibrary ??= new SqliteSkillLibrary(this.ctx.storage);
       return this.#skillLibrary.execute(operation);
+    }
+
+    async #lookupUserProfile(threadId: string, userId: string): Promise<ThreadUser | { id: string }> {
+      const currentOwner = () => {
+        const row = this.#store.load(threadId);
+        if (!row || row.user_id !== userId || row.terminated !== null || this.#store.deletionRoot(threadId))
+          throw Error("User profile scope unavailable");
+      };
+      currentOwner();
+      // Legacy identity-only runtime behavior is explicit when the host has
+      // not configured a directory. Do not invent a username or roles.
+      if (!ingress?.userProfileLookup) return { id: userId };
+      const shard = this.ctx.id.name;
+      const parts: unknown = shard ? JSON.parse(shard) : null;
+      const actual = this.#store.get<string | null>("", "managed_tenant", null);
+      const pinned = this.#store.get<string | null>("", "package", null);
+      if (!Array.isArray(parts) || parts.length !== 3 || parts[0] !== "managed" ||
+          !id.safeParse(parts[1]).success || typeof parts[2] !== "string" ||
+          (actual !== null && actual !== parts[1]) || !pinned || pinned.slice(0, pinned.lastIndexOf("@")) !== parts[2])
+        throw Error("User profile scope unavailable");
+      let value: unknown;
+      try { value = await ingress.userProfileLookup(this.env, { tenant: parts[1], userId }); }
+      catch { throw Error("User profile authority unavailable"); }
+      currentOwner();
+      if (value === null || value === undefined) throw Error("User profile unavailable");
+      // A malformed identity is never partially accepted. In particular,
+      // an opaque role array must not carry objects containing credentials.
+      let profile: z.infer<typeof userProfileSchema>;
+      try { profile = userProfileSchema.parse(value); }
+      catch { throw Error("Invalid user profile"); }
+      if (profile.id !== userId) throw Error("Invalid user profile");
+      return profile;
     }
 
     async #dispatchSkill(threadId: string, operation: SkillOperation, caller?: string | null) {
@@ -436,7 +496,8 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             return ingress.userEnvLookup(this.env, { tenant: canonicalTenant, userId }, name);
           }
           return ingress.userEnvLookup(this.env, { tenant, userId }, name);
-        }, (threadId, operation, caller) => this.#dispatchSkill(threadId, operation, caller));
+        }, (threadId, operation, caller) => this.#dispatchSkill(threadId, operation, caller),
+        (threadId, userId) => this.#lookupUserProfile(threadId, userId));
     }
 
     #kick() {
@@ -741,7 +802,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
               key === "activeEnvDefaults" ? {} : Reflect.get(target, key, receiver),
         });
         const response = await this.#namespace.run(found.packageId, () =>
-          this.#runtime!.withSkillCaller(auth, async () =>
+          this.#runtime!.withOwnerCaller(auth, async () =>
             invokeEndpoint(await found.handler(), req, atRest as unknown as ThreadState, found.params, auth)));
         // Handlers can enqueue work or schedule effects between turns.
         this.#kick();

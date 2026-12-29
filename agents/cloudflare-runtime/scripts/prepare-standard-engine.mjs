@@ -53,6 +53,12 @@ for (const part of ["runtime", "thread", "hooks", "sandbox", "loader", "store", 
   } else {
     let source = await readFile(join(dist, name), "utf8");
     if (part === "thread") {
+      source = replace(source, `    async user() {
+        // shortcut: no user directory behind the runner, so only the id is known; upgrade when an agent needs identity fields.
+        return this.data.user_id ? { id: this.data.user_id } : null;
+    }`, `    async user() {
+        return this.runtime.userProfile(this.threadId, this.userId);
+    }`);
       source = replace(source, "throw new Error('state.skills is not implemented by this runtime');",
         "return this.runtime.skillsFor(this.threadId);");
       source = 'import { publicAgentId } from "../registry.ts";\nimport { messageDeletionIds } from "../message-lineage.ts";\n' + source;

@@ -318,6 +318,10 @@ const alarmQueue = defineEffect("Queue two fixture inputs from a scheduled wake"
 });
 const mirror = defineHandler({ description: "Echo on handler-backed turns",
   async execute(state, input) {
+    if (input.content === "fixture-owner-profile") {
+      const profile = await state.user();
+      await state.injectMessage({ role: "assistant", content: "fixture-owner-profile:" + JSON.stringify(profile) });
+    }
     if (input.content === "fixture-skill-list") {
       const skills = await state.skills.list();
       await state.injectMessage({ role: "assistant", content: "fixture-skill-list:" + JSON.stringify(skills.map(skill => skill.name)) });
@@ -490,6 +494,15 @@ export const fixturePack: PackedModule = {
     }),
     "admin/payload.get": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ payload: (await state.getValue("endpoint-payload")) ?? null })),
+    "test/owner-profile.get": async () => defineThreadEndpoint(async (_req, state) => {
+      try {
+        const first = await state.user();
+        if (first?.roles) first.roles.push("fixture-mutation");
+        return Response.json({ profile: await state.user(), children: state.children.map(c => c.reference) });
+      } catch (error) {
+        return Response.json({ error: error instanceof Error ? error.message : "Profile lookup failed" }, { status: 422 });
+      }
+    }, { access: "public" }),
     "test/skills.post": async () => defineThreadEndpoint(async (req, state) => {
       const input = await req.json() as { op: string; name?: string; includeDisabled?: boolean; enabled?: boolean;
         path?: string; files?: { path: string; content: string }[] };

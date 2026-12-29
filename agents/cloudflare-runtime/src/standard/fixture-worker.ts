@@ -10,6 +10,7 @@ let failedFirstWrite = false;
 let failedMessageDeletion = false;
 let failedScopedQueue = false;
 let failedEffectClaim = false;
+const directoryProfiles = new Map<string, unknown>();
 
 const host = standardHost(new Map([
   ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
@@ -94,6 +95,26 @@ const host = standardHost(new Map([
     managedTenant: caller => caller.id === "other-tenant" || caller.role === "fixture-other-owner" ? "tenant-2" : "tenant-1",
     managedAdmin: caller => caller.id === "admin",
     skillMutationAllowed: (_env, scope) => scope.tenant === "tenant-1" && scope.userId === "owner",
+    async userProfileLookup(env, { tenant, userId }) {
+      const version = (env as { FIXTURE_ACCOUNT_SCOPE_VERSION?: string }).FIXTURE_ACCOUNT_SCOPE_VERSION ?? "off";
+      if (version === "identity-missing") return null;
+      if (version === "identity-failure") throw Error("synthetic private authority details");
+      const key = JSON.stringify([tenant, userId, version]);
+      if (directoryProfiles.has(key)) return directoryProfiles.get(key);
+      const record = {
+        id: version === "identity-wrong-id" ? "another-user" : userId,
+        username: tenant + "-" + userId,
+        role: "fixture-directory-role",
+        display_name: tenant + ":" + version,
+        email: null,
+        avatar_url: "https://example.invalid/avatar",
+        roles: version === "identity-invalid" ? [{ credential: "synthetic nested secret" }] : ["billing:read", "CaseSensitive:*"],
+        permissions: ["fixture:permission"],
+        credential: "synthetic credential must never reach profile",
+      };
+      directoryProfiles.set(key, record);
+      return record;
+    },
     userEnvLookup(_env, { tenant, userId }, name) {
       const version = (_env as { FIXTURE_ACCOUNT_SCOPE_VERSION?: string }).FIXTURE_ACCOUNT_SCOPE_VERSION;
       if (version && version !== "off" && tenant === "tenant-1" && userId === "owner") {

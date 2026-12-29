@@ -4576,6 +4576,67 @@ test("account relationship flags gate immediate, hook and model/code lifecycle p
     { hooks: ["prompt_enabled"], visible: ["prompt_enabled"] });
 });
 
+test("the thread owner profile resolves through the trusted tenant directory, without credential leakage", async () => {
+  const agent_id = "ohagent-standard-fixture/handler_probe";
+  async function create(token, env = {}) {
+    const r = await managed("/threads", token, "POST", { agent_id, env });
+    assert.equal(r.status, 200, JSON.stringify(r));
+    return "/threads/" + r.body.threadId;
+  }
+  const owner = await create("fixture-owner", { IMMEDIATE_FIXTURE: "true" });
+  const visitor = await create("fixture-visitor");
+  const other = await create("fixture-owner-other");
+  const profile = (tenant, userId, version = "off") => ({
+    id: userId, username: tenant + "-" + userId, role: "fixture-directory-role",
+    display_name: tenant + ":" + version, email: null, avatar_url: "https://example.invalid/avatar",
+    roles: ["billing:read", "CaseSensitive:*"], permissions: ["fixture:permission"],
+  });
+  const inspect = (path, token = "fixture-owner") => managed(path + "/test/owner-profile", token);
+  const own = await inspect(owner);
+  assert.equal(own.status, 200, JSON.stringify(own));
+  assert.deepEqual(own.body.profile, profile("tenant-1", "owner"));
+  assert.equal(own.body.children.length, 1);
+  const child = "/threads/" + own.body.children[0];
+  assert.deepEqual((await inspect(child)).body.profile, own.body.profile);
+  assert.deepEqual((await inspect(visitor, "fixture-visitor")).body.profile, profile("tenant-1", "visitor"));
+  assert.deepEqual((await inspect(other, "fixture-owner-other")).body.profile, profile("tenant-2", "owner"));
+  assert.deepEqual(await inspect(owner, "fixture-admin"), { status: 422, body: { error: "User profile access denied" } });
+  assert.deepEqual(await inspect(owner, "fixture-visitor"), { status: 422, body: { error: "User profile access denied" } });
+  const anonymous = await make("handler_probe");
+  assert.deepEqual((await endpoint(anonymous, "/test/owner-profile")).body, { profile: null, children: [] });
+  // Actual handler runs use the persisted owner, not the identity that queued it.
+  async function handlerProfile(path, token, expected) {
+    assert.equal((await managed(path + "/messages", token, "POST", { role: "user", content: "fixture-owner-profile" })).status, 202);
+    const until = Date.now() + 4000; let rows, matching;
+    do {
+      rows = (await managed(path + "/messages", "fixture-owner")).body.messages;
+      matching = rows?.find(m => m.content?.startsWith("fixture-owner-profile:"));
+      if (matching) break;
+      await sleep(20);
+    } while (Date.now() < until);
+    assert(matching, JSON.stringify(rows));
+    assert.deepEqual(JSON.parse(matching.content.slice("fixture-owner-profile:".length)), expected);
+  }
+  // Directory property order isn't part of the contract; match parsed data.
+  await handlerProfile(owner, "fixture-admin", own.body.profile);
+  await handlerProfile(child, "fixture-owner", own.body.profile);
+  for (const [version, error] of [["identity-v2", null], ["identity-wrong-id", "Invalid user profile"],
+    ["identity-invalid", "Invalid user profile"], ["identity-missing", "User profile unavailable"],
+    ["identity-failure", "User profile authority unavailable"]]) {
+    await mf.dispose(); mf = await start(dir, false, false, false, false, false, version);
+    if (!error) {
+      assert.deepEqual((await inspect(owner)).body.profile, profile("tenant-1", "owner", version));
+      assert.deepEqual((await inspect(child)).body.profile, profile("tenant-1", "owner", version));
+    } else {
+      assert.deepEqual(await inspect(owner), { status: 422, body: { error } });
+      assert.deepEqual((await endpoint(anonymous, "/test/owner-profile")).body, { profile: null, children: [] });
+    }
+  }
+  await mf.dispose(); mf = await start(dir);
+  for (const [path, token] of [[owner, "fixture-owner"], [visitor, "fixture-visitor"], [other, "fixture-owner-other"]])
+    assert.equal((await managed(path, token, "DELETE")).status, 200);
+});
+
 test("managed thread account environment resolves by stored owner and tenant, not caller", async () => {
   async function create(token, env = {}) {
     const made = await managed("/threads", token, "POST", { agent_id: "ohagent-standard-fixture/tool_env_probe", env });
