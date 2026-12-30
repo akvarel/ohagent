@@ -94,8 +94,8 @@ export function effectClaimPatch(part, source, replace) {
                     return;
                 }
                 this.notify({ type: 'effect', threadId, id: scheduled.id, name: scheduled.name });
-                await handler(this.threadFor(record), validated.value);
-                outcome = 'completed';
+                outcome = await this.runClaimedEffect(threadId, effectId,
+                    state => handler(state, validated.value)) ? 'completed' : 'interrupted';
             }
             catch {
                 // Neither arbitrary arguments nor handler exception text belongs

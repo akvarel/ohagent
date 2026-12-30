@@ -114,6 +114,7 @@ const userProfileSchema = z.object({
 });
 
 type Catalog = Awaited<ReturnType<typeof registerCatalog>>;
+type EffectFlow = { threadId: string; id: string; controller: AbortController; active: boolean };
 export class CloudRuntime extends Runtime {
   #deferStart = new AsyncLocalStorage<boolean>();
   #toolInvocation = new AsyncLocalStorage<{ threadId: string; defaults: Record<string, string>; declaredNames: string[]; active: boolean } | undefined>();
@@ -150,14 +151,79 @@ export class CloudRuntime extends Runtime {
       try { return await callback(); } finally { scope.active = false; }
     }));
   }
-  #effectFlows = new Map<string, string>();
-  effectOwner(threadId: string): string | undefined { return this.#effectFlows.get(threadId); }
+  #effectFlows = new Map<string, EffectFlow>();
+  #effectScope = new AsyncLocalStorage<EffectFlow | undefined>();
+  effectOwner(threadId: string): string | undefined { return this.#effectFlows.get(threadId)?.id; }
   enterEffectFlow(threadId: string, effectId: string) {
     if (this.#effectFlows.has(threadId)) throw Error("Thread already owns an effect");
-    this.#effectFlows.set(threadId, effectId);
+    this.#effectFlows.set(threadId, { threadId, id: effectId, controller: new AbortController(), active: true });
   }
   leaveEffectFlow(threadId: string, effectId: string) {
-    if (this.#effectFlows.get(threadId) === effectId) this.#effectFlows.delete(threadId);
+    const scope = this.#effectFlows.get(threadId);
+    if (scope?.id !== effectId) return;
+    scope.active = false;
+    scope.controller.abort(Error("Effect ownership ended"));
+    this.#effectFlows.delete(threadId);
+  }
+  // The effect's authority travels with its own asynchronous call chain,
+  // not with a concurrent client endpoint or a subsequent conversation.
+  effectSignal(): AbortSignal | undefined { return this.#effectScope.getStore()?.controller.signal; }
+  assertEffectScope() {
+    const scope = this.#effectScope.getStore();
+    if (!scope) return;
+    const store = this.store as unknown as SqliteThreadStore;
+    const row = store.load(scope.threadId);
+    if (!scope.active || scope.controller.signal.aborted || this.#effectFlows.get(scope.threadId) !== scope ||
+        !row || row.terminated !== null || store.deletionRoot(scope.threadId))
+      throw Error("Effect no longer owns the thread");
+  }
+  #effectView(thread: Thread, scope: EffectFlow, cache: WeakMap<Thread, Thread>): Thread {
+    const existing = cache.get(thread);
+    if (existing) return existing;
+    // ALS alone does not bind a retained state method called by another
+    // request (e.g. a provider's abort listener). Bind the original scope
+    // to the interface and to any parent/child state obtained through it.
+    const view = new Proxy(thread, {
+      get: (target, key) => {
+        if (key === "execution" && target.threadId === scope.threadId) return null;
+        const value = this.#effectScope.run(scope, () => Reflect.get(target, key, target));
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => this.#effectScope.run(scope, () => {
+          const result = Reflect.apply(value, target, args);
+          if (key === "getParentThread" || key === "getChildThread")
+            return Promise.resolve(result as Thread | null | Promise<Thread | null>).then(child => child ? this.#effectView(child, scope, cache) : null);
+          return result;
+        });
+      }
+    });
+    cache.set(thread, view);
+    return view;
+  }
+  async runClaimedEffect(threadId: string, effectId: string, callback: (state: Thread) => void | Promise<void>): Promise<boolean> {
+    const scope = this.#effectFlows.get(threadId);
+    if (!scope || scope.id !== effectId || scope.controller.signal.aborted) return false;
+    const signal = scope.controller.signal;
+    let onAbort!: () => void;
+    const interrupted = new Promise<false>(resolve => {
+      onAbort = () => resolve(false);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      // Detach only on explicit cancellation. Promise.race observes any
+      // eventual rejection; late native code cannot use this effect scope
+      // to start fresh work or commit the guarded ThreadState mutations.
+      return await Promise.race([interrupted, this.#effectScope.run(scope, async () => {
+        this.assertEffectScope();
+        const row = this.store.load(threadId);
+        if (!row) return false;
+        await callback(this.#effectView(this.threadFor(row), scope, new WeakMap()));
+        return !signal.aborted;
+      })]);
+    } finally { signal.removeEventListener("abort", onAbort); }
+  }
+  override requestTerminate(thread: Thread) {
+    super.requestTerminate(thread);
+    this.#effectFlows.get(thread.threadId)?.controller.abort(Error("Thread terminated"));
   }
   override isBusy(threadId: string) {
     return this.#effectFlows.has(threadId) || super.isBusy(threadId);
@@ -171,7 +237,12 @@ export class CloudRuntime extends Runtime {
   }
   skillsFor(threadId: string) {
     const captured = this.#ownerCaller.getStore();
+    const effect = this.#effectScope.getStore();
     return skillNamespace(op => {
+      try {
+        this.assertEffectScope();
+        if (effect) this.#effectScope.run(effect, () => this.assertEffectScope());
+      } catch (error) { return Promise.reject(error); }
       const current = this.#ownerCaller.getStore();
       // A retained namespace cannot outlive or switch the endpoint authorization.
       if (captured && current && captured !== current) return Promise.reject(Error("Skill access denied"));
@@ -275,8 +346,11 @@ export class CloudRuntime extends Runtime {
     return handoffStatus;
   }
   override start(thread: Thread, side: "a" | "b" = "a") {
-    return this.#ownerCaller.run(undefined, () =>
-      this.#nestedPrompt.run(undefined, () => this.#toolInvocation.run(undefined, () => this.#startThread(thread, side))));
+    this.assertEffectScope();
+    // A turn admitted by an effect on another thread owns its own execution.
+    // Do not carry the originating effect's lifetime into that accepted turn.
+    return this.#effectScope.run(undefined, () => this.#ownerCaller.run(undefined, () =>
+      this.#nestedPrompt.run(undefined, () => this.#toolInvocation.run(undefined, () => this.#startThread(thread, side)))));
   }
   #startThread(thread: Thread, side: "a" | "b") {
     // Effect code can enqueue input or inject a persisted message without
@@ -556,8 +630,11 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           runtime.notify({ type: "status", threadId: row.id, status: row.status });
         }
         await runtime.drainDueEffects(thread);
+        // An explicit termination can arrive while a scheduled effect is
+        // parked. Never dispatch the retained queue after that boundary.
+        const current = this.#store.load(row.id);
         const first = this.#store.loadQueue(row.id)[0];
-        if (first) starts.push(runtime.start(thread, first.side));
+        if (first && current?.terminated === null && !this.#store.deletionRoot(row.id)) starts.push(runtime.start(thread, first.side));
       }
       await Promise.all(starts);
       await runtime.settle();

@@ -1017,6 +1017,83 @@ test("a scheduled effect fences same-thread turns and preserves injected and que
   }
 });
 
+test("explicit termination aborts effect-owned work and fences late runtime operations", { timeout: 25000 }, async () => {
+  for (const mode of ["native", "sandbox", "decision"]) {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const id = await make("handler_probe");
+    const name = JSON.stringify([id.tenant, id.tree]);
+    const read = async kind => {
+      const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const rows = await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind);
+      return rows.length ? JSON.parse(rows[0].payload) : null;
+    };
+    const auth = { token: "fixture-owner" };
+    const observe = async () => (await endpoint(id, "/test/termination-effect", auth)).body;
+    const poll = async (fn, condition, timeout = 2500) => {
+      const deadline = Date.now() + timeout;
+      let value;
+      do {
+        value = await fn();
+        if (condition(value)) return value;
+        await sleep(20);
+      } while (Date.now() < deadline);
+      assert.fail(JSON.stringify({ mode, value }));
+    };
+    const scheduled = await endpoint(id, "/test/termination-effect", { ...auth, method: "POST", data: { mode } });
+    assert.equal(scheduled.status, 200);
+    const { effectId, successor } = scheduled.body;
+    const probe = await poll(observe, value => value?.phase === "waiting");
+    assert.equal(probe.execution, false);
+    assert.equal((await read("effect_claim")).id, effectId);
+    const pending = await post("/threads/message", { ...id, content: "accepted before termination" });
+    assert.equal(pending.status, 202);
+    const originalQueue = await read("queue");
+    assert.deepEqual(originalQueue.map(q=>q.id), [pending.body.messageId]);
+    assert.equal((await post("/threads/terminate", id)).status, 200);
+    const stopped = (await post("/threads/status", id)).body;
+    assert(stopped.terminated);
+    assert.equal(stopped.status.reason, "terminated");
+    assert.equal((await post("/threads/message", { ...id, content: "rejected after termination" })).status, 409);
+    // Settlement must happen before the non-cooperative native handler is
+    // released, or the tree-wide single pump remains stalled.
+    const receipts = await poll(() => read("effect_receipts"), r => r?.some(e => e.id === effectId), 1500);
+    assert.deepEqual(receipts.map(r => [r.id, r.outcome]), [[effectId, "interrupted"]]);
+    assert.equal(await read("effect_claim"), null);
+    assert.deepEqual((await read("effects")).map(e=>e.id), [successor]);
+    assert.deepEqual(await read("queue"), originalQueue);
+    assert.equal((await endpoint(id, "/test/termination-effect-release", { ...auth, method: "POST" })).status, 200);
+    const late = await poll(observe, value => value?.phase === "settled");
+    assert.equal(late.outsideScopeBlocked, true, "retained state in a different caller context must not regain authority");
+    assert.deepEqual(late.late, Object.fromEntries(
+      ["kv","file","message","queue","queueTool","invokeTool","schedule","event","code"].map(k=>[k,true])));
+    if (mode === "sandbox") {
+      assert.equal(late.outcome, "terminated");
+      const returned = await poll(observe, value => value?.bridgeReturned);
+      assert.equal(returned.guestContinued, undefined);
+    } else if (mode === "decision") {
+      assert.equal(late.decisionAborted, true);
+      assert.equal(late.outcome, "rejected");
+    }
+    assert.equal((await read("kv"))?.["termination-late"], undefined);
+    assert.equal((await read("kv"))?.["termination-outside-scope"], undefined);
+    assert.equal((await read("kv"))?.["fixture"], undefined);
+    assert.equal((await read("kv"))?.["effect-observation:after-termination"], undefined);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    assert.deepEqual(await db.exec("SELECT path FROM sa_files WHERE id=?", id.thread), []);
+    const afterTermination = await endpoint(id, "/test/termination-effect", { ...auth, method: "POST", data: { mode } });
+    assert.equal(afterTermination.status, 500, "terminated thread rejects a new effect from a packed endpoint");
+    assert.deepEqual((await post("/threads/status", id)).body, stopped);
+    assert.deepEqual(await read("queue"), originalQueue);
+    assert.deepEqual((await read("effects")).map(e=>e.id), [successor]);
+    await mf.dispose(); mf = await start(dir, false, false, true);
+    assert.deepEqual((await post("/threads/status", id)).body, stopped);
+    assert.deepEqual(await read("effect_receipts"), receipts);
+    assert.deepEqual(await read("queue"), originalQueue);
+    assert.deepEqual((await read("effects")).map(e=>e.id), [successor]);
+  }
+});
+
 test("scheduled effect claim transaction rollback retains pending IDs and arguments", { timeout: 20000 }, async () => {
   await mf.dispose();
   mf = await start(dir, false, false, true);

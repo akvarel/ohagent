@@ -1,3 +1,4 @@
+import { terminationEffect, scheduleTerminationEffect, releaseTerminationEffect, inspectTerminationEffect } from "./fixture-effect-termination";
 import { skillProjectionAgent, skillProjectionRoot, skillProjectionNested, skillProjectionHook, skillProjectionRead, skillProjectionModel, skillProjectionInspect, skillProjectionInvoke } from "./fixture-skill-projection";
 import { scopedGraphParent, scopedGraphChild, scopedGraphPeer, scopedGraphRoot, scopedGraphNested, scopedGraphBridge, scopedGraphLeaf, scopedGraphUnrelated, scopedGraphModel, scopedGraphInspect, scopedGraphSet } from "./fixture-scoped-graph";
 import { accountFlagsAgent, accountFlagsChild, accountFlagsPrompt, accountFlagsNested, accountFlagsModel, accountFlagsFlip, accountFlagsHook, accountFlagsCreationHook, accountFlagsInspect, accountFlagsChildCreated, accountFlagsSet } from "./fixture-account-flags";
@@ -476,7 +477,7 @@ export const fixturePack: PackedModule = {
     nested_history_system: async () => nestedHistorySystem, nested_history_filter: async () => nestedHistoryFilter,
     nested_history_prefilter: async () => nestedHistoryPrefilter, nested_trace_create: async () => nestedTraceCreate, nested_trace_created: async () => nestedTraceCreated },
   handlers: { lifecycle_queue_handler: async () => lifecycleQueueHandler, mirror: async () => mirror, transfer_sender: async () => transferSender },
-  effects: { tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect, serialized_effect: async () => serializedEffect, mixed_wake_effect: async () => mixedWakeEffect },
+  effects: { termination_effect: async () => terminationEffect, tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect, serialized_effect: async () => serializedEffect, mixed_wake_effect: async () => mixedWakeEffect },
   threadEndpoints: {
     "test/skill-projection.get": async () => skillProjectionInspect,
     "test/skill-projection.post": async () => skillProjectionInvoke,
@@ -554,6 +555,9 @@ export const fixturePack: PackedModule = {
       const effectId = await state.scheduleEffect("mixed_wake_effect", args, 300);
       return Response.json({ effectId });
     }),
+    "test/termination-effect.post": async () => scheduleTerminationEffect,
+    "test/termination-effect-release.post": async () => releaseTerminationEffect,
+    "test/termination-effect.get": async () => inspectTerminationEffect,
     "test/serialized-effect.post": async () => defineThreadEndpoint(async (req, state) => {
       const { park } = await req.json() as { park: boolean };
       const effectId = await state.scheduleEffect("serialized_effect", { park }, 300);
