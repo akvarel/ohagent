@@ -6,12 +6,12 @@ import { z } from "zod";
 // mutation must be denied after explicit termination. No external service.
 const observations = new Map<string, {
   execution: boolean; phase: string; outcome?: string; decisionAborted?: boolean;
-  guestContinued?: boolean; bridgeReturned?: boolean; outsideScopeBlocked?: boolean; parentBlocked?: boolean; released?: boolean; late?: Record<string, boolean>;
+  guestContinued?: boolean; bridgeReturned?: boolean; outsideScopeBlocked?: boolean; parentBlocked?: boolean; parentTerminateBlocked?: boolean; released?: boolean; late?: Record<string, boolean>;
 }>();
 const retainedCallbacks = new Map<string, () => Promise<void>>();
 
 export const terminationEffect = defineEffect("Fixture effect termination",
-  z.object({ mode: z.enum(["native", "sandbox", "decision"]) }), async (state, { mode }) => {
+  z.object({ mode: z.enum(["native", "sandbox", "decision", "self"]) }), async (state, { mode }) => {
     const probe = { execution: state.execution !== null, phase: "entered" } as NonNullable<ReturnType<typeof observations.get>>;
     observations.set(state.threadId, probe);
     // An event/callback may be invoked by a different asynchronous origin.
@@ -23,6 +23,8 @@ export const terminationEffect = defineEffect("Fixture effect termination",
       if (parent) {
         try { await parent.setValue("effect-late-parent", true); probe.parentBlocked = false; }
         catch { probe.parentBlocked = true; }
+        try { await parent.terminate(); probe.parentTerminateBlocked = false; }
+        catch { probe.parentTerminateBlocked = true; }
       }
     });
     const wait = async () => {
@@ -65,6 +67,10 @@ export const terminationEffect = defineEffect("Fixture effect termination",
     } else {
       probe.phase = "waiting";
       await wait(); // arbitrary native code may ignore cancellation
+      if (mode === "self") {
+        try { await state.terminate(); probe.outcome = "resolved"; }
+        catch { probe.outcome = "rejected"; }
+      }
     }
     const late: Record<string, boolean> = {};
     async function attempt(name: string, fn: () => unknown) {
@@ -80,13 +86,14 @@ export const terminationEffect = defineEffect("Fixture effect termination",
     await attempt("event", () => state.emit("termination-late", {}));
     await attempt("parent", () => state.notifyParent("termination-late"));
     await attempt("status", () => state.setStatus("termination-late"));
+    await attempt("terminate", () => state.terminate());
     await attempt("code", () => state.runCode("export default 42;"));
     probe.late = late;
     probe.phase = "settled";
   });
 
 export const scheduleTerminationEffect = defineThreadEndpoint(async (req, state) => {
-  const { mode } = z.object({ mode: z.enum(["native", "sandbox", "decision"]) }).parse(await req.json());
+  const { mode } = z.object({ mode: z.enum(["native", "sandbox", "decision", "self"]) }).parse(await req.json());
   const effectId = await state.scheduleEffect("termination_effect", { mode }, 200);
   const successor = await state.scheduleEffect("receipt_effect", { label: "after-termination", payload: 313, mode: "done" }, 450);
   return Response.json({ effectId, successor });
@@ -112,4 +119,14 @@ export const peerTerminationEffect = defineThreadEndpoint(async (req, state) => 
     retainedCallbacks.delete(target);
   }
   return Response.json(probe);
+});
+
+export const triggerSelfTerminationEffect = defineThreadEndpoint(async (_req, state) => {
+  // Unlike the post-cancellation release, this does not call retained state.
+  await state.setValue("termination-release", true);
+  return Response.json({ ok: true });
+});
+export const terminateFromState = defineThreadEndpoint(async (_req, state) => {
+  await state.terminate();
+  return Response.json({ ok: true });
 });

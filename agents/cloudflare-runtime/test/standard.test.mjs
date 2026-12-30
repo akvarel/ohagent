@@ -1066,7 +1066,7 @@ test("explicit termination aborts effect-owned work and fences late runtime oper
     const late = await poll(observe, value => value?.phase === "settled");
     assert.equal(late.outsideScopeBlocked, true, "retained state in a different caller context must not regain authority");
     assert.deepEqual(late.late, Object.fromEntries(
-      ["kv","file","message","queue","queueTool","invokeTool","schedule","event","parent","status","code"].map(k=>[k,true])));
+      ["kv","file","message","queue","queueTool","invokeTool","schedule","event","parent","status","terminate","code"].map(k=>[k,true])));
     if (mode === "sandbox") {
       assert.equal(late.outcome, "terminated");
       const returned = await poll(observe, value => value?.bridgeReturned);
@@ -1639,6 +1639,8 @@ test("terminating a busy child releases its blocked parent without borrowing a p
   assert(!hasText("transfer-continuation:success")(closed));
   const target = (await post("/threads/status", child)).body;
   assert(target.terminated);
+  assert.deepEqual(target.status,{state:"idle",since:target.terminated,reason:"terminated"});
+  assert.equal(closed.children.find(c=>c.reference===child.thread).status,"terminated");
   assert(!target.messages.some(m => m.id === input.id));
 });
 
@@ -5464,11 +5466,13 @@ test("recursive deletion cancels active effects, preserves unrelated threads, an
       const late = await poll(() => peerProbe(false), p => p.phase==="settled" && (mode!=="sandbox" || p.bridgeReturned));
       assert.equal(late.outsideScopeBlocked, true);
       assert.equal(late.parentBlocked, true, "retained parent view cannot regain authority");
+      assert.equal(late.parentTerminateBlocked, true, "retained parent view cannot terminate the parent");
       assert.deepEqual(late.late, Object.fromEntries(
-        ["kv","file","message","queue","queueTool","invokeTool","schedule","event","parent","status","code"].map(k=>[k,true])));
+        ["kv","file","message","queue","queueTool","invokeTool","schedule","event","parent","status","terminate","code"].map(k=>[k,true])));
       if (mode === "sandbox") assert.equal(late.guestContinued, undefined);
       if (mode === "sandbox") {
         assert.equal((await managed(path(root))).status, 200);
+        assert.equal((await managed(path(root))).body.thread.terminated, null);
         assert.equal((await read(root,"kv"))?.["effect-late-parent"], undefined);
         assert.equal((await managed(path(root) + "/messages")).body.total, 0);
         const childRecord = await read(root,"thread");
@@ -5503,6 +5507,93 @@ test("recursive deletion cancels active effects, preserves unrelated threads, an
     await mf?.dispose();
     await rm(isolated,{recursive:true,force:true});
     mf = await start(dir);
+  }
+});
+
+test("a live effect can terminate its subtree atomically but cannot reuse that authority", { timeout: 25000 }, async () => {
+  const isolated = await mkdtemp(join(tmpdir(), "ohagent-state-terminate-"));
+  await mf.dispose();
+  const path = id => "/threads/" + id;
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = () => mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const raw = async (id, kind="thread") => (await (await db()).exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id, kind))[0]?.payload ?? null;
+  const read = async (id, kind) => JSON.parse(await raw(id, kind));
+  const poll = async (fn, condition, timeout = 2500) => {
+    const until = Date.now() + timeout;
+    let value;
+    do {
+      value = await fn();
+      if (condition(value)) return value;
+      await sleep(20);
+    } while (Date.now() < until);
+    assert.fail(JSON.stringify(value));
+  };
+  try {
+    mf = await start(isolated, false, false, true);
+    const made = await managed("/threads", "fixture-owner", "POST", {
+      agent_id: "ohagent-standard-fixture/handler_probe", env: { IMMEDIATE_FIXTURE: "true" },
+    });
+    assert.equal(made.status,200);
+    const root = made.body.threadId;
+    const child = (await read(root)).children[0].reference;
+    const grandchild = (await read(child)).children[0].reference;
+    // Force a real SQLite failure after the first selected termination
+    // write. No ancestor, descendant or parent-registry change may survive.
+    const all = [root, child, grandchild];
+    const before = await Promise.all(all.map(id=>raw(id)));
+    await (await db()).exec(`CREATE TRIGGER fail_termination BEFORE INSERT ON sa_documents
+      WHEN NEW.id='${grandchild}' AND NEW.kind='thread' AND json_extract(NEW.payload, '$.terminated') IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'fixture terminate transaction fault'); END`);
+    const rejected = await managed(path(child)+"/test/terminate-thread","fixture-owner","POST");
+    assert.equal(rejected.status,500);
+    assert.deepEqual(await Promise.all(all.map(id=>raw(id))),before);
+    await (await db()).exec("DROP TRIGGER fail_termination");
+
+    const scheduled = await managed(path(child)+"/test/termination-effect","fixture-owner","POST",{mode:"self"});
+    assert.equal(scheduled.status,200);
+    const {effectId,successor}=scheduled.body;
+    const observe = async () => (await managed(path(child)+"/test/termination-effect")).body;
+    await poll(observe,p=>p?.phase==="waiting");
+    const queued = await managed(path(child)+"/messages","fixture-owner","POST",{role:"user",content:"keep inert"});
+    assert.equal(queued.status,202);
+    const priorQueue = await read(child,"queue");
+    assert.deepEqual(priorQueue.map(q=>q.id),[queued.body.messageId]);
+    assert.equal((await managed(path(child)+"/test/termination-effect-self","fixture-owner","POST")).status,200);
+    const receipts = await poll(()=>read(child,"effect_receipts"), r=>r?.some(e=>e.id===effectId));
+    assert.deepEqual(receipts.map(r=>[r.id,r.outcome]),[[effectId,"interrupted"]]);
+    const probe = await poll(observe,p=>p?.phase==="settled");
+    assert.equal(probe.outcome,"resolved","the admitted self-termination completes despite cancellation of its originating effect");
+    assert.deepEqual(probe.late,Object.fromEntries(
+      ["kv","file","message","queue","queueTool","invokeTool","schedule","event","parent","status","terminate","code"].map(k=>[k,true])));
+    const childState=await read(child), grandchildState=await read(grandchild), parentState=await read(root);
+    assert(childState.terminated);
+    assert.equal(grandchildState.terminated,childState.terminated);
+    for(const row of [childState,grandchildState]) assert.deepEqual(row.status,{state:"idle",since:row.terminated,reason:"terminated"});
+    assert.equal(childState.children[0].status,"terminated");
+    assert.equal(parentState.terminated,null);
+    assert.equal(parentState.children[0].status,"terminated");
+    const peer=await managed(path(root)+"/test/termination-effect-peer","fixture-owner","POST",{target:child,release:true});
+    assert.equal(peer.status,200);
+    assert.equal(peer.body.parentTerminateBlocked,true);
+    assert.equal((await read(root)).terminated,null);
+    assert.deepEqual(await read(child,"queue"),priorQueue);
+    assert.deepEqual((await read(child,"effects")).map(e=>e.id),[successor]);
+    for(const id of [child,grandchild]) assert.equal((await managed(path(id)+"/messages","fixture-owner","POST",{role:"user",content:"blocked"})).status,423);
+    assert.equal((await managed(path(root)+"/messages","fixture-owner","POST",{role:"user",content:"parent still works"})).status,202);
+    await poll(async()=> (await managed(path(root)+"/messages")).body.messages,
+      m=>m?.some(x=>x.content==="handler:parent still works"));
+    await poll(async()=> (await managed(path(root))).body.status, status=>status?.state==="idle");
+    const settled = await Promise.all(all.map(id=>raw(id)));
+    assert.equal((await managed(path(child)+"/test/terminate-thread","fixture-owner","POST")).status,200);
+    assert.deepEqual(await Promise.all(all.map(id=>raw(id))),settled,"repeated explicit termination preserves the original stamp and registry");
+    await mf.dispose(); mf=await start(isolated,false,false,true);
+    assert.deepEqual(await Promise.all(all.map(id=>raw(id))),settled);
+    assert.deepEqual(await read(child,"queue"),priorQueue);
+    assert.deepEqual(await read(child,"effect_receipts"),receipts);
+  } finally {
+    await mf?.dispose();
+    await rm(isolated,{recursive:true,force:true});
+    mf=await start(dir);
   }
 });
 

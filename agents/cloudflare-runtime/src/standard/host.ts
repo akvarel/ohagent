@@ -227,6 +227,28 @@ export class CloudRuntime extends Runtime {
       })]);
     } finally { signal.removeEventListener("abort", onAbort); }
   }
+  async terminateThread(thread: Thread) {
+    // Admission belongs to the calling effect (if any). Once admitted,
+    // persist the whole soft shutdown before canceling its origin or any
+    // descendant. No asynchronous recursive call can outlive that grant.
+    this.assertEffectScope();
+    const store = this.store as unknown as SqliteThreadStore;
+    const committed = store.terminateSubtree(thread.threadId, Date.now() * 1000);
+    const live = committed.records.map(row => {
+      const current = this.threadFor(row);
+      Object.assign(current.data, row);
+      return current;
+    });
+    if (committed.parent)
+      this.threadFor(committed.parent).data.children = committed.parent.children;
+    for (const current of live) this.requestTerminate(current);
+    const changed = new Set(committed.statusChanged);
+    for (const current of live) {
+      if (changed.has(current.threadId))
+        this.notify({ type: "status", threadId: current.threadId, status: current.data.status });
+    }
+    await store.storage.sync();
+  }
   override requestTerminate(thread: Thread) {
     super.requestTerminate(thread);
     this.#effectFlows.get(thread.threadId)?.controller.abort(Error("Thread terminated"));
@@ -375,8 +397,12 @@ export class CloudRuntime extends Runtime {
         pending = this.spawnImmediate(thread).then(() => { store.put(thread.threadId, "defer_bootstrap", false); });
         this.#bootstrap.set(thread.threadId, pending);
       }
-      try { await pending; } finally { this.#bootstrap.delete(thread.threadId); }
-      if (store.deletionRoot(thread.threadId)) return;
+      try { await pending; }
+      catch (error) {
+        if (store.deletionRoot(thread.threadId) || store.load(thread.threadId)?.terminated) return;
+        throw error;
+      } finally { this.#bootstrap.delete(thread.threadId); }
+      if (store.deletionRoot(thread.threadId) || store.load(thread.threadId)?.terminated) return;
       return super.start(this.threadFor(thread.data), side);
     });
   }

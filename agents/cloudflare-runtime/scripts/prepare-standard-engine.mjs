@@ -1,3 +1,4 @@
+import { threadTerminationPatch } from "./thread-termination-patch.mjs";
 import { effectTerminationPatch } from "./effect-termination-patch.mjs";
 import { effectClaimPatch } from "./effect-claim-patch.mjs";
 import { rootReasoningProvenancePatch } from "./root-reasoning-provenance-patch.mjs";
@@ -659,6 +660,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = pendingModelDeletionPatch(part, source, replace);
     source = pendingInputDeletionPatch(part, source, replace);
     source = effectTerminationPatch(part, source, replace);
+    source = threadTerminationPatch(part, source, replace);
     if (part === "runtime") {
       // Both root and nested requests use the same context assembly. Keep
       // progressive skill disclosure before the system hook and out of history.

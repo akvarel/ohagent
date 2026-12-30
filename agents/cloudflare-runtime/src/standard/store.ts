@@ -146,7 +146,11 @@ export class SqliteThreadStore {
     });
   }
   create(input: CreateThreadInput & { mappedDisplayName?: boolean }): ThreadRecord {
-    if (input.parentId && this.deletionRoot(input.parentId)) throw Error("Parent thread is being deleted");
+    if (input.parentId) {
+      const parent = this.load(input.parentId);
+      if (!parent || parent.terminated !== null || this.deletionRoot(input.parentId))
+        throw Error("Parent thread cannot accept new children");
+    }
     const record: ThreadRecord = {
       id: crypto.randomUUID(), agent_id: input.agentId, user_id: input.userId ?? null,
       created_at: Date.now() * 1000, terminated: null,
@@ -602,6 +606,56 @@ export class SqliteThreadStore {
   files(id: string) { return new SqliteThreadFiles(this, id); }
   deletionRoot(id: string) {
     return this.sql.exec<{ root: string }>("SELECT root FROM sa_deletion_fence WHERE id=?", id).toArray()[0]?.root ?? null;
+  }
+
+  terminateSubtree(root: string, now: number) {
+    return this.storage.transactionSync(() => {
+      const rows = new Map(this.list().map(row => [row.id, row]));
+      const addressed = rows.get(root);
+      if (!addressed || this.deletionRoot(root)) throw Error("Thread cannot be terminated");
+      // Use persisted parent linkage, not mutable in-memory child caches.
+      // An already fenced deletion is unavailable and owns its own cleanup.
+      const byParent = new Map<string, string[]>();
+      for (const row of rows.values()) {
+        if (!row.parent_id) continue;
+        const children = byParent.get(row.parent_id) ?? [];
+        children.push(row.id);
+        byParent.set(row.parent_id, children);
+      }
+      const selected = new Set([root]);
+      for (const parent of selected)
+        for (const child of byParent.get(parent) ?? [])
+          if (!this.deletionRoot(child)) selected.add(child);
+      const records: ThreadRecord[] = [];
+      const statusChanged: string[] = [];
+      for (const id of selected) {
+        const row = rows.get(id)!;
+        const stamp = row.terminated ?? now;
+        let changed = row.terminated !== stamp || row.status.state !== "idle" ||
+          row.status.reason !== "terminated" || row.status.since !== stamp;
+        if (changed) {
+          row.terminated = stamp;
+          row.status = { state: "idle", since: stamp, reason: "terminated" };
+          statusChanged.push(id);
+        }
+        for (const child of row.children) {
+          if (selected.has(child.reference) && child.status !== "terminated") {
+            child.status = "terminated";
+            changed = true;
+          }
+        }
+        if (changed) this.save(row);
+        records.push(row);
+      }
+      const parent = addressed.parent_id && !selected.has(addressed.parent_id) && !this.deletionRoot(addressed.parent_id)
+        ? rows.get(addressed.parent_id) : undefined;
+      const link = parent?.children.find(child => child.reference === root);
+      if (parent && link && link.status !== "terminated") {
+        link.status = "terminated";
+        this.save(parent);
+      }
+      return { records, parent: parent ?? null, statusChanged };
+    });
   }
 
   beginDeletion(root: string) {

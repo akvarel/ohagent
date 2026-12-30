@@ -1,4 +1,4 @@
-import { terminationEffect, scheduleTerminationEffect, releaseTerminationEffect, inspectTerminationEffect, peerTerminationEffect } from "./fixture-effect-termination";
+import { terminationEffect, scheduleTerminationEffect, releaseTerminationEffect, inspectTerminationEffect, peerTerminationEffect, triggerSelfTerminationEffect, terminateFromState } from "./fixture-effect-termination";
 import { skillProjectionAgent, skillProjectionRoot, skillProjectionNested, skillProjectionHook, skillProjectionRead, skillProjectionModel, skillProjectionInspect, skillProjectionInvoke } from "./fixture-skill-projection";
 import { scopedGraphParent, scopedGraphChild, scopedGraphPeer, scopedGraphRoot, scopedGraphNested, scopedGraphBridge, scopedGraphLeaf, scopedGraphUnrelated, scopedGraphModel, scopedGraphInspect, scopedGraphSet } from "./fixture-scoped-graph";
 import { accountFlagsAgent, accountFlagsChild, accountFlagsPrompt, accountFlagsNested, accountFlagsModel, accountFlagsFlip, accountFlagsHook, accountFlagsCreationHook, accountFlagsInspect, accountFlagsChildCreated, accountFlagsSet } from "./fixture-account-flags";
@@ -559,6 +559,8 @@ export const fixturePack: PackedModule = {
     "test/termination-effect-release.post": async () => releaseTerminationEffect,
     "test/termination-effect.get": async () => inspectTerminationEffect,
     "test/termination-effect-peer.post": async () => peerTerminationEffect,
+    "test/termination-effect-self.post": async () => triggerSelfTerminationEffect,
+    "test/terminate-thread.post": async () => terminateFromState,
     "test/serialized-effect.post": async () => defineThreadEndpoint(async (req, state) => {
       const { park } = await req.json() as { park: boolean };
       const effectId = await state.scheduleEffect("serialized_effect", { park }, 300);
