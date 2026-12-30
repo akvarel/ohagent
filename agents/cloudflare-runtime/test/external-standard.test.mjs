@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { responsesSettings, syntheticResponses } from "./external-responses-fixture.mjs";
 import { scenarios, syntheticAnthropic } from "./external-model-fixture.mjs";
 
 const project=fileURLToPath(new URL("./external-project/",import.meta.url));
@@ -30,11 +31,11 @@ async function start(dir, settings) {
       durableObjects:{STANDARD_TREES:{className:"StandardTree",useSQLite:true}},
       bindings:{STANDARD_STORAGE_KEY:"ab".repeat(32)},outboundService:"provider-fixture"},
     {name:"provider-fixture",modules:true,script:`
-      const syntheticAnthropic=${syntheticAnthropic.toString()};
+      const provider=${(settings.tree==="external-responses" ? syntheticResponses : syntheticAnthropic).toString()};
       const settings=${JSON.stringify(settings)}, observations=[];
       export default { async fetch(req) {
         if(req.url==="http://fixture/observed") return Response.json(observations);
-        return syntheticAnthropic(req,settings,observations);
+        return provider(req,settings,observations);
       }};
     `}
   ]}),resourcePersistencePath:dir});
@@ -159,5 +160,143 @@ for (const [scenario, settings] of Object.entries(scenarios)) test(
     assert.deepEqual(reopened.body.messages,status.messages);
     await readSvg();
     assert.deepEqual(await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json(),[]);
+  } finally {await mf?.dispose(); await rm(dir,{recursive:true,force:true});}
+});
+
+test("published OpenAI Responses adapter streams multimodal tool calls and preserves compatible provider history", async () => {
+  const settings=responsesSettings;
+  const lock=JSON.parse(await readFile(join(project,"package-lock.json"),"utf8"));
+  const installed=lock.packages["node_modules/@standardagents/openai"];
+  assert.equal(installed.version,"0.45.10");
+  assert.equal(installed.integrity,"sha512-bzUmBTKAnDYkROgvAviU10roeC6YUW5XjVAB5sScCdxvXUZIxLiXcVnfL0ZI7xYGSJrvULI3G40ACDD/X4ET6w==");
+  for (const [file,digest] of Object.entries({
+    "index.js":"63837ebd14b60c9f1fa555463c681941a7aca389cf753b323021e699625aeef2",
+    "chunk-ESFAYEBL.js":"ba33a85f7e3fa2b6054ec3d67c9accbc4d34cbb303e04094d746e5feeae7be9f",
+  })) assert.equal(createHash("sha256").update(await readFile(join(project,"node_modules/@standardagents/openai/dist",file))).digest("hex"),digest);
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-responses-"));
+  let mf;
+  try {
+    mf=await start(dir,settings);
+    async function legacy(path,value) {
+      const r=await mf.dispatchFetch("http://runtime"+path,{method:"POST",body:JSON.stringify(value)});
+      return {status:r.status,body:await r.json()};
+    }
+    const identity={tenant:"tenant-1",tree:settings.tree,package:settings.packageId,agent:settings.agent};
+    const made=await legacy("/threads/create",identity);
+    assert.equal(made.status,201,JSON.stringify(made));
+    const id={tenant:identity.tenant,tree:identity.tree,thread:made.body.thread};
+    const headers={"x-fixture-tree":id.tree,authorization:"Bearer fixture-owner"};
+    const path="/standard/threads/"+id.thread;
+    async function send(content,attachments) {
+      return mf.dispatchFetch("http://runtime"+path+"/messages",{method:"POST",headers,body:JSON.stringify({role:"user",content,attachments})});
+    }
+    async function settle(final, minimum=4) {
+      let status;
+      for(let i=0;i<200;i++){
+        const got=await legacy("/threads/status",id);assert.equal(got.status,200);status=got.body;
+        if(status.status.state==="idle"&&status.messages.length>=minimum&&status.messages.at(-1)?.content===final) return status;
+        if(status.status.state==="failed") break;
+        await sleep(20);
+      }
+      assert.fail(JSON.stringify({status,wire:await observe()}));
+    }
+    async function observe() {
+      return (await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json());
+    }
+    const connections=[];
+    for (const query of ["","?reasoning=true"]) {
+      const upgrade=await mf.dispatchFetch("http://runtime"+path+"/stream"+query,{headers:{...headers,upgrade:"websocket"}});
+      assert.equal(upgrade.status,101);
+      const ws=upgrade.webSocket, frames=[];
+      ws.addEventListener("message",event=>frames.push(JSON.parse(event.data)));
+      ws.accept();
+      connections.push({ws,frames});
+    }
+    const sent=await send(settings.input,[{name:"synthetic.png",mimeType:"image/png",data:settings.image,width:1,height:1}]);
+    assert.equal(sent.status,202,await sent.text());
+    const status=await settle(settings.finalText);
+    const wire=await observe();
+    assert.equal(wire.length,2);
+    assert(wire.every(b=>b.stream===true&&b.store===false&&b.service_tier==="default"));
+    const user=wire[0].input.find(item=>item.role==="user");
+    assert.deepEqual(user.content,[{type:"input_text",text:settings.input},
+      {type:"input_image",image_url:"data:image/png;base64,"+settings.image,detail:"auto"}]);
+    assert.equal(wire[0].reasoning.effort,"low");
+    assert(wire[0].include.includes("reasoning.encrypted_content"));
+    const checkHistory=b=>{
+      assert.deepEqual(b.input.find(item=>item.type==="function_call"),
+        {type:"function_call",call_id:"call_synthetic",name:"calculate_minor",arguments:'{"unit":21,"count":4}'});
+      assert.deepEqual(b.input.find(item=>item.type==="function_call_output"),
+        {type:"function_call_output",call_id:"call_synthetic",output:'{"total":84}'});
+      assert.deepEqual(b.input.find(item=>item.type==="reasoning"),
+        {type:"reasoning",id:"rs_synthetic",summary:[{type:"summary_text",text:"Synthetic arithmetic."}],encrypted_content:settings.opaque});
+    };
+    checkHistory(wire[1]);
+    assert.deepEqual(status.messages.map(m=>m.role),["user","assistant","tool","assistant"]);
+    assert.equal(status.messages[2].content,'{"total":84}');
+    assert.deepEqual(JSON.parse(status.messages[1].reasoning_details),[
+      {type:"summary",id:"rs_synthetic",text:"Synthetic arithmetic."},
+      {type:"encrypted",id:"rs_synthetic",data:settings.opaque}
+    ]);
+    assert.equal(status.messages[1].reasoning_content,"Synthetic arithmetic.");
+    const final=status.messages.at(-1), first=status.messages[1];
+    for (const [i,connection] of connections.entries()) {
+      for(let until=Date.now()+1500;Date.now()<until;await sleep(12))
+        if(connection.frames.some(f=>f.type==="message_data"&&f.data.id===final.id&&f.data.status==="completed")) break;
+      assert.equal(connection.frames[0].type,"thread_status");
+      assert.deepEqual(connection.frames.filter(f=>f.type==="message_chunk"&&f.message_id===final.id).map(f=>f.chunk),
+        [settings.finalText.slice(0,10),settings.finalText.slice(10)]);
+      assert.deepEqual(connection.frames.filter(f=>f.type==="reasoning_chunk"&&f.message_id===first.id).map(f=>f.chunk),
+        i===1?["Synthetic arithmetic."]:[]);
+      const frame=connection.frames.find(f=>f.type==="message_data"&&f.data.id===first.id&&f.data.status==="completed");
+      assert.deepEqual(frame.data.reasoning_details,first.reasoning_details);
+      connection.ws.close(1000);
+    }
+    assert(!JSON.stringify(status.messages).includes(settings.key));
+    const attachment=status.messages[0].attachments[0];
+    const file=await mf.dispatchFetch("http://runtime"+path+"/fs"+attachment.path,{headers});
+    assert.equal(file.status,200);
+    assert.equal(Buffer.from(await file.arrayBuffer()).toString("base64"),settings.image);
+    await mf.dispose();mf=await start(dir,settings);
+    const reopened=await legacy("/threads/status",id);
+    assert.deepEqual(reopened.body.messages,status.messages);
+    const reopenedFile=await mf.dispatchFetch("http://runtime"+path+"/fs"+attachment.path,{headers});
+    assert.equal(reopenedFile.status,200);
+    assert.equal(Buffer.from(await reopenedFile.arrayBuffer()).toString("base64"),settings.image);
+    assert.equal((await mf.dispatchFetch("http://runtime"+path+"/fs"+attachment.path,
+      {headers:{...headers,authorization:"Bearer fixture-visitor"}})).status,403);
+    assert.deepEqual(await observe(),[]);
+    const next=await send("Check again.");
+    assert.equal(next.status,202,await next.text());
+    const settled=await settle(settings.nextText);
+    const replay=await observe();
+    assert.equal(replay.length,1,JSON.stringify(replay));
+    assert.deepEqual(replay[0].input.filter(item=>item.type==="reasoning"),[
+      {type:"reasoning",id:"rs_final",summary:[{type:"summary_text",text:"Synthetic final reasoning."}],
+        encrypted_content:settings.opaque+"-final"}
+    ]);
+    assert(!replay[0].input.some(item=>item.type==="function_call_output"||item.type==="function_call"),"past tool-only turns are excluded");
+    assert.deepEqual(settled.messages[1],status.messages[1]);
+    assert.equal(settled.messages.filter(m=>m.role==="tool").length,1);
+    // Rotate within the same isolate, not just by restarting the provider.
+    const rotate=async value=>mf.dispatchFetch("http://runtime"+path+"/test/credential",{method:"POST",headers,body:JSON.stringify({value})});
+    assert.equal((await rotate(settings.rotatedKey)).status,200);
+    assert.equal((await send("Check again.")).status,202);
+    await settle(settings.nextText,8);
+    const changed=await observe();
+    assert.equal(changed.length,2);
+    assert.equal(changed[1].authVariant,"rotated");
+    assert(!changed[1].input.some(item=>item.type==="reasoning"),"opaque continuation cannot cross changed credential/config");
+    assert(!changed[1].input.some(item=>item.type==="function_call_output"));
+    assert.equal((await rotate("")).status,200);
+    assert.equal((await send("Check again.")).status,202);
+    let failed;
+    for(let i=0;i<200;i++){
+      failed=(await legacy("/threads/status",id)).body;
+      if(failed.status.state==="failed") break;
+      await sleep(20);
+    }
+    assert.equal(failed.status.state,"failed");
+    assert.equal((await observe()).length,2,"empty extension credential must not fall back to base key");
   } finally {await mf?.dispose(); await rm(dir,{recursive:true,force:true});}
 });

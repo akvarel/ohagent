@@ -5,6 +5,8 @@
   "dependencies": {
     "@cintelisai/diagram-agent": "0.2.0",
     "@cintelisai/motion-agent": "0.2.0",
+    "@ohagent/responses-portability-fixture": "file:openai-fixture",
+    "@standardagents/openai": "0.45.10",
     "@standardagents/spec": "0.45.10"
   }
 }

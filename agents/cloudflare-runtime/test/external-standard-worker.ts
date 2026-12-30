@@ -3,12 +3,14 @@ import { discoveredPacks } from "./external-project/.generated-packs";
 import { standardHost } from "../src/standard/host";
 
 const host = standardHost(discoveredPacks,
-  (_env, name) => ["DESIGNER_MODEL_API_KEY", "ANTHROPIC_API_KEY"].includes(name) ? "synthetic-external-agent-key" : undefined,
+  (_env, name) => name === "FIXTURE_RESPONSES_KEY" ? "synthetic-responses-key" :
+    name === "OPENAI_API_KEY" ? "synthetic-base-must-not-be-used" :
+    ["DESIGNER_MODEL_API_KEY", "ANTHROPIC_API_KEY"].includes(name) ? "synthetic-external-agent-key" : undefined,
   {
     testClientApi: true,
     async locate(req) {
       const tree = req.headers.get("x-fixture-tree");
-      return tree === "external-motion" || tree === "external-diagram" ? { tenant: "tenant-1", tree } : null;
+      return tree === "external-motion" || tree === "external-diagram" || tree === "external-responses" ? { tenant: "tenant-1", tree } : null;
     },
     async authenticate(req) {
       const token = req.headers.get("authorization");
@@ -16,7 +18,7 @@ const host = standardHost(discoveredPacks,
       if (token === "Bearer fixture-visitor") return { id: "visitor", username: "visitor", role: "fixture" };
       return null;
     },
-    canAccess: (caller, location) => caller.id === "owner" && location.tenant === "tenant-1" && (location.tree === "external-motion" || location.tree === "external-diagram"),
+    canAccess: (caller, location) => caller.id === "owner" && location.tenant === "tenant-1" && (location.tree === "external-motion" || location.tree === "external-diagram" || location.tree === "external-responses"),
   });
 export const StandardTree = host.StandardTree;
 export default host.worker;
