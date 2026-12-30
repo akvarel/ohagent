@@ -7,6 +7,6 @@
   "types": "./index.d.mts",
   "exports": { ".": { "types": "./index.d.mts", "import": "./index.mjs", "default": "./index.mjs" } },
   "keywords": ["standardagent"],
-  "standardagent": { "entryAgents": ["responses_probe"], "threadEndpoints": ["test/credential.post", "test/calculation-count.get"] },
+  "standardagent": { "entryAgents": ["responses_probe"], "threadEndpoints": ["test/credential.post", "test/calculation-count.get", "test/runtime-errors.get", "test/nested-error.post"] },
   "peerDependencies": { "@standardagents/spec": "0.45.10", "@standardagents/openai": "0.45.10", "zod": "^4.0.0" }
 }

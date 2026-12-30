@@ -1,3 +1,4 @@
+import { providerSecretErrorPatch, providerSecretErrorDeclarations } from "./provider-secret-error-patch.mjs";
 import { providerExtensionPatch } from "./provider-extension-patch.mjs";
 import { threadKvIsolationPatch } from "./thread-kv-isolation-patch.mjs";
 import { threadTerminationPatch } from "./thread-termination-patch.mjs";
@@ -665,6 +666,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = threadTerminationPatch(part, source, replace);
     source = threadKvIsolationPatch(part, source, replace);
     source = providerExtensionPatch(part, source, replace);
+    source = providerSecretErrorPatch(part, source, replace);
     if (part === "runtime") {
       // Both root and nested requests use the same context assembly. Keep
       // progressive skill disclosure before the system hook and out of history.
@@ -685,6 +687,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     declaration = replace(declaration, "    args: Record<string, unknown>;", "    args: Record<string, unknown>;\n    namespace?: string;");
   }
   declaration = scopedBootstrapDeclarations(part, declaration, replace);
+  declaration = providerSecretErrorDeclarations(part, declaration, replace);
   await writeFile(new URL(part + ".d.ts", out), stopDeclarations(part, streamDeclarations(part, declaration, replace), replace));
 }
 await copyFile(join(dist, "..", "LICENSE"), new URL("UPSTREAM-LICENSE", out));

@@ -6,6 +6,7 @@ import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { HttpError, handle, json, parse, readJson } from "../contracts";
 import { Runtime } from "./.engine/runtime.js";
+import type { RuntimeEvent } from "./.engine/contract.js";
 import type { RuntimeOptions } from "./.engine/runtime.js";
 import type { Thread } from "./.engine/thread.js";
 import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
@@ -24,6 +25,7 @@ export interface StandardEndpointIngress {
   // Intermediate HTTP conformance harness only. Leave disabled for deployment
   // until the full client route set and WebSocket contract are implemented.
   testClientApi?: true;
+  observeFixtureRuntimeEvent?(event: RuntimeEvent): void;
   // Optional fixture catalog/directory. The application supplies a tenant for
   // a verified identity; do not let an external caller select the partition.
   managedTenant?(caller: ThreadUser, env: StandardEnv): string | Promise<string>;
@@ -596,8 +598,10 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             // secrets. Log the runtime failure and its correlation IDs only.
             console.error(JSON.stringify({ origin: "standard-runtime", ...event }));
           }
-          if (ingress?.testClientApi && !this.#store.deletionRoot(event.threadId))
+          if (ingress?.testClientApi && !this.#store.deletionRoot(event.threadId)) {
+            ingress.observeFixtureRuntimeEvent?.(event);
             publishRuntimeEvent(this.ctx, event);
+          }
         } },
         catalog, packageId, this.#namespace, (userId, name) => {
           if (!ingress?.userEnvLookup) return undefined;

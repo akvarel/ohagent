@@ -365,3 +365,58 @@ for (const [terminal,generate] of [["eof",false],["incomplete",false],["filtered
     assert.deepEqual(await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json(),[]);
   } finally {await mf?.dispose(); await rm(dir,{recursive:true,force:true});}
 });
+
+for(const terminal of ["auth-echo","stream-echo","nested-echo"]) test(`published provider error masks exact connection secrets (${terminal})`,async()=>{
+  const settings={...responsesSettings,terminal};
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-provider-error-"));let mf;
+  try {
+    mf=await start(dir,settings);
+    async function legacy(path,value){
+      const r=await mf.dispatchFetch("http://runtime"+path,{method:"POST",body:JSON.stringify(value)});
+      assert(r.ok,await r.clone().text());return r.json();
+    }
+    const made=await legacy("/threads/create",{tenant:"tenant-1",tree:settings.tree,package:settings.packageId,agent:settings.agent});
+    const id={tenant:"tenant-1",tree:settings.tree,thread:made.thread};
+    const headers={"x-fixture-tree":id.tree,authorization:"Bearer fixture-owner"};
+    const path="/standard/threads/"+id.thread;
+    const upgrade=await mf.dispatchFetch("http://runtime"+path+"/stream?reasoning=true&depth=2",{headers:{...headers,upgrade:"websocket"}});
+    assert.equal(upgrade.status,101);const ws=upgrade.webSocket,frames=[];
+    ws.addEventListener("message",e=>frames.push(JSON.parse(e.data)));ws.accept();
+    async function send(content){const r=await mf.dispatchFetch("http://runtime"+path+"/messages",{method:"POST",headers,body:JSON.stringify({role:"user",content})});assert.equal(r.status,202,await r.text());}
+    async function status(){for(let i=0;i<200;i++){const s=await legacy("/threads/status",id);if(s.status.state==="failed"||s.status.state==="idle"&&s.messages.length>1)return s;await sleep(20);}assert.fail("did not settle");}
+    async function observations(){return (await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json());}
+    async function errors(){const r=await mf.dispatchFetch("http://runtime"+path+"/test/runtime-errors",{headers});assert.equal(r.status,200);return r.json();}
+    function clean(value){const s=JSON.stringify(value);for(const token of [settings.key,settings.rotatedKey,settings.accountSecret])assert(!s.includes(token),"connection credential escaped: "+token);return s;}
+    await send(settings.input);const settled=await status();
+    const wire=await observations();assert(wire[0].stream===true);
+    if(terminal==="nested-echo"){
+      assert.equal(settled.status.state,"idle",JSON.stringify(settled));assert.equal(wire.length,3,JSON.stringify(wire));
+      const failedTool=settled.messages.find(m=>m.role==="tool"&&m.tool_status==="error");assert(failedTool,JSON.stringify(settled));
+      assert(clean(failedTool).includes("public-marker"));
+      assert(clean(wire[2]).includes("public-marker"),JSON.stringify(wire[2]));
+      for(let until=Date.now()+1500;Date.now()<until;await sleep(12))
+        if(frames.some(f=>f.type==="message_data"&&f.data.id===failedTool.id)) break;
+      assert(frames.some(f=>f.type==="message_data"&&f.data.id===failedTool.id&&clean(f.data).includes("public-marker")));
+    }else{
+      assert.equal(settled.status.state,"failed",JSON.stringify(settled));assert.equal(wire.length,1);
+      const logs=await errors();assert(logs.some(e=>e.type==="log"&&e.message.includes("public-marker")),JSON.stringify(logs));
+      assert(logs.some(e=>e.type==="error"&&e.message.includes("public-marker")),JSON.stringify(logs));
+      clean(logs);
+    }
+    clean(settled);clean(frames);ws.close(1000);
+    if(terminal==="auth-echo"||terminal==="nested-echo"){
+      // Even if a thread input was explicitly classified for display, a
+      // value that is actually the provider API key must be masked in errors.
+      assert.equal((await mf.dispatchFetch("http://runtime"+path+"/test/credential",{method:"POST",headers,body:JSON.stringify({value:settings.rotatedKey,displayType:"text"})})).status,200);
+      const r=await mf.dispatchFetch("http://runtime"+path+"/test/nested-error",{method:"POST",headers,body:"{}"});
+      assert.equal(r.status,200,await r.clone().text());const direct=await r.json();
+      assert.equal(direct.status,"error");assert(clean(direct).includes("public-marker"),JSON.stringify(direct));
+      assert.equal(direct.cause,null);
+      const after=await observations();assert.equal(after.at(-1).stream,false);assert.equal(after.at(-1).authVariant,"rotated");
+    }
+    clean((await legacy("/threads/status",id)).messages);
+    await mf.dispose();mf=await start(dir,settings);
+    clean((await legacy("/threads/status",id)).messages);
+    assert.deepEqual(await observations(),[]);
+  }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
+});

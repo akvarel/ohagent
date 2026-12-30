@@ -1,13 +1,16 @@
 // Synthetic portability fixture only. No account, external provider, or deployment.
 import { discoveredPacks } from "./external-project/.generated-packs";
+import { observeFixtureRuntimeEvent } from "./external-project/openai-fixture/index.mjs";
 import { standardHost } from "../src/standard/host";
 
 const host = standardHost(discoveredPacks,
   (_env, name) => name === "FIXTURE_RESPONSES_KEY" ? "synthetic-responses-key" :
+    name === "FIXTURE_ACCOUNT_SECRET" ? "synthetic-account-header-secret" :
     name === "OPENAI_API_KEY" ? "synthetic-base-must-not-be-used" :
     ["DESIGNER_MODEL_API_KEY", "ANTHROPIC_API_KEY"].includes(name) ? "synthetic-external-agent-key" : undefined,
   {
     testClientApi: true,
+    observeFixtureRuntimeEvent,
     async locate(req) {
       const tree = req.headers.get("x-fixture-tree");
       return tree === "external-motion" || tree === "external-diagram" || tree === "external-responses" ? { tenant: "tenant-1", tree } : null;
