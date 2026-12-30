@@ -538,6 +538,116 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     await new Promise(resolve => setTimeout(resolve, 0));
     return Response.json({ ...outcome, parked, resumed, caught, running: execution.running });
   }
+  if (scenario === "graph-clone") {
+    const make = (label: string) => {
+      const shared = {label};
+      const root: any = {shared, alias:shared, distinct:{label}, array:new Array(5),
+        map:new Map(), set:new Set(), date:new Date(42), bytes:new Uint8Array([3,5]).buffer,
+        view:new Uint16Array([7,9])};
+      root.self=root; root.array[1]=shared; root.array[3]=root.array; root.array.owner=root;
+      Object.defineProperty(root,"__proto__",{value:shared,enumerable:true});
+      root.map.set(shared,root); root.map.set(root.map,shared); root.map.set(root,root.set);
+      root.set.add(root).add(shared).add(root.set).add(root.map);
+      root.dateAlias=root.date; root.bytesAlias=root.bytes; root.viewAlias=root.view;
+      return root;
+    };
+    const inspect = (v: any) => ({
+      label:v.shared.label, root:v.self===v, aliases:v.shared===v.alias && v.distinct!==v.shared,
+      array:v.array.length===5 && !Object.hasOwn(v.array,0) && !Object.hasOwn(v.array,4) &&
+        v.array[1]===v.shared && v.array[3]===v.array && v.array.owner===v,
+      map:v.map instanceof Map && v.map.size===3 && v.map.get(v.shared)===v &&
+        v.map.get(v.map)===v.shared && v.map.get(v)===v.set,
+      set:v.set instanceof Set && v.set.size===4 && v.set.has(v) && v.set.has(v.shared) && v.set.has(v.set) && v.set.has(v.map),
+      plain:Object.getPrototypeOf(v)===Object.prototype && Object.hasOwn(v,"__proto__") && v.__proto__===v.shared,
+      atoms:v.date instanceof Date && v.date.getTime()===42 && v.date===v.dateAlias &&
+        v.bytes instanceof ArrayBuffer && v.bytes===v.bytesAlias && new Uint8Array(v.bytes)[1]===5 &&
+        v.view instanceof Uint16Array && v.view===v.viewAlias && v.view[1]===9
+    });
+    const input=make("args"), supplied=make("global"), imported=make("import"), syncValue=make("sync"), asyncValue=make("async");
+    const calls: unknown[] = [], reports: unknown[] = [];
+    const execution=state.runCode(`
+      import { imported, sync, later } from "fixture";
+      export default async input => {
+        const inspect=v=>({
+          label:v.shared.label, root:v.self===v, aliases:v.shared===v.alias && v.distinct!==v.shared,
+          array:v.array.length===5 && !Object.hasOwn(v.array,0) && !Object.hasOwn(v.array,4) &&
+            v.array[1]===v.shared && v.array[3]===v.array && v.array.owner===v,
+          map:v.map instanceof Map && v.map.size===3 && v.map.get(v.shared)===v &&
+            v.map.get(v.map)===v.shared && v.map.get(v)===v.set,
+          set:v.set instanceof Set && v.set.size===4 && v.set.has(v) && v.set.has(v.shared) && v.set.has(v.set) && v.set.has(v.map),
+          plain:Object.getPrototypeOf(v)===Object.prototype && Object.hasOwn(v,"__proto__") && v.__proto__===v.shared,
+          atoms:v.date instanceof Date && v.date.getTime()===42 && v.date===v.dateAlias &&
+            v.bytes instanceof ArrayBuffer && v.bytes===v.bytesAlias && new Uint8Array(v.bytes)[1]===5 &&
+            v.view instanceof Uint16Array && v.view===v.viewAlias && v.view[1]===9
+        });
+        const observed=[input,supplied,imported].map(inspect);
+        const shared={label:"guest"};
+        const guest={shared,alias:shared,distinct:{label:"guest"},array:new Array(5),map:new Map(),set:new Set(),
+          date:new Date(42),bytes:new Uint8Array([3,5]).buffer,view:new Uint16Array([7,9])};
+        guest.self=guest; guest.array[1]=shared; guest.array[3]=guest.array; guest.array.owner=guest;
+        Object.defineProperty(guest,"__proto__",{value:shared,enumerable:true});
+        guest.map.set(shared,guest); guest.map.set(guest.map,shared); guest.map.set(guest,guest.set);
+        guest.set.add(guest).add(shared).add(guest.set).add(guest.map);
+        guest.dateAlias=guest.date; guest.bytesAlias=guest.bytes; guest.viewAlias=guest.view;
+        const got=sync(guest), other=await later(guest);
+        observed.push(inspect(got),inspect(other));
+        report(guest); console.log(guest);
+        input.shared.label="guest changed input"; got.alias.label="guest changed return";
+        return {observed,guest,got,other};
+      };
+    `, { language:"javascript", execute:{args:[input]}, globals:{supplied}, imports:{fixture:{imported,
+      sync(value:any){calls.push(inspect(value));value.alias.label="host changed argument";return syncValue;},
+      async later(value:any){calls.push(inspect(value));return asyncValue;}
+    }}, report:value=>reports.push(inspect(value)) });
+    const outcome=await execution;
+    if(outcome.status!=="success") return Response.json({status:outcome.status,error:outcome.error});
+    const result=outcome.result as any;
+    return Response.json({status:outcome.status,observed:result.observed,
+      result:[result.guest,result.got,result.other].map(inspect),calls,reports,
+      handleReports:execution.reports.map(inspect),logs:outcome.logs.map(row=>row.args.map(inspect)),
+      originals:[input,supplied,imported,syncValue,asyncValue].map(inspect)});
+  }
+  if (scenario === "graph-alias") {
+    const shared={label:"host"};
+    const execution=state.runCode(`
+      export default input => {
+        const first=input.first;
+        input.second.label="guest";
+        return {same:first===input.second, first, second:input.second, distinct:{label:"guest"}};
+      };
+    `,{language:"javascript",execute:{args:[{first:shared,second:shared}]}});
+    const outcome=await execution;
+    if(outcome.status!=="success") return Response.json({status:outcome.status,error:outcome.error});
+    const result=outcome.result as any;
+    return Response.json({status:outcome.status,guestSame:result.same,hostSame:result.first===result.second,
+      distinct:result.first!==result.distinct,labels:[result.first.label,result.second.label,shared.label]});
+  }
+  if (scenario.startsWith("graph-wire-reject-")) {
+    let calls=0;
+    const cases:Record<string,unknown>={
+      "unknown-ref":{$:"q",v:0},
+      "forward":{$:"o",i:0,v:{later:{$:"q",v:1},payload:{$:"o",i:1,v:{}}}},
+      "duplicate":{$:"o",i:0,v:{payload:{$:"o",i:0,v:{}}}},
+      "gapped":{$:"o",i:1,v:{}},
+      "missing-id":{$:"o",v:{}},
+      "negative-ref":{$:"o",i:0,v:{payload:{$:"q",v:-1}}},
+      "fractional-ref":{$:"o",i:0,v:{payload:{$:"q",v:0.5}}},
+      "large-id":{$:"o",i:4294967295,v:{}},
+      "primitive-ref":{$:"o",i:0,v:{first:{$:"u"},second:{$:"q",v:1}}},
+      "capability":{$:"o",i:0,v:{payload:{$:"f",v:0}}},
+      "map-shape":{$:"m",i:0,v:[[1]]},
+      "map-duplicate":{$:"m",i:0,v:[["x",1],["x",2]]},
+      "set-duplicate":{$:"s",i:0,v:[{$:"q",v:0},{$:"q",v:0}]},
+      "record-shape":{$:"o",i:0,v:[]},
+    };
+    const wire=cases[scenario.slice("graph-wire-reject-".length)];
+    if(!wire) return Response.json({error:"unknown graph wire"},{status:404});
+    const outcome=await state.runCode(`
+      JSON.stringify=()=>${JSON.stringify(JSON.stringify(wire))};
+      export default()=>{try{sink(1);}catch(e){return 42;}return 0;};
+    `,{language:"javascript",globals:{sink(){calls++;}}});
+    return Response.json({status:outcome.status,calls,error:outcome.error});
+  }
   if (scenario === "sparse-array-clone") {
     const make = (label: string) => {
       const value: any = new Array(12);
@@ -637,16 +747,16 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   if (scenario.startsWith("array-wire-reject-")) {
     let calls = 0;
     const cases: Record<string, unknown> = {
-      "bad-length": { $:"a", l:4294967296, v:[] },
-      "missing-length":{ $:"a", v:[] },
-      "bad-entries":{ $:"a", l:2, v:{} },
-      "negative-length": { $:"a", l:-1, v:[] },
-      "fractional-length": { $:"a", l:1.5, v:[] },
-      "duplicate": { $:"a", l:2, v:[["1",1],["1",2]] },
-      "length-property": { $:"a", l:2, v:[["length",1]] },
-      "outside": { $:"a", l:2, v:[["2",1]] },
-      "bad-entry": { $:"a", l:2, v:[[1,1]] },
-      "bad-value": { $:"a", l:2, v:[["1",{$:"unknown"}]] },
+      "bad-length": { $:"a", i:0, l:4294967296, v:[] },
+      "missing-length":{ $:"a", i:0, v:[] },
+      "bad-entries":{ $:"a", i:0, l:2, v:{} },
+      "negative-length": { $:"a", i:0, l:-1, v:[] },
+      "fractional-length": { $:"a", i:0, l:1.5, v:[] },
+      "duplicate": { $:"a", i:0, l:2, v:[["1",1],["1",2]] },
+      "length-property": { $:"a", i:0, l:2, v:[["length",1]] },
+      "outside": { $:"a", i:0, l:2, v:[["2",1]] },
+      "bad-entry": { $:"a", i:0, l:2, v:[[1,1]] },
+      "bad-value": { $:"a", i:0, l:2, v:[["1",{$:"unknown"}]] },
     };
     const wire = cases[scenario.slice("array-wire-reject-".length)];
     if (!wire) return Response.json({error:"unknown array wire"}, {status:404});
@@ -777,8 +887,8 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   if (scenario === "typed-wire-reject" || scenario === "binary-wire-reject") {
     let calls = 0;
     // Fixed malformed wire data exercises the receiver without calling a host API.
-    const wire = scenario === "typed-wire-reject" ? { $: "t", t: "Date", v: ["1"] } :
-      { $: "r", v: [256] };
+    const wire = scenario === "typed-wire-reject" ? { $: "t", i: 0, t: "Date", v: ["1"] } :
+      { $: "r", i: 0, v: [256] };
     const outcome = await state.runCode(`
       JSON.stringify = () => ${JSON.stringify(JSON.stringify(wire))};
       export default () => {

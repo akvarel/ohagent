@@ -366,6 +366,36 @@ test("QuickJS fences pending Promise value resolution on cancellation and heap f
   assert.equal((await endpoint(id, "/test/code/value", { token: "fixture-owner" })).body.result, 42);
 });
 
+test("QuickJS preserves repeated references and cycles within cloned value graphs", async () => {
+  const id=await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/graph-clone",{token:"fixture-owner"});
+  assert.equal(status,200);
+  const describe=label=>({label,root:true,aliases:true,array:true,map:true,set:true,plain:true,atoms:true});
+  const originals=["args","global","import","sync","async"].map(describe), guest=describe("guest");
+  assert.deepEqual(body,{status:"success",observed:originals,
+    result:[guest,describe("guest changed return"),describe("async")],calls:[guest,guest],
+    reports:[guest],handleReports:[guest],logs:[[guest]],originals});
+});
+
+test("QuickJS preserves noncyclic alias identity without sharing host objects", async () => {
+  const id=await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/graph-alias",{token:"fixture-owner"});
+  assert.equal(status,200);
+  assert.deepEqual(body,{status:"success",guestSame:true,hostSame:true,distinct:true,labels:["guest","guest","host"]});
+});
+
+test("QuickJS rejects forged graph references and definitions before host invocation", async () => {
+  const id=await make("handler_probe");
+  for(const mode of ["unknown-ref","forward","duplicate","gapped","missing-id","negative-ref","fractional-ref","large-id","primitive-ref","capability","map-shape","map-duplicate","set-duplicate","record-shape"]){
+    const {status,body}=await endpoint(id,"/test/code/graph-wire-reject-"+mode,{token:"fixture-owner"});
+    assert.equal(status,200,mode);
+    assert.equal(body.calls,0,mode);
+    assert.equal(body.status,"error",mode);
+    assert.equal(body.error.name,"SerializationError",mode);
+  }
+  assert.equal((await endpoint(id,"/test/code/value",{token:"fixture-owner"})).body.result,42);
+});
+
 test("QuickJS preserves sparse array holes, length and enumerable data properties", async () => {
   const id = await make("handler_probe");
   const {status,body}=await endpoint(id,"/test/code/sparse-array-clone",{token:"fixture-owner"});
