@@ -1066,7 +1066,7 @@ test("explicit termination aborts effect-owned work and fences late runtime oper
     const late = await poll(observe, value => value?.phase === "settled");
     assert.equal(late.outsideScopeBlocked, true, "retained state in a different caller context must not regain authority");
     assert.deepEqual(late.late, Object.fromEntries(
-      ["kv","file","message","queue","queueTool","invokeTool","schedule","event","code"].map(k=>[k,true])));
+      ["kv","file","message","queue","queueTool","invokeTool","schedule","event","parent","status","code"].map(k=>[k,true])));
     if (mode === "sandbox") {
       assert.equal(late.outcome, "terminated");
       const returned = await poll(observe, value => value?.bridgeReturned);
@@ -5364,6 +5364,146 @@ test("interrupted deletion persists the fence across restart and an authorized r
   assert.deepEqual(retried.body.deletedThreadIds, [made.body.threadId]);
   assert.equal(retried.status, 200);
   assert.equal((await managed(title + "/stream")).status, 404);
+});
+
+test("recursive deletion cancels active effects, preserves unrelated threads, and rejects late state writes", { timeout: 30000 }, async () => {
+  // All roots use one managed DO, so a parked effect can otherwise stall
+  // the independent peer's pump. Keep the fixture isolated from other tests.
+  const isolated = await mkdtemp(join(tmpdir(), "ohagent-effect-delete-"));
+  await mf.dispose();
+  const agent_id = "ohagent-standard-fixture/handler_probe";
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const path = id => "/threads/" + id;
+  const poll = async (fn, condition, timeout = 2300) => {
+    const until = Date.now() + timeout;
+    let value;
+    do {
+      value = await fn();
+      if (condition(value)) return value;
+      await sleep(20);
+    } while (Date.now() < until);
+    assert.fail(JSON.stringify(value));
+  };
+  const makeRoot = async env => {
+    const made = await managed("/threads", "fixture-owner", "POST", { agent_id, env });
+    assert.equal(made.status, 200, JSON.stringify(made));
+    return made.body.threadId;
+  };
+  const childOf = async (agent, parent) => {
+    const list = await managed("/threads?agent_id=" + encodeURIComponent("ohagent-standard-fixture/" + agent));
+    const matches = list.body.threads.filter(t => t.parent === parent);
+    assert.equal(matches.length, 1);
+    return matches[0].id;
+  };
+  try {
+    mf = await start(isolated, false, false, true);
+    for (const mode of ["native", "sandbox", "decision"]) {
+      const root = await makeRoot({ IMMEDIATE_FIXTURE: "true" });
+      const child = await childOf("child_probe", root);
+      const grandchild = await childOf("grandchild_probe", child);
+      const peer = await makeRoot({});
+      const deletionRoot = mode === "sandbox" ? child : root;
+      const selected = mode === "sandbox" ? [child, grandchild] : [root, child, grandchild];
+      const db = () => mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+      const read = async (id, kind) => {
+        const rows = await (await db()).exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id, kind);
+        return rows.length ? JSON.parse(rows[0].payload) : null;
+      };
+      const peerProbe = async release => {
+        const response = await managed(path(peer) + "/test/termination-effect-peer", "fixture-owner", "POST", { target: child, release });
+        assert.equal(response.status, 200, JSON.stringify(response));
+        return response.body;
+      };
+      const scheduled = await managed(path(child) + "/test/termination-effect", "fixture-owner", "POST", { mode });
+      assert.equal(scheduled.status, 200);
+      const { effectId, successor } = scheduled.body;
+      const probe = await poll(async () => (await managed(path(child) + "/test/termination-effect")).body,
+        value => value?.phase === "waiting");
+      assert.equal(probe.execution, false);
+      assert.equal((await read(child, "effect_claim")).id, effectId);
+      assert.deepEqual((await read(child, "effects")).map(e => e.id), [successor]);
+      const accepted = await managed(path(child) + "/messages", "fixture-owner", "POST", {
+        role: "user", content: "discard queued input", attachments: [{ name: "discard.txt", mimeType: "text/plain", data: btoa("discard") }],
+      });
+      assert.equal(accepted.status, 202);
+      assert.deepEqual((await read(child, "queue")).map(q=>q.id), [accepted.body.messageId]);
+      assert((await (await db()).exec("SELECT path FROM sa_files WHERE id=?", child)).some(r=>r.path.includes("discard.txt")));
+      assert.equal((await managed(path(peer) + "/messages", "fixture-owner", "POST", { role: "user", content: "peer after fence" })).status, 202);
+      assert.equal((await managed(path(deletionRoot), "fixture-visitor", "DELETE")).status, 403);
+      const failure = mode === "decision";
+      const deleted = await managed(path(deletionRoot), "fixture-owner", "DELETE", undefined,
+        failure ? { "x-fixture-delete-failure": "after-fence" } : {});
+      assert.equal(deleted.status, failure ? 503 : 200, JSON.stringify(deleted));
+      if (!failure) {
+        assert.equal(deleted.body.threadId, deletionRoot);
+        assert.equal(deleted.body.deletedCount, selected.length);
+        assert.deepEqual(new Set(deleted.body.deletedThreadIds), new Set(selected));
+      }
+      const fences = await (await db()).exec("SELECT id FROM sa_deletion_fence WHERE root=?", deletionRoot);
+      assert.deepEqual(new Set(fences.map(r=>r.id)), new Set(selected));
+      // The independent peer must be able to finish before the parked native
+      // callback is released, not only after its full timeout.
+      const peerMessages = await poll(async () => (await managed(path(peer) + "/messages")).body.messages,
+        messages => messages?.some(m=>m.content==="handler:peer after fence"), 1500);
+      assert.deepEqual(peerMessages.map(m=>m.content), ["peer after fence", "handler:peer after fence"]);
+      if (mode === "native") assert.equal((await peerProbe(false)).phase, "waiting");
+      else {
+        const aborted = await poll(() => peerProbe(false), p => p.phase==="settled");
+        if (mode === "sandbox") assert.equal(aborted.outcome, "terminated");
+        else { assert.equal(aborted.outcome, "rejected"); assert.equal(aborted.decisionAborted, true); }
+      }
+      if (failure) {
+        // Part-way error keeps the deletion selection fenced and retryable.
+        for (const id of selected)
+          assert.equal((await managed(path(id) + "/messages", "fixture-owner", "POST", { role: "user", content: "blocked" })).status, 423);
+        assert.equal((await managed(path(deletionRoot))).status, 200);
+        assert.equal((await read(child, "effect_claim")).id, effectId);
+        assert.deepEqual((await read(child, "queue")).map(q=>q.id), [accepted.body.messageId]);
+      }
+      await peerProbe(true);
+      const late = await poll(() => peerProbe(false), p => p.phase==="settled" && (mode!=="sandbox" || p.bridgeReturned));
+      assert.equal(late.outsideScopeBlocked, true);
+      assert.equal(late.parentBlocked, true, "retained parent view cannot regain authority");
+      assert.deepEqual(late.late, Object.fromEntries(
+        ["kv","file","message","queue","queueTool","invokeTool","schedule","event","parent","status","code"].map(k=>[k,true])));
+      if (mode === "sandbox") assert.equal(late.guestContinued, undefined);
+      if (mode === "sandbox") {
+        assert.equal((await managed(path(root))).status, 200);
+        assert.equal((await read(root,"kv"))?.["effect-late-parent"], undefined);
+        assert.equal((await managed(path(root) + "/messages")).body.total, 0);
+        const childRecord = await read(root,"thread");
+        assert(childRecord);
+        assert(!childRecord.children.some(c=>c.reference===child));
+      }
+      const absent = async () => {
+        for (const id of selected) {
+          for (const table of ["sa_documents","sa_document_parts","sa_files","sa_file_parts"])
+            assert.deepEqual(await (await db()).exec("SELECT id FROM "+table+" WHERE id=?", id), []);
+          for (const route of ["","/messages","/stream","/test/termination-effect"])
+            assert.equal((await managed(path(id)+route)).status,404);
+        }
+      };
+      if (!failure) await absent();
+      await mf.dispose(); mf = await start(isolated, false, false, true);
+      if (failure) {
+        assert.deepEqual((await read(child,"queue")).map(q=>q.id),[accepted.body.messageId]);
+        assert.equal((await read(child,"kv"))?.["termination-late"],undefined);
+        const retried = await managed(path(deletionRoot), "fixture-owner", "DELETE");
+        assert.equal(retried.status,200,JSON.stringify(retried));
+        assert.equal(retried.body.threadId,deletionRoot);
+        assert.equal(retried.body.deletedCount,selected.length);
+        assert.deepEqual(new Set(retried.body.deletedThreadIds),new Set(selected));
+      }
+      await absent();
+      assert.deepEqual((await managed(path(peer)+"/messages")).body.messages,peerMessages);
+      assert.equal((await managed(path(peer), "fixture-owner", "DELETE")).status,200);
+      if (mode==="sandbox") assert.equal((await managed(path(root),"fixture-owner","DELETE")).status,200);
+    }
+  } finally {
+    await mf?.dispose();
+    await rm(isolated,{recursive:true,force:true});
+    mf = await start(dir);
+  }
 });
 
 async function scopedBootstrapParent(env = {}) {

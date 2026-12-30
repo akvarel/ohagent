@@ -114,7 +114,8 @@ const userProfileSchema = z.object({
 });
 
 type Catalog = Awaited<ReturnType<typeof registerCatalog>>;
-type EffectFlow = { threadId: string; id: string; controller: AbortController; active: boolean };
+type EffectFlow = { threadId: string; id: string; controller: AbortController; active: boolean;
+  settled: Promise<void>; settle: () => void };
 export class CloudRuntime extends Runtime {
   #deferStart = new AsyncLocalStorage<boolean>();
   #toolInvocation = new AsyncLocalStorage<{ threadId: string; defaults: Record<string, string>; declaredNames: string[]; active: boolean } | undefined>();
@@ -156,14 +157,19 @@ export class CloudRuntime extends Runtime {
   effectOwner(threadId: string): string | undefined { return this.#effectFlows.get(threadId)?.id; }
   enterEffectFlow(threadId: string, effectId: string) {
     if (this.#effectFlows.has(threadId)) throw Error("Thread already owns an effect");
-    this.#effectFlows.set(threadId, { threadId, id: effectId, controller: new AbortController(), active: true });
+    let settle!: () => void;
+    const settled = new Promise<void>(resolve => { settle = resolve; });
+    this.#effectFlows.set(threadId, { threadId, id: effectId, controller: new AbortController(), active: true, settled, settle });
   }
   leaveEffectFlow(threadId: string, effectId: string) {
     const scope = this.#effectFlows.get(threadId);
     if (scope?.id !== effectId) return;
     scope.active = false;
-    scope.controller.abort(Error("Effect ownership ended"));
-    this.#effectFlows.delete(threadId);
+    try { scope.controller.abort(Error("Effect ownership ended")); }
+    finally {
+      this.#effectFlows.delete(threadId);
+      scope.settle();
+    }
   }
   // The effect's authority travels with its own asynchronous call chain,
   // not with a concurrent client endpoint or a subsequent conversation.
@@ -375,7 +381,17 @@ export class CloudRuntime extends Runtime {
     });
   }
   async drainDeletion(ids: string[]) {
-    await Promise.allSettled(ids.map(id => this.#bootstrap.get(id)));
+    // The durable deletion fence is already installed on the entire
+    // selected subtree. Cancel only its live effects, then wait for their
+    // runtime ownership to be released, not for uncooperative native JS.
+    // Other threads in this same managed tree retain their own authority.
+    const effects = ids.flatMap(id => {
+      const flow = this.#effectFlows.get(id);
+      if (!flow) return [];
+      flow.controller.abort(Error("Thread deleted"));
+      return [flow.settled];
+    });
+    await Promise.allSettled([...ids.map(id => this.#bootstrap.get(id)), ...effects]);
     await this.waitForDeletion(ids);
   }
   override runEffect(threadId: string, effectId: string) {
