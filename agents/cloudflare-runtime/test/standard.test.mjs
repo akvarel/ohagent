@@ -377,6 +377,25 @@ test("QuickJS preserves repeated references and cycles within cloned value graph
     reports:[guest],handleReports:[guest],logs:[[guest]],originals});
 });
 
+test("QuickJS preserves argument graph identity across slots for export, bridges and console", async () => {
+  const id=await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/argument-graph",{token:"fixture-owner"});
+  assert.equal(status,200);
+  const describe=label=>({alias:true,distinct:true,cycle:true,label});
+  assert.deepEqual(body,{status:"success",
+    result:{inputs:describe("host"),s:"host mutated",t:"host mutated",guestLabel:"guest",zero:0,explicit:[2,true,true]},
+    observations:[{...describe("guest"),fresh:true},{...describe("guest"),fresh:true}],
+    logs:describe("guest"),emptyLog:0,original:"host"});
+});
+
+test("QuickJS rejects malformed call envelopes without invoking host or logging partial arguments", async () => {
+  const id=await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/argument-wire-reject",{token:"fixture-owner"});
+  assert.equal(status,200);
+  assert.deepEqual(body,{status:"success",calls:1,result:Array(10).fill(true),logs:[[1,2]]});
+  assert.equal((await endpoint(id,"/test/code/value",{token:"fixture-owner"})).body.result,42);
+});
+
 test("QuickJS preserves noncyclic alias identity without sharing host objects", async () => {
   const id=await make("handler_probe");
   const {status,body}=await endpoint(id,"/test/code/graph-alias",{token:"fixture-owner"});

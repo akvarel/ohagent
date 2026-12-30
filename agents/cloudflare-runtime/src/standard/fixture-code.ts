@@ -607,6 +607,59 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
       handleReports:execution.reports.map(inspect),logs:outcome.logs.map(row=>row.args.map(inspect)),
       originals:[input,supplied,imported,syncValue,asyncValue].map(inspect)});
   }
+  if (scenario === "argument-wire-reject") {
+    let calls=0;
+    const outcome=await state.runCode(`
+      export default () => {
+        const original=JSON.stringify;
+        const caught=[];
+        for (const malformed of [null, {$:"a",i:0,l:2,v:[["0",1],["1",2]]}, [1], [1,2,3], [1,{$:"q",v:0}]]) {
+          JSON.stringify=()=>original(malformed);
+          for (const invoke of [()=>sink(1,2),()=>console.log(1,2)]) {
+            try {invoke();caught.push(false);} catch(e){caught.push(true);}
+          }
+        }
+        JSON.stringify=original;
+        sink(1,2);console.log(1,2);
+        return caught;
+      };
+    `,{language:"javascript",globals:{sink(){calls++;}}});
+    return Response.json({status:outcome.status,calls,result:outcome.result,logs:outcome.logs.map(row=>row.args),error:outcome.error});
+  }
+  if (scenario === "argument-graph") {
+    const shared: any = {label:"host"};
+    const distinct = {label:"host"};
+    const other: any = {shared}; shared.other=other;
+    const observations: unknown[] = [];
+    let prior: any;
+    const inspect = (a:any,b:any,c:any,d:any) => ({
+      alias:a===b, distinct:a!==c, cycle:a.other===d && d.shared===a, label:a.label
+    });
+    const check = (a:any,b:any,c:any,d:any) => {
+      observations.push({...inspect(a,b,c,d), fresh:a!==prior});
+      prior=a; a.label="host mutated";
+      return b.label;
+    };
+    const outcome=await state.runCode(`
+      export default async (a,b,c,d) => {
+        const inspect=(a,b,c,d)=>({alias:a===b,distinct:a!==c,cycle:a.other===d && d.shared===a,label:a.label});
+        const inputs=inspect(a,b,c,d);
+        a.label="guest";
+        const s=check(a,b,c,d), t=await later(a,b,c,d);
+        console.log(a,b,c,d);
+        console.log();
+        return {inputs, s,t, guestLabel:b.label, zero:zero(), explicit:explicit(undefined, null)};
+      };
+    `,{language:"javascript",execute:{args:[shared,shared,distinct,other]},globals:{
+      check, async later(a:any,b:any,c:any,d:any){return check(a,b,c,d);},
+      zero(...args:any[]){return args.length;},
+      explicit(...args:any[]){return [args.length,args[0]===undefined,args[1]===null];}
+    }});
+    if(outcome.status!=="success") return Response.json({status:outcome.status,error:outcome.error});
+    const args=outcome.logs[0]!.args;
+    return Response.json({status:outcome.status,result:outcome.result,observations,
+      logs:inspect(...args as [any,any,any,any]),emptyLog:outcome.logs[1]!.args.length,original:shared.label});
+  }
   if (scenario === "graph-alias") {
     const shared={label:"host"};
     const execution=state.runCode(`
@@ -643,7 +696,7 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     const wire=cases[scenario.slice("graph-wire-reject-".length)];
     if(!wire) return Response.json({error:"unknown graph wire"},{status:404});
     const outcome=await state.runCode(`
-      JSON.stringify=()=>${JSON.stringify(JSON.stringify(wire))};
+      JSON.stringify=value=>Array.isArray(value)?${JSON.stringify(JSON.stringify([wire]))}:${JSON.stringify(JSON.stringify(wire))};
       export default()=>{try{sink(1);}catch(e){return 42;}return 0;};
     `,{language:"javascript",globals:{sink(){calls++;}}});
     return Response.json({status:outcome.status,calls,error:outcome.error});
@@ -761,7 +814,7 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     const wire = cases[scenario.slice("array-wire-reject-".length)];
     if (!wire) return Response.json({error:"unknown array wire"}, {status:404});
     const outcome = await state.runCode(`
-      JSON.stringify = () => ${JSON.stringify(JSON.stringify(wire))};
+      JSON.stringify = value => Array.isArray(value) ? ${JSON.stringify(JSON.stringify([wire]))} : ${JSON.stringify(JSON.stringify(wire))};
       export default () => {
         try { sink(1); } catch (e) { return 42; }
         return 0;
@@ -890,7 +943,7 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
     const wire = scenario === "typed-wire-reject" ? { $: "t", i: 0, t: "Date", v: ["1"] } :
       { $: "r", i: 0, v: [256] };
     const outcome = await state.runCode(`
-      JSON.stringify = () => ${JSON.stringify(JSON.stringify(wire))};
+      JSON.stringify = value => Array.isArray(value) ? ${JSON.stringify(JSON.stringify([wire]))} : ${JSON.stringify(JSON.stringify(wire))};
       export default () => {
         try { sink(1); } catch (e) { return 42; }
         return 0;
