@@ -8,19 +8,24 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
-import { input, key, model, animation, finalText, syntheticAnthropic } from "./external-model-fixture.mjs";
+import { scenarios, syntheticAnthropic } from "./external-model-fixture.mjs";
 
 const project=fileURLToPath(new URL("./external-project/",import.meta.url));
 const bundle=fileURLToPath(new URL("./.bundle/external-standard/",import.meta.url));
-const pkg="@cintelisai/motion-agent";
-const settings={key,model,animation,finalText};
-async function start(dir) {
-  const wasm=(await readdir(bundle)).find(name=>name.endsWith(".wasm"));
-  assert(wasm);
+async function start(dir, settings) {
+  const wasm=(await readdir(bundle)).filter(name=>name.endsWith(".wasm"));
+  assert.equal(wasm.length,2,"QuickJS and the published diagram module are statically bundled");
+  const diagramWasm=wasm.find(name=>name.endsWith("drawgen_core.wasm"));
+  assert(diagramWasm);
+  const wasmBytes=await readFile(join(bundle,diagramWasm));
+  assert.equal(createHash("sha256").update(wasmBytes).digest("hex"),
+    "2fe4e5ef091492b71c6f284cc1192fa5d259da052e85af0757be754fb97cdda3");
+  const workerSource=await readFile(join(bundle,"external-standard-worker.js"),"utf8");
+  assert(!workerSource.includes(wasmBytes.subarray(0,60).toString("base64")),"Node base64 Wasm loader must stay out of the Worker");
   return new Miniflare({...convertV4MiniflareOptions({workers:[
     {name:"external-standard",modulesRoot:bundle,modules:[
       {type:"ESModule",path:join(bundle,"external-standard-worker.js")},
-      {type:"CompiledWasm",path:join(bundle,wasm)}],
+      ...wasm.map(name=>({type:"CompiledWasm",path:join(bundle,name)}))],
       compatibilityDate:"2026-11-30",compatibilityFlags:["nodejs_compat"],
       durableObjects:{STANDARD_TREES:{className:"StandardTree",useSQLite:true}},
       bindings:{STANDARD_STORAGE_KEY:"ab".repeat(32)},outboundService:"provider-fixture"},
@@ -37,12 +42,16 @@ async function start(dir) {
 const projection=messages=>messages.map(({role,content,name,tool_calls,tool_call_id,tool_status,status,depth})=>
   ({role,content,name,tool_calls:tool_calls&&JSON.parse(tool_calls),tool_call_id,tool_status,status,depth}));
 
-test("the unchanged public npm motion agent executes on Node and workerd with equivalent synthetic provider and SVG bytes",async()=>{
+for (const [scenario, settings] of Object.entries(scenarios)) test(
+  `the unchanged public npm ${scenario} agent executes on Node and workerd with equivalent synthetic provider and SVG bytes`,async()=>{
+  const {packageId:pkg,agent,tree,input,key,model,finalText,tools}=settings;
   const lock=JSON.parse(await readFile(join(project,"package-lock.json"),"utf8"));
   assert.equal(lock.packages["node_modules/"+pkg].version,"0.2.0");
-  assert.equal(lock.packages["node_modules/"+pkg].integrity,"sha512-6Yb8MunleyJreq9khcWb0eS0+SVXwKsqHDwfTfocw2Bk1+SX/OtdlcwylOU2hcWttzqUDSSl7ZUgx9Z+aT7l2w==");
+  assert.equal(lock.packages["node_modules/"+pkg].integrity, scenario==="motion" ?
+    "sha512-6Yb8MunleyJreq9khcWb0eS0+SVXwKsqHDwfTfocw2Bk1+SX/OtdlcwylOU2hcWttzqUDSSl7ZUgx9Z+aT7l2w==" :
+    "sha512-1fOjxFm4hXqz2LRVttgVaUf/3PIl9aJs4NYzqeWW+dbrC0x4b1nrxUriXoAmm4Dcxal1y+2MEKDAVbjGHt9S3A==");
   const actualSource=join(project,"node_modules",pkg);
-  const sourceHashes={
+  const sourceHashes=scenario==="motion" ? {
     "package.json":"f395d8c80bdfcd28ad94e9041cee8f9856fb1ffd0b3a00ac37683d9867684379",
     "dist/index.js":"577cccbe37817d62a74b66b2ea064df6b21ccf6bb32746d1c10841b77b6a417d",
     "dist/agents/motion_designer.js":"3604b716b49228c219bcf6000f6474385abd1379851672e745db4f8718815a22",
@@ -52,25 +61,38 @@ test("the unchanged public npm motion agent executes on Node and workerd with eq
     "dist/tools/create_animation.js":"febbd6bd8c174f7bfa2dd64df54cae6aa996f6dbb5b6c20dc995926b5af3dde8",
     "dist/engine/index.js":"a6760d58958d36636fb9f426f763a5be7a01893647f7c24ef23049e2f7a95a40",
     "dist/engine/motion.js":"34bd754b49d954e5ff3c87ceb953d2eb6633d12e1c841aadd8bc606846dc83d1"
+  } : {
+    "package.json": "0e58ea02dadd7575dd8e76cf27994c2306753572a0f81a46acfed435dcbdc9be",
+    "dist/index.js": "56c9e65105f23e2f28fac339d35df24a11b142adaf3f7f6e6dfeecdfac8aebe9",
+    "dist/agents/diagram_designer.js": "dbb34bccfbeb895df0a4ab60c06cf8c1cc710611ba46b37609c081b31a749115",
+    "dist/prompts/diagram_designer.js": "5427655c6a78fd16185f6d6800e71ac056474137de4fe28570e5875f3e327485",
+    "dist/models/designer_model.js": "6b9c8e2b4bf8deb8d5a74b367807dbcdab53aef59068f950805568fd362d0a5e",
+    "dist/tools/create_diagram.js": "676785f8cb22fc1fe924924de7880c9d057485d563e5e7b9b3684eb965ac0b2d",
+    "dist/tools/spec_reference.js": "0ea7b6f6b95b86693e556f9dae5c25ee0806661c25d7b93707503e418e44c020",
+    "dist/wasm.js": "5f3afb7eef3f7444f39ed71c32b0b84dd02f74449d5cb4ba0b2a8526b40230cd",
+    "dist/wasm-module.js": "551c40c1697f13add440b511292d016bb6306914c20a128b082df79d5fb0385b",
+    "dist/wasm-module.workerd.js": "3163e64d622a89bc2478d5543f3c54425aacb77a771575ad7842eb6a4ec93ffb",
+    "dist/drawgen_core.wasm": "2fe4e5ef091492b71c6f284cc1192fa5d259da052e85af0757be754fb97cdda3",
+    "dist/generated/wasm-bytes.js": "325459ed0c45c69b0a617e6ed41fbcc02955ee17e8366f98c0e8ddde950355f3"
   };
   for (const [file,digest] of Object.entries(sourceHashes))
     assert.equal(createHash("sha256").update(await readFile(join(actualSource,file))).digest("hex"),digest,file);
-  const native=JSON.parse(execFileSync(process.execPath,["--conditions=import",fileURLToPath(new URL("./external-node.mjs",import.meta.url))],
+  const native=JSON.parse(execFileSync(process.execPath,["--conditions=import",fileURLToPath(new URL("./external-node.mjs",import.meta.url)),scenario],
     {cwd:project,encoding:"utf8",timeout:10000}));
   assert.equal(native.packageId,pkg);
   assert.equal(native.status.state,"idle");
   assert.equal(native.messages.at(-1).content,finalText);
   assert.equal(native.attachments.length,1);
-  assert.deepEqual(native.observations.map(o=>[o.model,o.stream,o.tools]),Array.from({length:3},()=>[model,false,["motion_reference","create_animation"]]));
+  assert.deepEqual(native.observations.map(o=>[o.model,o.stream,o.tools]),Array.from({length:3},()=>[model,false,tools]));
   const dir=await mkdtemp(join(tmpdir(),"ohagent-external-package-"));
   let mf;
   try {
-    mf=await start(dir);
+    mf=await start(dir,settings);
     async function post(path,value) {
       const r=await mf.dispatchFetch("http://runtime"+path,{method:"POST",body:JSON.stringify(value)});
       return {status:r.status,body:await r.json()};
     }
-    const identity={tenant:"tenant-1",tree:"external-motion",package:pkg,agent:"motion_designer"};
+    const identity={tenant:"tenant-1",tree,package:pkg,agent};
     const made=await post("/threads/create",identity);
     assert.equal(made.status,201,JSON.stringify(made));
     const id={tenant:identity.tenant,tree:identity.tree,thread:made.body.thread};
@@ -89,13 +111,13 @@ test("the unchanged public npm motion agent executes on Node and workerd with eq
     assert.equal(status.status.reason,native.status.reason);
     assert(!JSON.stringify(status.messages).includes(key));
     assert.deepEqual(projection(status.messages),projection(native.messages));
-    assert.deepEqual(observed.map(o=>[o.model,o.stream,o.tools]),Array.from({length:3},()=>[model,true,["motion_reference","create_animation"]]));
+    assert.deepEqual(observed.map(o=>[o.model,o.stream,o.tools]),Array.from({length:3},()=>[model,true,tools]));
     assert.deepEqual(observed.map(({messages,system})=>({messages,system})),native.observations.map(({messages,system})=>({messages,system})));
     const [attachment]=status.messages.flatMap(m=>m.attachments??[]);
     assert(attachment);
-    const report=JSON.parse(status.messages.find(m=>m.name==="create_animation").content);
+    const report=JSON.parse(status.messages.find(m=>m.name===tools[1]).content);
     assert.equal(report.check.errors,0);assert.equal(report.check.warnings,0);
-    assert.equal(report.check.duration_ms,1000);
+
     assert.equal(attachment.mimeType,"image/svg+xml");
     assert(attachment.name.endsWith(report.file));
     const path="/standard/threads/"+id.thread+"/fs"+attachment.path.split("/").map(encodeURIComponent).join("/");
@@ -108,14 +130,31 @@ test("the unchanged public npm motion agent executes on Node and workerd with eq
       assert.equal(r.headers.get("content-disposition"),"attachment");
       const bytes=Buffer.from(await r.arrayBuffer());
       assert.equal(bytes.toString("base64"),native.attachments[0].bytes);
-      assert.equal(bytes.length,report.check.bytes);
-      assert.equal(report.file,createHash("sha256").update(bytes).digest("hex").slice(0,8)+"-dot.svg");
       assert.match(bytes.toString(),/<svg[\s>]/);
-      assert.match(bytes.toString(),/<animateTransform[\s>]/);
+      if (scenario==="motion") {
+        assert.equal(report.check.duration_ms,1000);
+        assert.equal(bytes.length,report.check.bytes);
+        assert.equal(report.file,createHash("sha256").update(bytes).digest("hex").slice(0,8)+"-dot.svg");
+        assert.match(bytes.toString(),/<animateTransform[\s>]/);
+      } else {
+        assert.equal(report.check.pages,1);
+        assert.equal(report.check.cells,6);
+        // The SVG embeds the editable draw.io XML in a quoted attribute.
+        // Decode one XML-escaping layer, then hash the original diagram.
+        const encoded=bytes.toString().match(/<svg\b[^>]*\bcontent="([^"]+)"/)?.[1];
+        assert(encoded);
+        const xml=encoded.replace(/&(?:lt|gt|quot|apos|amp);/g,entity=>({"&lt;":"<","&gt;":">","&quot;":'"',"&apos;":"'","&amp;":"&"})[entity]);
+        assert.match(xml,/<mxfile\b/);
+        assert.match(xml,/<mxGraphModel\b/);
+        assert.match(xml,/<mxCell id="source" value="&lt;b&gt;Source&lt;\/b&gt;"/);
+        assert.match(xml,/<mxCell id="sink" value="&lt;b&gt;Sink&lt;\/b&gt;"/);
+        assert.match(xml,/<mxCell\b[^>]*source="source"[^>]*target="sink"/);
+        assert.equal(report.file,createHash("sha256").update(xml).digest("hex").slice(0,8)+"-flow.drawio.svg");
+      }
       assert.doesNotMatch(bytes.toString(),/<script[\s>]/i);
     }
     await readSvg();
-    await mf.dispose();mf=await start(dir);
+    await mf.dispose();mf=await start(dir,settings);
     const reopened=await post("/threads/status",id);
     assert.deepEqual(reopened.body.messages,status.messages);
     await readSvg();

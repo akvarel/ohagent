@@ -7,7 +7,8 @@ const host = standardHost(discoveredPacks,
   {
     testClientApi: true,
     async locate(req) {
-      return req.headers.get("x-fixture-tree") === "external-motion" ? { tenant: "tenant-1", tree: "external-motion" } : null;
+      const tree = req.headers.get("x-fixture-tree");
+      return tree === "external-motion" || tree === "external-diagram" ? { tenant: "tenant-1", tree } : null;
     },
     async authenticate(req) {
       const token = req.headers.get("authorization");
@@ -15,7 +16,7 @@ const host = standardHost(discoveredPacks,
       if (token === "Bearer fixture-visitor") return { id: "visitor", username: "visitor", role: "fixture" };
       return null;
     },
-    canAccess: (caller, location) => caller.id === "owner" && location.tenant === "tenant-1" && location.tree === "external-motion",
+    canAccess: (caller, location) => caller.id === "owner" && location.tenant === "tenant-1" && (location.tree === "external-motion" || location.tree === "external-diagram"),
   });
 export const StandardTree = host.StandardTree;
 export default host.worker;
