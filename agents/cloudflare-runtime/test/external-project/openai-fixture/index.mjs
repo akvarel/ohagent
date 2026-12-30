@@ -35,12 +35,15 @@ export const tools = {
       const guest = await state.runCode("export default unit * count;", { language: "javascript",
         globals: { unit: args.unit, count: args.count } });
       if (guest.status !== "success") return { status: "error", error: "Calculation failed" };
+      await state.setValue("calculation-count", Number(await state.getValue("calculation-count") ?? 0) + 1);
       return { status: "success", result: JSON.stringify({ total: guest.result }) };
     } }),
 };
 
 // An authorized test endpoint changes only the synthetic thread credential.
 export const threadEndpoints = {
+  "test/calculation-count.get": async () => defineThreadEndpoint(async (_req, state) =>
+    Response.json({ count: await state.getValue("calculation-count") ?? 0 })),
   "test/credential.post": async () => defineThreadEndpoint(async (req, state) => {
     const { value } = await req.json();
     if (!["", "synthetic-responses-rotated"].includes(value)) return new Response(null, {status:400});

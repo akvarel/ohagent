@@ -30,7 +30,7 @@ async function start(dir, settings) {
       compatibilityDate:"2026-11-30",compatibilityFlags:["nodejs_compat"],
       durableObjects:{STANDARD_TREES:{className:"StandardTree",useSQLite:true}},
       bindings:{STANDARD_STORAGE_KEY:"ab".repeat(32)},outboundService:"provider-fixture"},
-    {name:"provider-fixture",modules:true,script:`
+    {name:"provider-fixture",modules:true,compatibilityDate:"2026-11-30",script:`
       const provider=${(settings.tree==="external-responses" ? syntheticResponses : syntheticAnthropic).toString()};
       const settings=${JSON.stringify(settings)}, observations=[];
       export default { async fetch(req) {
@@ -215,6 +215,12 @@ test("published OpenAI Responses adapter streams multimodal tool calls and prese
     const sent=await send(settings.input,[{name:"synthetic.png",mimeType:"image/png",data:settings.image,width:1,height:1}]);
     assert.equal(sent.status,202,await sent.text());
     const status=await settle(settings.finalText);
+    async function count() {
+      const r=await mf.dispatchFetch("http://runtime"+path+"/test/calculation-count",{headers});
+      assert.equal(r.status,200,await r.clone().text());
+      return (await r.json()).count;
+    }
+    assert.equal(await count(),1);
     const wire=await observe();
     assert.equal(wire.length,2);
     assert(wire.every(b=>b.stream===true&&b.store===false&&b.service_tier==="default"));
@@ -260,6 +266,7 @@ test("published OpenAI Responses adapter streams multimodal tool calls and prese
     await mf.dispose();mf=await start(dir,settings);
     const reopened=await legacy("/threads/status",id);
     assert.deepEqual(reopened.body.messages,status.messages);
+    assert.equal(await count(),1);
     const reopenedFile=await mf.dispatchFetch("http://runtime"+path+"/fs"+attachment.path,{headers});
     assert.equal(reopenedFile.status,200);
     assert.equal(Buffer.from(await reopenedFile.arrayBuffer()).toString("base64"),settings.image);
@@ -298,5 +305,63 @@ test("published OpenAI Responses adapter streams multimodal tool calls and prese
     }
     assert.equal(failed.status.state,"failed");
     assert.equal((await observe()).length,2,"empty extension credential must not fall back to base key");
+  } finally {await mf?.dispose(); await rm(dir,{recursive:true,force:true});}
+});
+
+for (const [terminal,generate] of [["eof",false],["incomplete",false],["filtered",false],["failed",false],["incomplete",true],["filtered",true]]) test(`published OpenAI Responses adapter refuses uncommitted tool calls (${terminal}, ${generate?"generate":"stream"})`, async () => {
+  const settings={...responsesSettings,terminal};
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-response-interruption-"));
+  let mf;
+  try {
+    mf=await start(dir,settings);
+    async function legacy(path,value) {
+      const r=await mf.dispatchFetch("http://runtime"+path,{method:"POST",body:JSON.stringify(value)});
+      assert(r.ok,await r.clone().text());
+      return r.json();
+    }
+    const made=await legacy("/threads/create",{tenant:"tenant-1",tree:settings.tree,package:settings.packageId,agent:settings.agent});
+    const id={tenant:"tenant-1",tree:settings.tree,thread:made.thread};
+    const headers={"x-fixture-tree":id.tree,authorization:"Bearer fixture-owner"};
+    const path="/standard/threads/"+id.thread;
+    if (generate) assert.equal((await mf.dispatchFetch("http://runtime"+path+"/test/credential",{method:"POST",headers,body:JSON.stringify({value:settings.rotatedKey})})).status,200);
+    async function count() {
+      const r=await mf.dispatchFetch("http://runtime"+path+"/test/calculation-count",{headers});
+      assert.equal(r.status,200,await r.clone().text());
+      return (await r.json()).count;
+    }
+    const upgrade=await mf.dispatchFetch("http://runtime"+path+"/stream?reasoning=true",{headers:{...headers,upgrade:"websocket"}});
+    assert.equal(upgrade.status,101);
+    const ws=upgrade.webSocket, frames=[];
+    ws.addEventListener("message",event=>frames.push(JSON.parse(event.data)));
+    ws.accept();
+    const sent=await mf.dispatchFetch("http://runtime"+path+"/messages",{method:"POST",headers,body:JSON.stringify({role:"user",content:settings.input})});
+    assert.equal(sent.status,202,await sent.text());
+    let status;
+    for(let i=0;i<200;i++){
+      status=await legacy("/threads/status",id);
+      if(status.status.state==="failed"||status.status.state==="idle"&&status.messages.length>1) break;
+      await sleep(20);
+    }
+    const observed=await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json();
+    assert.equal(observed.length,1,JSON.stringify({status,observed}));
+    assert.equal(!!observed[0].stream,!generate);
+    assert.equal(status.status.state,"failed",JSON.stringify(status));
+    assert.equal(await count(),0);
+    assert(!status.messages.some(m=>m.role==="tool"||m.status==="completed"&&m.role==="assistant"&&m.tool_calls),JSON.stringify(status));
+    assert(!status.messages.some(m=>m.content===settings.finalText));
+    if (!generate) {
+      const failed=status.messages.find(m=>m.role==="assistant"&&m.status==="failed");
+      assert(failed,JSON.stringify(status));
+      for(let until=Date.now()+1500;Date.now()<until;await sleep(12))
+        if(frames.some(f=>f.type==="message_data"&&f.data.id===failed.id&&f.data.status==="failed")) break;
+      assert(frames.some(f=>f.type==="message_data"&&f.data.id===failed.id&&f.data.status==="failed"),JSON.stringify(frames));
+      assert(frames.some(f=>f.type==="reasoning_chunk"&&f.message_id===failed.id));
+    }
+    assert(!frames.some(f=>f.type==="message_data"&&f.data.status==="completed"&&["assistant","tool"].includes(f.data.role)));
+    ws.close(1000);
+    await mf.dispose();mf=await start(dir,settings);
+    assert.deepEqual((await legacy("/threads/status",id)).messages,status.messages);
+    assert.equal(await count(),0);
+    assert.deepEqual(await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json(),[]);
   } finally {await mf?.dispose(); await rm(dir,{recursive:true,force:true});}
 });

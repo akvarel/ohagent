@@ -8,10 +8,23 @@ export class ProviderToolChoiceError extends Error {
   }
 }
 
+/** No local action may be committed from a truncated, filtered or failed response.
+ * Plain length-limited text is a separate, valid provider outcome. */
+export class ProviderTerminalError extends Error {
+  constructor() { super("Provider response terminated without a usable result"); }
+}
+
+export function validateProviderTerminal(response: ProviderResponse): void {
+  if (response.finishReason === "error" || (response.toolCalls?.length &&
+      (response.finishReason === "length" || response.finishReason === "content_filter"))) {
+    throw new ProviderTerminalError();
+  }
+}
+
 export function requiredToolOutcome(request: ProviderRequest, response: ProviderResponse): "accept" | "retry" | "reject" {
   const calls = response.toolCalls ?? [];
   if (calls.length) {
-    return response.finishReason !== "error" && response.finishReason !== "content_filter" &&
+    return response.finishReason !== "error" && response.finishReason !== "content_filter" && response.finishReason !== "length" &&
       new Set(calls.map(call => call?.id)).size === calls.length &&
       calls.every(call => typeof call?.id === "string" && call.id.length > 0 &&
         typeof call.name === "string" && call.name.length > 0 &&

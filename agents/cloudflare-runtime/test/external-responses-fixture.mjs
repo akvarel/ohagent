@@ -4,7 +4,7 @@ export const responsesSettings = {
   tree: "external-responses", key: "synthetic-responses-key",
   model: "gpt-6-sol", input: "Synthetic receipt, 21 minor units times 4.",
   image: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII=",
-  finalText: "Synthetic total: 84.", nextText: "Synthetic receipt checked again.",
+  finalText: "Synthetic total: 84. Pārbaudīts.", nextText: "Synthetic receipt checked again.",
   opaque: "synthetic-opaque-reasoning-token", rotatedKey: "synthetic-responses-rotated"
 };
 export async function syntheticResponses(req, settings, observations) {
@@ -36,7 +36,11 @@ export async function syntheticResponses(req, settings, observations) {
   const response = { id: "resp_synthetic_"+(isFollowup?"followup":outputs.length), object:"response", created_at:1,
     model:settings.model,status:"completed",output:isFollowup ? [message] : outputs.length ? [finalReasoning,message] : [reasoning,call],
     usage:{input_tokens:100,output_tokens:10,total_tokens:110,input_tokens_details:{cached_tokens:0},output_tokens_details:{reasoning_tokens:2}} };
-  if (!b.stream) return Response.json(response);
+  const terminal = !outputs.length && !isFollowup ? settings.terminal : undefined;
+  const incomplete = terminal === "incomplete" || terminal === "filtered";
+  const terminalResponse = incomplete ? {...response, status:"incomplete", incomplete_details:{reason:terminal === "filtered" ? "content_filter" : "max_output_tokens"}} :
+    terminal === "failed" ? {...response,status:"failed",error:{code:"server_error",message:"Synthetic failed response"}} : response;
+  if (!b.stream) return Response.json(terminalResponse);
   const events = [{type:"response.created",response:{...response,status:"in_progress",output:[]}}];
   if (!outputs.length && !isFollowup) {
     events.push({type:"response.reasoning.delta",item_id:reasoning.id,delta:"Synthetic arithmetic."},
@@ -54,7 +58,20 @@ export async function syntheticResponses(req, settings, observations) {
       {type:"response.output_text.done",item_id:message.id,output_index:0,content_index:0,text},
       {type:"response.output_item.done",output_index:0,item:message});
   }
-  events.push({type:"response.completed",response});
-  return new Response(events.map((e,i)=>"event: "+e.type+"\ndata: "+JSON.stringify({...e,sequence_number:i})+"\n\n").join(""),
-    {headers:{"content-type":"text/event-stream"}});
+  if (terminal !== "eof") events.push({type:incomplete ? "response.incomplete" : terminal === "failed" ? "response.failed" : "response.completed",response:terminalResponse});
+  const bytes=new TextEncoder().encode(events.map((e,i)=>"event: "+e.type+"\ndata: "+JSON.stringify({...e,sequence_number:i})+"\n\n").join(""));
+  // Deliberately separate network reads inside an SSE field and in the middle
+  // of a UTF-8 character. SSE event boundaries remain independent of bytes.
+  const cuts=[9];
+  const multibyte=bytes.findIndex((byte,index)=>byte===0xc4 && bytes[index+1]===0x81);
+  if (multibyte>=0) cuts.push(multibyte+1);
+  let offset=0;
+  const stream=new ReadableStream({async pull(controller){
+    const next=cuts.shift()??bytes.length;
+    await new Promise(resolve=>setTimeout(resolve,2));
+    controller.enqueue(bytes.slice(offset,next));
+    offset=next;
+    if(offset===bytes.length) controller.close();
+  }});
+  return new Response(stream,{headers:{"content-type":"text/event-stream"}});
 }

@@ -9,7 +9,7 @@ export function streamPatch(part, source, replace) {
       "        if (acceptedId) message.id = acceptedId;\n        if (presentation) message.created_at = presentation.createdAt;");
   }
   if (part !== "runtime") return source;
-  source = 'import { collectProviderStream, modelDraftRecord, ProviderToolChoiceError, requiredToolOutcome } from "../provider-stream.ts";\n' + source;
+  source = 'import { collectProviderStream, modelDraftRecord, ProviderToolChoiceError, ProviderTerminalError, validateProviderTerminal, requiredToolOutcome } from "../provider-stream.ts";\n' + source;
   source = replace(source, "this.onEvent = options.onEvent;", "this.onEvent = options.onEvent;\n        this.streamAssistant = options.streamAssistant ?? false;");
   source = replace(source, "async callModel(thread, prompt, request)", "async callModel(thread, prompt, request, draft)");
   source = replace(source, "        let lastError;", `        let lastError;
@@ -67,6 +67,7 @@ export function streamPatch(part, source, replace) {
                             throw error;
                         }
                         effective.signal?.throwIfAborted();
+                        validateProviderTerminal(response);
                         if (!required) break;
                         const outcome = requiredToolOutcome(effective, response);
                         if (outcome === 'accept') break;
@@ -84,7 +85,7 @@ export function streamPatch(part, source, replace) {
                     }
                     return response;`);
   source = replace(source, "                    lastError = error;",
-    "                    if (error instanceof ProviderToolChoiceError || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw error;\n                    lastError = error;");
+    "                    if (error instanceof ProviderToolChoiceError || error instanceof ProviderTerminalError || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw error;\n                    lastError = error;");
   source = replace(source, `            let response;
             try {
                 response = await this.runtime.callModel(this.thread, prompt, request);`, `            let response;
