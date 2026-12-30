@@ -476,6 +476,34 @@ test("QuickJS clones ArrayBuffer across arguments, globals, imports, bridges and
     originals: [[0, 255, 7], [31, 32], [41, 42], [51, 52], [61, 62]] });
 });
 
+test("QuickJS preserves shared binary backing and view layout without sharing host memory", async () => {
+  const id=await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/binary-view-graph",{token:"fixture-owner"});
+  assert.equal(status,200);
+  const bytes=(first,changed=4)=>[first,2,3,changed,5,6,7,8];
+  const describe=(first,changed=4)=>({alias:true,shared:true,separate:true,
+    layout:[1,5,2,2,3,3,8,0],bytes:bytes(first,changed),values:[changed,changed]});
+  const guest=describe(21,42);
+  assert.deepEqual(body,{status:"success",observed:[11,12,13,14,15].map(n=>describe(n)),
+    result:[guest,describe(14,46),describe(15)],calls:[guest,guest],reports:[guest],handleReports:[guest],logs:[[guest]],
+    originals:[11,12,13,14,15].map(n=>bytes(n))});
+});
+
+test("QuickJS does not expose adjacent backing bytes of a non-standard Node Buffer slice", async () => {
+  const id=await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/buffer-slice-clone",{token:"fixture-owner"});
+  assert.equal(status,200);
+  assert.deepEqual(body,{status:"success",result:{alias:true,offset:0,bytes:[42,3],elements:[42,3]},original:[99,2,3,88],sourceLength:4});
+});
+
+test("QuickJS rejects malformed binary view ranges and backing references before a host call", async () => {
+  const id=await make("handler_probe");
+  const {status,body}=await endpoint(id,"/test/code/binary-view-wire",{token:"fixture-owner"});
+  assert.equal(status,200);
+  assert.deepEqual(body,{status:"success",calls:1,result:Array(15).fill(true)});
+  assert.equal((await endpoint(id,"/test/code/value",{token:"fixture-owner"})).body.result,42);
+});
+
 test("QuickJS decodes only supported binary types, independently of constructor properties", async () => {
   const id = await make("handler_probe");
   const run = name => endpoint(id, "/test/code/" + name, { token: "fixture-owner" });

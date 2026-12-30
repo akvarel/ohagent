@@ -189,12 +189,20 @@ list of supported constructors in each engine. Guest-supplied wire data
 cannot select any other host constructor; malformed bytes are rejected
 rather than silently truncated. The workerd fixtures verify independent
 copies via globals, imports, execute arguments, synchronous and asynchronous
-bridges, reports, logs and the final export; a subarray retains its visible
-elements, not adjacent backing bytes. Representative BigInt, clamped and
-floating-point arrays retain their values, including negative zero and
-non-finite numbers. Forged type/byte tags fail before the host callback and
-a fresh run still succeeds. This does not claim alias preservation, DataView,
-all optional engine types, or arbitrary guest-intrinsic tampering coverage.
+bridges, reports, logs and the final export. Standard typed-array and
+DataView clones preserve their actual offset, length and entire cloned
+ArrayBuffer, including backing identity across distinct views in one value
+graph. Actual internal slots are used even if own properties shadow them.
+Changes through one cloned view are visible through another cloned view,
+not through any original view in the other runtime. A host should pass an
+explicit copy of the visible slice when surrounding bytes must not travel.
+Nonstandard Node Buffer slices retain the earlier visible-byte-only behavior
+to avoid implicitly disclosing a pooled allocation. Representative BigInt,
+clamped and floating-point arrays retain their values, including negative
+zero and non-finite numbers. Forged type, byte, range and backing-reference
+tags fail before the host callback; a fresh run still succeeds. This does
+not claim all optional binary engine types or arbitrary guest-intrinsic
+tampering coverage.
 
 The plain-record codec also retains own data properties named `__proto__`,
 `constructor` and `toString`, without changing the reconstructed object's
@@ -238,8 +246,10 @@ list with exactly the actual argument count and rejects invalid nested
 values before invoking a host callback or appending a log; zero arguments
 and explicit undefined/null remain distinct. The graph is fresh per call;
 mutations do not propagate back to the original graph. This does not claim
-identity across separate calls or transfers, function/Promise proxy
-identity, or shared backing memory between separate typed views. The caller must handle cyclic data when serializing to JSON.
+identity across separate calls or transfers, or function/Promise proxy
+identity. Multiple binary views within one graph
+share the cloned backing only, not host memory. The caller must handle cyclic
+data when serializing to JSON.
 
 Native host Promise values now cross as guest Promises in execute arguments,
 globals, nested import data and object returns from synchronous/asynchronous
@@ -1546,7 +1556,7 @@ within an authorized lease budget remain open.
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion has one post-fence restart/retry test. Remaining: production directory and identity, broader deletion fault injection and remaining active message deletion boundaries (published pending model and input IDs, creation-hook races and stale unclaimed handler iteration verified), other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | [Agent Skills](https://standardagentspec.org/0.2.0/specification/threads/#74-agent-skills) | Private library methods, durable owner/tenant isolation across packages, validated YAML/paths, opt-in mutation authorization, disabled filtering, actual handler access and restart verified. Root/nested ambient name-description projection and explicit tool disclosure are verified, without implicit body reads. Remaining: real owner authorization, scope/freshness races and broader resource limits, optional reviewed shared library if exposed. Ordinary tenant code must never mutate shared skills. |
-| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass, including reentrant callbacks during codec and async resolution, post-fault effect fencing and checkpoint classification. Remaining: broader isolation coverage, diagnostics, other clone types and graph semantics across distinct transfers (standalone ArrayBuffer, representative typed arrays, special record keys, sparse array shape, cycles and aliases within individual cloned value graphs and separate slots of a single call, malformed argument/array/graph wire, signed zero, invalid dates and host-to-guest native Promise values verified), and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
+| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass, including reentrant callbacks during codec and async resolution, post-fault effect fencing and checkpoint classification. Remaining: broader isolation coverage, diagnostics, other clone types and graph semantics across distinct transfers (standalone ArrayBuffer, representative typed arrays, DataView and shared binary backing within one graph, special record keys, sparse array shape, cycles and aliases within individual cloned value graphs and separate slots of a single call, malformed argument/array/graph/binary-view wire, signed zero, invalid dates and host-to-guest native Promise values verified), and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Local workerd Queue → authenticated synthetic claim/decrypt in a job-scoped DO → one-call trusted Standard JSON proposal, or two calls with one reviewed QuickJS calculation → fenced synthetic completion is verified, including attempt reuse after rejected completion acknowledgement and no replay after interrupted generation. Real SQLite receipt-write failure, generation-replacement rollback, final-result fencing and exact replay after a separately durable synthetic authority commit followed by HTTP 503 are verified across restart. Remaining: real Flatly transport/permissions/current-generation checks and delegated result token, key rotation, real agent/package and broader multicall/tool/attachment support, document retention policy, and a separately authorized dev Worker end-to-end run. No production deployment. |
 
 The UserState and related user endpoints are currently described as a draft

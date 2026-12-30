@@ -1,5 +1,6 @@
 import { defineThreadEndpoint } from "@standardagents/spec";
 import type { CodeExecutionOptions } from "@standardagents/spec";
+import { Buffer } from "node:buffer";
 
 // Fixed synthetic programs only. Requests cannot supply code or options.
 const exportCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
@@ -910,6 +911,96 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
       logs: outcome.logs.map(log => log.args.map(asBytes)),
       originals: [input, supplied, imported, resultBuffer, asyncBuffer].map(asBytes) });
   }
+  if (scenario === "buffer-slice-clone") {
+    const raw = new Uint8Array([99, 2, 3, 88]);
+    const slice = Buffer.from(raw.buffer, 1, 2);
+    const outcome=await state.runCode(`
+      export default (a,b) => {
+        a[0]=42;
+        return {alias:a===b, offset:a.byteOffset, bytes:[...new Uint8Array(a.buffer)], elements:[...a]};
+      };
+    `,{language:"javascript",execute:{args:[slice,slice]}});
+    return Response.json({status:outcome.status,result:outcome.result,original:[...raw],sourceLength:slice.buffer.byteLength,error:outcome.error});
+  }
+  if (scenario === "binary-view-wire") {
+    let calls=0;
+    const valid={$:"t",i:0,t:"Uint16Array",o:0,l:2,v:{$:"r",i:1,v:[1,2,3,4]}};
+    const malformed=[
+      {...valid,t:"Date"}, {...valid,t:"__proto__"},
+      {...valid,o:-1}, {...valid,o:0.5}, {...valid,o:1},
+      {...valid,l:-1}, {...valid,l:1.5}, {...valid,l:9007199254740991},
+      {...valid,o:4,l:1}, {...valid,t:"DataView",o:3,l:2},
+      {...valid,v:{$:"q",v:0}}, {...valid,v:{$:"q",v:1}},
+      {...valid,v:{$:"r",i:0,v:[1,2,3,4]}},
+      {...valid,v:{$:"r",i:1,v:[1,2,3,256]}}, {...valid,v:{$:"o",i:1,v:{}}}
+    ];
+    const outcome=await state.runCode(`
+      export default () => {
+        const original=JSON.stringify, caught=[];
+        for (const wire of ${JSON.stringify(malformed)}) {
+          JSON.stringify=()=>original([wire]);
+          try { sink(1);caught.push(false); } catch(e) {caught.push(true);}
+        }
+        JSON.stringify=original;
+        sink(new Uint16Array([3,5]));
+        return caught;
+      };
+    `,{language:"javascript",globals:{sink(){calls++;}}});
+    return Response.json({status:outcome.status,calls,result:outcome.result,error:outcome.error});
+  }
+  if (scenario === "binary-view-graph") {
+    const make = (first:number) => {
+      const buffer=new Uint8Array([first,2,3,4,5,6,7,8]).buffer;
+      const view=new Uint8Array(buffer,1,5);
+      const words=new Uint16Array(buffer,2,2);
+      const data=new DataView(buffer,3,3);
+      const empty=new Uint8Array(buffer,8,0);
+      // The internal slots, not mutable shadow properties, define the view.
+      Object.defineProperty(view,"buffer",{value:new ArrayBuffer(99)});
+      Object.defineProperty(view,"byteOffset",{value:0});
+      Object.defineProperty(view,"length",{value:99});
+      return {view, words, data, empty, buffer, alias:view, separate:new Uint8Array([first,2,3,4,5,6,7,8])};
+    };
+    const calls:unknown[]=[], reports:unknown[]=[];
+    const inspect=(v:any)=>({alias:v.view===v.alias, shared:v.view.buffer===v.buffer && v.words.buffer===v.buffer &&
+        v.data.buffer===v.buffer && v.empty.buffer===v.buffer, separate:v.separate.buffer!==v.buffer,
+      layout:[v.view.byteOffset,v.view.length,v.words.byteOffset,v.words.length,v.data.byteOffset,v.data.byteLength,v.empty.byteOffset,v.empty.length],
+      bytes:[...new Uint8Array(v.buffer)], values:[v.view[2],v.data.getUint8(0)]});
+    const input=make(11), supplied=make(12), imported=make(13), syncValue=make(14), asyncValue=make(15);
+    const execution=state.runCode(`
+      import { imported, sync, later } from "fixture";
+      export default async input => {
+        const inspect=v=>({alias:v.view===v.alias, shared:v.view.buffer===v.buffer && v.words.buffer===v.buffer &&
+          v.data.buffer===v.buffer && v.empty.buffer===v.buffer, separate:v.separate.buffer!==v.buffer,
+          layout:[v.view.byteOffset,v.view.length,v.words.byteOffset,v.words.length,v.data.byteOffset,v.data.byteLength,v.empty.byteOffset,v.empty.length],
+          bytes:[...new Uint8Array(v.buffer)],values:[v.view[2],v.data.getUint8(0)]});
+        const observed=[input,supplied,imported].map(inspect);
+        const buffer=new Uint8Array([21,2,3,4,5,6,7,8]).buffer;
+        const view=new Uint8Array(buffer,1,5), words=new Uint16Array(buffer,2,2), data=new DataView(buffer,3,3),
+          empty=new Uint8Array(buffer,8,0);
+        const guest={view,words,data,empty,buffer,alias:view,separate:new Uint8Array([21,2,3,4,5,6,7,8])};
+        data.setUint8(0,42);
+        const got=sync(guest), other=await later(guest);
+        observed.push(inspect(got),inspect(other));
+        report(guest); console.log(guest);
+        input.data.setUint8(0,45); got.view[2]=46;
+        // A later clone should also retain an actual view's internal slots when shadowed.
+        Object.defineProperty(view,"buffer",{value:new ArrayBuffer(99)});
+        Object.defineProperty(view,"byteOffset",{value:0});
+        Object.defineProperty(view,"length",{value:99});
+        return {observed,guest,got,other};
+      };
+    `,{language:"javascript",execute:{args:[input]},globals:{supplied},imports:{fixture:{imported,
+      sync(value:any){calls.push(inspect(value));value.data.setUint8(0,99);return syncValue;},
+      async later(value:any){calls.push(inspect(value));return asyncValue;}
+    }},report:value=>reports.push(inspect(value))});
+    const outcome=await execution;
+    if(outcome.status!=="success") return Response.json({status:outcome.status,error:outcome.error});
+    const result=outcome.result as any;
+    return Response.json({status:outcome.status,observed:result.observed,result:[result.guest,result.got,result.other].map(inspect),
+      calls,reports,handleReports:execution.reports.map(inspect),logs:outcome.logs.map(row=>row.args.map(inspect)),
+      originals:[input,supplied,imported,syncValue,asyncValue].map(v=>[...new Uint8Array(v.buffer)])});
+  }
   if (scenario === "typed-clone") {
     let calls = 0;
     const backing = new Uint8Array([99, 2, 255, 88]);
@@ -940,7 +1031,7 @@ export const codeFixture = defineThreadEndpoint(async (_req, state, params) => {
   if (scenario === "typed-wire-reject" || scenario === "binary-wire-reject") {
     let calls = 0;
     // Fixed malformed wire data exercises the receiver without calling a host API.
-    const wire = scenario === "typed-wire-reject" ? { $: "t", i: 0, t: "Date", v: ["1"] } :
+    const wire = scenario === "typed-wire-reject" ? { $: "t", i: 0, t: "Date", o: 0, l: 1, v: { $: "r", i: 1, v: [1] } } :
       { $: "r", i: 0, v: [256] };
     const outcome = await state.runCode(`
       JSON.stringify = value => Array.isArray(value) ? ${JSON.stringify(JSON.stringify([wire]))} : ${JSON.stringify(JSON.stringify(wire))};
