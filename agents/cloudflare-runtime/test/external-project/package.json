@@ -1,0 +1,9 @@
+{
+  "name": "@ohagent/standard-external-package-test",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@cintelisai/motion-agent": "0.2.0",
+    "@standardagents/spec": "0.45.10"
+  }
+}

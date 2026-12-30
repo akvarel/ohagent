@@ -1098,6 +1098,37 @@ both definitions through the package's own endpoint. No registry or model
 network calls are needed. This is one controlled packaged artifact, not
 general third-party package or provider certification.
 
+An independent published npm artifact is also exercised, the MIT-licensed
+[`@cintelisai/motion-agent@0.2.0`](https://www.npmjs.com/package/@cintelisai/motion-agent/v/0.2.0).
+The test-only project installs its pinned registry tarball and dependencies
+with npm ci and lifecycle scripts disabled. Its lockfile retains the exact
+SDK 0.45.10 required by its Anthropic provider, independently of the
+Worker runtime's 0.45.14 SDK; both declare spec 0.2.0. No package/provider
+source is copied to or modified in this repository. Selected installed
+source bytes (manifest, entry, agent, model, prompt, tools and engine) are
+checked against SHA-256 digests of the published tarball. Conventional
+build-time discovery imports the package's unmodified ESM root export.
+The unmodified Node reference runtime needs Node's `--conditions=import`
+for this import-only package export because its loader uses require.resolve.
+
+The same synthetic user message drives both profiles through the actual
+published Anthropic adapter and real package tools: motion_reference,
+create_animation, then the final response. A fixed synthetic transport
+rejects other destinations and keys; Node uses nonstreaming and workerd
+uses streaming Anthropic-shaped responses. The normalized request histories,
+tool names/call IDs, message/result histories and final idle reason match.
+The tool actually produces a checked, script-free SVG rather than a stub
+attachment. Workerd returns its exact Node-matching bytes through the
+authenticated file route, denies the visitor, serves active SVG as an
+attachment, and preserves the same message history and file after reopening
+Durable Object storage without a new provider request. The SHA-256 filename
+prefix, reported byte count and motion duration are independently checked.
+The mock is not an actual Anthropic account/model, a model-quality benchmark
+or a production provider/Worker deployment. No credentials or private inputs
+are used. This is coverage for one reviewed external artifact; broader
+package layouts, unrelated packages/providers and real application integration
+remain open.
+
 A trusted Worker may also supply a static unpacked definition map and
 revision as the fourth argument to `standardHost`. Unpacked agent IDs are bare
 in the client API; the internal scope is reserved and never accepted as a
@@ -1550,7 +1581,7 @@ within an authorized lease budget remain open.
 
 | Area | Work remaining before claiming full compatibility |
 | --- | --- |
-| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. A scoped npm tarball is executed unchanged under Node and workerd with equivalent trace and KV after reopening storage; npm-origin signatures and entry visibility are checked in workerd. Remaining: broader package layouts and third-party cross-runtime artifact coverage. |
+| [Packaging](https://standardagentspec.org/0.2.0/distribution/packaging/) | Packed-to-packed visibility, declared tool dependencies, and required parent-hook presence are covered. Build-time npm/local packed discovery and package.json agreement are covered for the documented profile. Build-time unpacked/global discovery is verified for the documented Builder-style file layout. A scoped npm tarball is executed unchanged under Node and workerd with equivalent trace and KV after reopening storage; npm-origin signatures and entry visibility are checked in workerd. A pinned, independently published motion-agent npm artifact runs unchanged under Node and workerd, with matching mocked Anthropic request/history and real generated SVG bytes after reopening storage. Remaining: broader package layouts, further external artifacts and provider/real integration coverage. |
 | [Runtime lifecycle](https://standardagentspec.org/0.2.0/infrastructure/runtime/) | A failed first queue-message write and a throwing handler are covered in workerd. An interrupted in-flight handler is marked without replay after restart. Restart between message persistence and its first handler claim is tested. Queued tool claims, pre-result and post-result restart, and cooperative Stop are covered. Busy fallback renewal and restart are covered for both a client-started handoff before delivery and an alarm-started handler with pending work. Scheduled-effect claim rollback, interrupted receipt/no replay, later effect settlement and unclaimed cancellation are verified. Same-thread effect ownership defers handler starts and persists direct-injection wakes through release or restart. Mixed human/prompt wakes in both orientations retain the intended prompt turn, including restart. Remaining: other queue boundaries and storage failures, mixed-side queued tools and handoff/abort races and effect termination, external-effect delivery/idempotency and broader eviction/redeploy. An ambiguous interrupted execution currently fails rather than replaying provider or tool effects. The in-order test is not a crash-proof handler guarantee. |
 | Context and subagents | Parent/child attachment transfers pass through the tested lifecycle paths. The documented prompt snapshot and context-hook ordering cases, named queued function dependency checks and origin recovery are verified. Named lifecycle create/message/list calls from prompt tools and handlers now honor hidden versus model-visible relationships and pre-claim restart. Two-sided request projection, current tool pairing, past-tool filtering, the focused prompt cutoff and interleaved silent input are verified. Named prompt tools pass selected local attachments into the initial nested request; see scope above. Root and nested prompt required-variable gating before context/provider dispatch, nested prompt default isolation, and root/nested function calls with named/queued dispatch and per-call default isolation are verified in the tested cases. Known secret text/output masking is verified for the documented root, nested and tool-declared sources, not arbitrary access or provider payloads. Managed account environment lookup and explicit scoped grants are covered with a synthetic trusted authority; the optional owner profile callback, owner-scoped endpoint/handler lookup and validated identity projection are verified with a synthetic directory. Remaining: real account directory integration, broader asynchronous profile freshness/deletion races, broader conditional flag reevaluation and hook coverage, provider-specific projection, other history boundaries, broader tool error paths, all stop conditions, deferred scoped creation with hooks or blocking, broader attachment mapping, and broader scoped graph/bootstrap discovery (direct GET/POST and bounded transitive inheritance covered), broader immediate and hidden child edge cases, and broader recovery during creation hooks, blocking create-or-continue and inline-file materialization, and recovery before terminal-return commit. Named queued handoff between model steps, its committed-before-result restart with/without an untouched successor, and result-committed/claim-cleared restart before run-status settlement (including recorded Stop), and a pre-commit ownership/receipt transaction rollback with/without an untouched successor are verified. Named queued prompt recovery at the nested provider boundary, schema rejection, and originating package scope are verified. Test remaining queued handoff recovery boundaries, broader nested effect recovery, lifecycle tools, and other tool paths. |
 | [Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/) | Packed routes verified in workerd via a synthetic trusted ingress. Discovered local and packed routes share a namespace and reject collisions in workerd; nested local API files use the same matcher and access checks. Remaining: real identity and thread-directory binding are deployment integration. |

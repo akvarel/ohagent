@@ -1,0 +1,21 @@
+// Synthetic portability fixture only. No account, external provider, or deployment.
+import { discoveredPacks } from "./external-project/.generated-packs";
+import { standardHost } from "../src/standard/host";
+
+const host = standardHost(discoveredPacks,
+  (_env, name) => ["DESIGNER_MODEL_API_KEY", "ANTHROPIC_API_KEY"].includes(name) ? "synthetic-external-agent-key" : undefined,
+  {
+    testClientApi: true,
+    async locate(req) {
+      return req.headers.get("x-fixture-tree") === "external-motion" ? { tenant: "tenant-1", tree: "external-motion" } : null;
+    },
+    async authenticate(req) {
+      const token = req.headers.get("authorization");
+      if (token === "Bearer fixture-owner") return { id: "owner", username: "owner", role: "fixture" };
+      if (token === "Bearer fixture-visitor") return { id: "visitor", username: "visitor", role: "fixture" };
+      return null;
+    },
+    canAccess: (caller, location) => caller.id === "owner" && location.tenant === "tenant-1" && location.tree === "external-motion",
+  });
+export const StandardTree = host.StandardTree;
+export default host.worker;
