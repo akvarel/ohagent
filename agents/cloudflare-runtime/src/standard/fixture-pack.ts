@@ -1,3 +1,4 @@
+import { kvIsolationFixture, inspectKvRelationships, kvIsolationEffect, scheduleKvIsolationEffect } from "./fixture-kv-isolation";
 import { terminationEffect, scheduleTerminationEffect, releaseTerminationEffect, inspectTerminationEffect, peerTerminationEffect, triggerSelfTerminationEffect, terminateFromState } from "./fixture-effect-termination";
 import { skillProjectionAgent, skillProjectionRoot, skillProjectionNested, skillProjectionHook, skillProjectionRead, skillProjectionModel, skillProjectionInspect, skillProjectionInvoke } from "./fixture-skill-projection";
 import { scopedGraphParent, scopedGraphChild, scopedGraphPeer, scopedGraphRoot, scopedGraphNested, scopedGraphBridge, scopedGraphLeaf, scopedGraphUnrelated, scopedGraphModel, scopedGraphInspect, scopedGraphSet } from "./fixture-scoped-graph";
@@ -348,6 +349,9 @@ const alarmQueue = defineEffect("Queue two fixture inputs from a scheduled wake"
 });
 const mirror = defineHandler({ description: "Echo on handler-backed turns",
   async execute(state, input) {
+    if (input.content === "fixture-kv-isolation") {
+      await state.setValue("kv-handler", await inspectKvRelationships(state));
+    }
     if (input.content === "fixture-owner-profile") {
       const profile = await state.user();
       await state.injectMessage({ role: "assistant", content: "fixture-owner-profile:" + JSON.stringify(profile) });
@@ -477,7 +481,7 @@ export const fixturePack: PackedModule = {
     nested_history_system: async () => nestedHistorySystem, nested_history_filter: async () => nestedHistoryFilter,
     nested_history_prefilter: async () => nestedHistoryPrefilter, nested_trace_create: async () => nestedTraceCreate, nested_trace_created: async () => nestedTraceCreated },
   handlers: { lifecycle_queue_handler: async () => lifecycleQueueHandler, mirror: async () => mirror, transfer_sender: async () => transferSender },
-  effects: { termination_effect: async () => terminationEffect, tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect, serialized_effect: async () => serializedEffect, mixed_wake_effect: async () => mixedWakeEffect },
+  effects: { kv_isolation_effect: async () => kvIsolationEffect, termination_effect: async () => terminationEffect, tick: async () => tick, alarm_queue: async () => alarmQueue, receipt_effect: async () => receiptEffect, serialized_effect: async () => serializedEffect, mixed_wake_effect: async () => mixedWakeEffect },
   threadEndpoints: {
     "test/skill-projection.get": async () => skillProjectionInspect,
     "test/skill-projection.post": async () => skillProjectionInvoke,
@@ -555,6 +559,9 @@ export const fixturePack: PackedModule = {
       const effectId = await state.scheduleEffect("mixed_wake_effect", args, 300);
       return Response.json({ effectId });
     }),
+    "test/kv-isolation-effect.post": async () => scheduleKvIsolationEffect,
+    "test/kv-isolation.get": async () => kvIsolationFixture,
+    "test/kv-isolation.post": async () => kvIsolationFixture,
     "test/termination-effect.post": async () => scheduleTerminationEffect,
     "test/termination-effect-release.post": async () => releaseTerminationEffect,
     "test/termination-effect.get": async () => inspectTerminationEffect,

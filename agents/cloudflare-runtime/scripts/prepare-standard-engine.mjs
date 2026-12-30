@@ -1,3 +1,4 @@
+import { threadKvIsolationPatch } from "./thread-kv-isolation-patch.mjs";
 import { threadTerminationPatch } from "./thread-termination-patch.mjs";
 import { effectTerminationPatch } from "./effect-termination-patch.mjs";
 import { effectClaimPatch } from "./effect-claim-patch.mjs";
@@ -661,6 +662,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = pendingInputDeletionPatch(part, source, replace);
     source = effectTerminationPatch(part, source, replace);
     source = threadTerminationPatch(part, source, replace);
+    source = threadKvIsolationPatch(part, source, replace);
     if (part === "runtime") {
       // Both root and nested requests use the same context assembly. Keep
       // progressive skill disclosure before the system hook and out of history.

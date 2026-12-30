@@ -4,6 +4,8 @@ import { z } from "zod";
 import { fixtureProviderStream } from "./fixture-provider-stream";
 
 const sourcePath = "/transfer.bin";
+// Test-only synchronization, not permission to inspect child KV.
+const activeTransferGates = new Set<string>();
 export const transferParent = defineAgent({ name: "transfer_parent", description: "Synthetic attachment sender",
   sideA: { handler: "transfer_sender", subagents: [{ agent: "transfer_child", as: "transfer", maxInstances: 1,
     initUserMessageProperty: "task", initAttachmentsProperty: "files" },
@@ -50,11 +52,15 @@ function transferResult(stage: number) {
       if (gate) {
         const deadline = Date.now() + 5000;
         await state.setValue("transfer-gate-started-" + gate, true);
-        while (!await state.getValue("transfer-gate-release-" + gate)) {
-          state.execution?.abortSignal.throwIfAborted();
-          if (Date.now() >= deadline) throw Error("Transfer fixture gate timed out");
-          await new Promise(resolve => setTimeout(resolve, 10));
-        }
+        const gateKey = state.threadId + ":" + gate;
+        activeTransferGates.add(gateKey);
+        try {
+          while (!await state.getValue("transfer-gate-release-" + gate)) {
+            state.execution?.abortSignal.throwIfAborted();
+            if (Date.now() >= deadline) throw Error("Transfer fixture gate timed out");
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+        } finally { activeTransferGates.delete(gateKey); }
       }
       await state.writeFile(sourcePath, Uint8Array.of(253, 0, stage).buffer, "application/octet-stream",
         { metadata: { origin: "child", stage } });
@@ -74,7 +80,7 @@ export const transferSender = defineHandler({ description: "Send initial and lat
       const entry = state.children.find(c => c.relationship === agent);
       const child = entry ? await state.getChildThread(entry.reference) : null;
       const deadline = Date.now() + 2500;
-      while (!await child?.getValue("transfer-gate-started-prior")) {
+      while (!child || !activeTransferGates.has(child.threadId + ":prior")) {
         if (Date.now() >= deadline) throw Error("Prior fixture work did not start");
         await new Promise(resolve => setTimeout(resolve, 10));
       }

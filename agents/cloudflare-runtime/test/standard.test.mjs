@@ -6147,3 +6147,75 @@ test("scoped bootstrap preserves the mapped display name across acceptance and w
   const rows = await waitManaged(completed);
   assert.deepEqual(rows.tags, ["name:Сверка · Riga"]);
 });
+
+test("relationship traversal cannot read or write another thread's durable KV", { timeout: 20000 }, async () => {
+  const isolated = await mkdtemp(join(tmpdir(), "ohagent-kv-isolation-"));
+  await mf.dispose();
+  const path = id => "/threads/" + id + "/test/kv-isolation";
+  try {
+    mf = await start(isolated, false, false, true);
+    const made = await managed("/threads", "fixture-owner", "POST", {
+      agent_id: "ohagent-standard-fixture/immediate_object_probe", env: { IMMEDIATE_OBJECT_ENABLED: "yes" },
+    });
+    assert.equal(made.status, 200);
+    const root = made.body.threadId;
+    const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+    const storage = () => mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const children = JSON.parse((await (await storage()).exec("SELECT payload FROM sa_documents WHERE id=? AND kind='thread'", root))[0].payload).children;
+    assert.equal(children.length, 2);
+    const ids = [root, ...children.map(entry => entry.reference)];
+    const peer = children.find(entry => entry.relationship === "peer").reference;
+    const values = [{ label: "root", n: [1, null, false] }, ["child", 123], "peer"];
+    for (let i=0; i<ids.length; i++) {
+      const empty = await managed(path(ids[i]));
+      assert.equal(empty.status, 200);
+      assert.equal(empty.body.value, null);
+      const written = await managed(path(ids[i]), "fixture-owner", "POST", { value: values[i] });
+      assert.equal(written.status, 200);
+      assert.deepEqual(written.body, { value: values[i], missing: null, nullDeleted: null, undefinedDeleted: null,
+        special: { fixture: true }, inherited: null, handler: null, effect: null });
+    }
+    const checks = new Map(ids.map((id,i)=>[id,{ denied:ids.filter(other=>other!==id).map(other=>({id:other,read:true,write:true})), own:values[i], local:values[i] }]));
+    for (const id of ids) {
+      const result = await managed(path(id)+"?probe");
+      assert.equal(result.status, 200);
+      assert.deepEqual(result.body, checks.get(id));
+    }
+    assert.equal((await managed("/threads/"+peer+"/messages","fixture-owner","POST",{role:"user",content:"fixture-kv-isolation"})).status,202);
+    let observed;
+    for (let until=Date.now()+3000; Date.now()<until; await sleep(20)) {
+      observed=(await managed(path(peer))).body.handler;
+      if (observed) break;
+    }
+    assert.deepEqual(observed,checks.get(peer));
+    const scheduled=await managed("/threads/"+peer+"/test/kv-isolation-effect","fixture-owner","POST");
+    assert.equal(scheduled.status,200);
+    let effectReceipt;
+    for (let until=Date.now()+3000; Date.now()<until; await sleep(20)) {
+      const row=(await (await storage()).exec("SELECT payload FROM sa_documents WHERE id=? AND kind='effect_receipts'",peer))[0];
+      effectReceipt=row && JSON.parse(row.payload)?.find(item=>item.id===scheduled.body.id);
+      if (effectReceipt) break;
+    }
+    assert.equal(effectReceipt?.outcome,"completed");
+    assert.deepEqual((await managed(path(peer))).body.effect,checks.get(peer));
+    assert.equal((await managed(path(peer)+"?probe","fixture-visitor")).status,403);
+    await mf.dispose(); mf=await start(isolated,false,false,true);
+    for(let i=0;i<ids.length;i++) {
+      const result=await managed(path(ids[i]));
+      assert.equal(result.status,200);
+      assert.deepEqual(result.body.value, values[i], "no foreign write survived");
+      assert.deepEqual(result.body.special,{fixture:true});
+      assert.equal(result.body.nullDeleted,null);
+      assert.equal(result.body.undefinedDeleted,null);
+      if (ids[i]===peer) {
+        assert.deepEqual(result.body.handler,checks.get(peer));
+        assert.deepEqual(result.body.effect,checks.get(peer));
+      }
+      assert.deepEqual((await managed(path(ids[i])+"?probe")).body,checks.get(ids[i]));
+    }
+  } finally {
+    await mf?.dispose();
+    await rm(isolated,{recursive:true,force:true});
+    mf=await start(dir);
+  }
+});
