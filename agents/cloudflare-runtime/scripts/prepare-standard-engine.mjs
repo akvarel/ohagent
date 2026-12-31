@@ -1,3 +1,4 @@
+import { providerMetadataPatch } from "./provider-metadata-patch.mjs";
 import { providerTransportPatch } from "./provider-transport-patch.mjs";
 import { providerSecretErrorPatch, providerSecretErrorDeclarations } from "./provider-secret-error-patch.mjs";
 import { providerExtensionPatch } from "./provider-extension-patch.mjs";
@@ -669,6 +670,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = providerExtensionPatch(part, source, replace);
     source = providerSecretErrorPatch(part, source, replace);
     source = providerTransportPatch(part, source, replace);
+    source = providerMetadataPatch(part, source, replace);
     if (part === "runtime") {
       // Both root and nested requests use the same context assembly. Keep
       // progressive skill disclosure before the system hook and out of history.

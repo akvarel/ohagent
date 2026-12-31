@@ -97,6 +97,8 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
     return { id, name: call.name, arguments: call.args, ...(call.extra && { extraContent: call.extra }) };
   });
   if (requireTool && reportedNativeSearch && !toolCalls.length) throw new ProviderToolChoiceError("required");
+  const responseId = (finish as {responseId?: unknown}).responseId;
   return { content: content || null, reasoning: reasoning || null, reasoningDetails: finish.reasoningDetails,
+    ...(typeof responseId === "string" ? { responseId } : {}),
     toolCalls, images, providerTools, finishReason: finish.finishReason, usage: finish.usage };
 }

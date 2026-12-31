@@ -38,7 +38,7 @@ async function start(dir, settings) {
         return provider(req,settings,observations);
       }};
     `}
-  ]}),resourcePersistencePath:dir});
+  ]}),unsafeInspectDurableObjects:true,resourcePersistencePath:dir});
 }
 const projection=messages=>messages.map(({role,content,name,tool_calls,tool_call_id,tool_status,status,depth})=>
   ({role,content,name,tool_calls:tool_calls&&JSON.parse(tool_calls),tool_call_id,tool_status,status,depth}));
@@ -548,5 +548,97 @@ test("required-tool retry reconstructs the published OpenAI adapter transport be
     assert.equal(settled.messages[2].content,'{"total":84}');
     const count=await mf.dispatchFetch("http://runtime"+path+"/test/calculation-count",{headers});
     assert.deepEqual(await count.json(),{count:1});
+  }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
+});
+
+for (const mode of ["release","stop","failure","null","delete","timeout","direct"]) test("metadata hook runs outside model steps and joins settlement: "+mode, async () => {
+  const settings={...responsesSettings,agent:"metadata_probe"};
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-metadata-"));
+  let mf;
+  try {
+    mf=await start(dir,settings);
+    const headers={authorization:"Bearer fixture-owner"};
+    async function client(path,body) {
+      const r=await mf.dispatchFetch("http://runtime/standard/threads"+path,{headers,
+        ...(body===undefined?{}:{method:"POST",body:JSON.stringify(body)})});
+      assert(r.ok,await r.clone().text());return r.json();
+    }
+    const {threadId}=await client("",{agent_id:settings.packageId+"/"+settings.agent});
+    const path="/"+threadId;
+    const inspect=(body={})=>client(path+"/test/metadata",body);
+    async function logs(){
+      const name=JSON.stringify(["managed","tenant-1",settings.packageId]);
+      const db=await mf.unsafeGetDurableObjectStorage("external-standard","StandardTree",{name});
+      const rows=await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='provider_log_v1'",threadId);
+      return rows.length?JSON.parse(rows[0].payload):[];
+    }
+    async function until(fn){
+      for(let i=0;i<150;i++){const value=await fn();if(value)return value;await sleep(15);}
+      assert.fail(JSON.stringify({probe:await inspect(),logs:await logs(),thread:await client(path)}));
+    }
+    if(mode==="direct"){
+      const result=await inspect({mode});
+      assert.equal(result.status,"success",JSON.stringify(result));
+      assert.match(result.result,/Synthetic receipt checked again/);
+      const rows=await logs();
+      assert.equal(rows.length,1);assert.equal(rows[0].status,"complete");
+      assert.deepEqual(rows[0].metadata,{generation_cost:0.02});
+      assert.equal(rows[0].summary.responseId,"generate-fixture");
+      assert(!JSON.stringify(rows).includes(settings.key));
+      assert.deepEqual((await client(path+"/messages")).messages,[]);
+      return;
+    }
+    await inspect({mode});
+    const plain=mode==="failure"||mode==="null";
+    if(plain)await client(path+"/test/credential",{value:settings.rotatedKey});
+    await client(path+"/messages",{role:"user",content:plain?"Check again.":settings.input});
+    const history=await until(async()=>{
+      const {messages}=await client(path+"/messages");
+      return messages.at(-1)?.content===(plain?settings.nextText:settings.finalText)&&messages;
+    });
+    const usage={promptTokens:100,completionTokens:10,totalTokens:110};
+    const expected=plain?[{model:settings.model,finishReason:"stop",responseId:"generate-fixture",usage}]:
+      ["tool_calls","stop"].map(finishReason=>({model:settings.model,finishReason,responseId:"stream-"+finishReason,usage}));
+    assert.deepEqual((await inspect()).summaries,expected);
+    if(!plain){
+      assert.equal((await client(path)).status.state,"running","first metadata result still pending");
+      assert.deepEqual((await logs()).map(row=>row.status),["pending","complete"]);
+      assert.equal((await client(path+"/test/calculation-count")).count,1);
+      if(mode==="delete"){
+        const deleted=await mf.dispatchFetch("http://runtime/standard/threads"+path,{method:"DELETE",headers});
+        assert.equal(deleted.status,200,await deleted.clone().text());
+        assert.deepEqual(await logs(),[]);
+        await mf.dispose();mf=await start(dir,settings);
+        assert.deepEqual(await logs(),[]);
+        assert.equal((await mf.dispatchFetch("http://runtime/standard/threads"+path,{headers})).status,404);
+        return;
+      }
+      if(mode==="stop"){
+        const stop=await mf.dispatchFetch("http://runtime/standard/threads"+path+"/stop",{method:"POST",headers});
+        assert.equal(stop.status,200,await stop.clone().text());
+        assert.deepEqual(await stop.json(),{status:"stopped"});
+      }else if(mode==="release")await inspect({release:true});
+      else await sleep(5100);
+    }
+    await until(async()=> (await client(path)).status.state==="idle");
+    const rows=await logs();
+    assert.deepEqual(rows.map(row=>row.status),plain?[mode==="failure"?"failed":"unavailable"]:[mode==="stop"?"cancelled":mode==="timeout"?"timeout":"complete","complete"]);
+    assert.equal(new Set(rows.map(row=>row.id)).size,rows.length);
+    assert.deepEqual(rows.map(row=>row.summary),expected);
+    if(!plain){
+      assert.equal(rows[1].metadata.generation_cost,0);
+      if(mode==="release")assert.deepEqual(rows[0].metadata,{generation_cost:0.005,actual_provider:"fixture-lab",
+        native_tokens_prompt:103,native_tokens_completion:11,generation_latency:27});
+      else {assert.equal((await inspect({release:true})).aborted,true);await sleep(35);assert.deepEqual(await logs(),rows);}
+    }
+    const bytes=JSON.stringify([history,rows,await client(path+"/test/runtime-errors")]);
+    for(const secret of [settings.key,settings.rotatedKey,"synthetic metadata failure"])assert(!bytes.includes(secret));
+    assert(!JSON.stringify(history).includes("generation_cost"));
+    await mf.dispose();mf=await start(dir,settings);
+    assert.deepEqual(await logs(),rows);
+    assert.deepEqual((await client(path+"/messages")).messages,history);
+    assert.deepEqual((await inspect()).summaries,[]);
+    const outbound=await mf.getWorker("provider-fixture");
+    assert.deepEqual(await (await outbound.fetch("http://fixture/observed")).json(),[]);
   }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
 });
