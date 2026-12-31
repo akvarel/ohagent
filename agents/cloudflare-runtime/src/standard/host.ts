@@ -1,3 +1,4 @@
+import { recoverProviderMetadata } from "./provider-metadata";
 import { DurableObject } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Message, ScheduledEffect, ThreadEndpointAuth, ThreadState, ThreadUser } from "@standardagents/spec";
@@ -556,6 +557,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           ? name => ingress.pauseFixtureQueuedHandoffAfterResult?.(name, env) : undefined,
         ingress?.testClientApi ? ingress.beforeFixtureEffectClaimCommit : undefined,
         ingress?.testClientApi ? ingress.beforeFixtureDraftDeletionCommit : undefined);
+      recoverProviderMetadata(this.#store);
       if (ingress?.testClientApi)
         ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("stream_ping", "stream_pong"));
     }

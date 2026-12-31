@@ -10,6 +10,7 @@ const host = standardHost(discoveredPacks,
     ["DESIGNER_MODEL_API_KEY", "ANTHROPIC_API_KEY"].includes(name) ? "synthetic-external-agent-key" : undefined,
   {
     testClientApi: true,
+    fixtureRecoveryAlarmMs: env => (env as {FIXTURE_FAST_ALARM?:string}).FIXTURE_FAST_ALARM === "yes" ? 800 : undefined,
     managedTenant: () => "tenant-1",
     observeFixtureRuntimeEvent,
     async locate(req) {

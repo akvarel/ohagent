@@ -81,3 +81,32 @@ export function startProviderMetadata(owner: object, thread: Scope, provider: Pr
     tasks.add(task);
   } catch { /* Logging must not alter model acceptance or trigger fallback. */ }
 }
+
+/** Called once by a newly constructed StandardTree, before it accepts work.
+ * A pending lookup belongs to the previous incarnation. Neither an ordinary
+ * thread read nor the alarm pump is proof that its owner is gone.
+ */
+export function recoverProviderMetadata(store: SqliteThreadStore) {
+  // Avoid decoding every old log when a busy package shard wakes. The store
+  // writes compact JSON, with a sentinel for separately chunked payloads.
+  const predicate = `kind='${kind}' AND
+    (payload='chunks' OR instr(payload,'"status":"pending"')>0)`;
+  store.sql.exec(`CREATE INDEX IF NOT EXISTS sa_pending_provider_logs
+    ON sa_documents(id) WHERE ${predicate}`);
+  const candidates = store.sql.exec<{id:string}>(`SELECT d.id FROM sa_documents d
+    WHERE ${predicate}
+      AND EXISTS (SELECT 1 FROM sa_documents t WHERE t.id=d.id AND t.kind='thread')
+      AND NOT EXISTS (SELECT 1 FROM sa_deletion_fence f WHERE f.id=d.id)`).toArray();
+  for (const {id} of candidates) {
+    try {
+      const rows = store.get<Row[]>(id, kind, []);
+      if (!Array.isArray(rows) || !rows.some(row => row?.status === "pending")) continue;
+      store.put(id, kind, rows.map(row => row?.status === "pending"
+        ? { ...row, status: "interrupted" } : row));
+    } catch {
+      // The store rewrites a whole log atomically. Keep a failed candidate
+      // for the next cold start without blocking other threads in this shard.
+      console.warn("Provider metadata recovery deferred");
+    }
+  }
+}

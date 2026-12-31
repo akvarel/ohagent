@@ -30,7 +30,7 @@ async function start(dir, settings) {
       ...wasm.map(name=>({type:"CompiledWasm",path:join(bundle,name)}))],
       compatibilityDate:"2026-11-30",compatibilityFlags:["nodejs_compat"],
       durableObjects:{STANDARD_TREES:{className:"StandardTree",useSQLite:true}},
-      bindings:{STANDARD_STORAGE_KEY:"ab".repeat(32)},outboundService:"provider-fixture"},
+      bindings:{STANDARD_STORAGE_KEY:"ab".repeat(32),...(settings.shortAlarm?{FIXTURE_FAST_ALARM:"yes"}:{})},outboundService:"provider-fixture"},
     {name:"provider-fixture",modules:true,compatibilityDate:"2026-11-30",script:`
       const provider=${(settings.router ? syntheticRouter : settings.tree==="external-responses" ? syntheticResponses : syntheticAnthropic).toString()};
       const settings=${JSON.stringify(settings)}, observations=[];
@@ -552,8 +552,8 @@ test("required-tool retry reconstructs the published OpenAI adapter transport be
   }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
 });
 
-for (const mode of ["release","stop","failure","null","delete","timeout","direct"]) test("metadata hook runs outside model steps and joins settlement: "+mode, async () => {
-  const settings={...responsesSettings,agent:"metadata_probe"};
+for (const mode of ["release","stop","failure","null","delete","timeout","direct","restart"]) test("metadata hook runs outside model steps and joins settlement: "+mode, async () => {
+  const settings={...responsesSettings,agent:"metadata_probe",shortAlarm:mode==="restart"};
   const dir=await mkdtemp(join(tmpdir(),"ohagent-metadata-"));
   let mf;
   try {
@@ -605,6 +605,37 @@ for (const mode of ["release","stop","failure","null","delete","timeout","direct
       assert.equal((await client(path)).status.state,"running","first metadata result still pending");
       assert.deepEqual((await logs()).map(row=>row.status),["pending","complete"]);
       assert.equal((await client(path+"/test/calculation-count")).count,1);
+      if(mode==="restart"){
+        const before=await logs();
+        const restarted=[{...before[0],status:"interrupted"},before[1]];
+        assert.equal(before[1].metadata.generation_cost,0);
+        const wire=async()=>await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json();
+        assert.equal((await wire()).length,2);
+        // Reopening, not elapsed time or a second API call, loses this owner.
+        assert.equal((await client(path)).status.state,"running");
+        assert.deepEqual(await logs(),before);
+        await mf.dispose();mf=await start(dir,settings);
+        assert.deepEqual((await client(path+"/messages")).messages,history);
+        assert.deepEqual(await logs(),restarted);
+        assert.equal((await client(path+"/test/calculation-count")).count,1);
+        await until(async()=> (await client(path)).status.reason==="execution_lost");
+        assert.deepEqual((await inspect()).summaries,[]);
+        assert.deepEqual(await wire(),[]);
+        await mf.dispose();mf=await start(dir,settings);
+        assert.deepEqual((await client(path+"/messages")).messages,history);
+        assert.deepEqual(await logs(),restarted);
+        assert.deepEqual(await wire(),[]);
+        // Ordinary subsequent work must not fill a lost lookup by inference.
+        await client(path+"/messages",{role:"user",content:"Check again."});
+        await until(async()=> (await client(path)).status.state==="idle"&&(await logs()).length===3);
+        const after=await logs();
+        assert.deepEqual(after.slice(0,2),restarted);
+        assert.equal(after[2].status,"complete");
+        assert.equal((await wire()).length,1);
+        assert.equal((await inspect()).summaries.length,1);
+        assert.equal((await client(path+"/test/calculation-count")).count,1);
+        return;
+      }
       if(mode==="delete"){
         const deleted=await mf.dispatchFetch("http://runtime/standard/threads"+path,{method:"DELETE",headers});
         assert.equal(deleted.status,200,await deleted.clone().text());
@@ -713,5 +744,53 @@ for(const router of ["chat","responses"]) test("published OpenRouter "+router+" 
     assert.deepEqual(await logs(),records);
     assert.deepEqual((await client(path+"/messages")).messages,history);
     assert.deepEqual(await wire(),[]);
+  }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
+});
+
+test("metadata recovery isolates a failed log rewrite and skips deletion fences and orphan logs",async()=>{
+  const settings={...responsesSettings,agent:"metadata_probe"};
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-metadata-recovery-"));
+  let mf;
+  try {
+    mf=await start(dir,settings);
+    const headers={authorization:"Bearer fixture-owner"};
+    const url="http://runtime/standard/threads";
+    async function create(){
+      const r=await mf.dispatchFetch(url,{method:"POST",headers,body:JSON.stringify({agent_id:settings.packageId+"/"+settings.agent})});
+      assert.equal(r.status,200);return (await r.json()).threadId;
+    }
+    const fault=await create(),peer=await create(),fenced=await create(),orphan="absent-thread";
+    const name=JSON.stringify(["managed","tenant-1",settings.packageId]);
+    const storage=()=>mf.unsafeGetDurableObjectStorage("external-standard","StandardTree",{name});
+    let db=await storage();
+    const kind="provider_log_v1";
+    const summary={model:settings.model,finishReason:"stop",usage:{promptTokens:10,completionTokens:1,totalTokens:11}};
+    const original=[{id:"first",summary,status:"pending"},{id:"second",summary,status:"complete",metadata:{generation_cost:0}},
+      {id:"third",summary,status:"pending"}];
+    const expected=original.map(r=>r.status==="pending"?{...r,status:"interrupted"}:r);
+    const read=async id=>JSON.parse((await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?",id,kind))[0].payload);
+    for(const id of [fault,peer,fenced,orphan])
+      await db.exec("INSERT INTO sa_documents VALUES(?,?,?)",id,kind,JSON.stringify(original));
+    await db.exec("INSERT INTO sa_deletion_fence VALUES(?,?)",fenced,fenced);
+    assert.match(fault,/^[a-f0-9-]+$/);
+    await db.exec(`CREATE TRIGGER reject_log AFTER INSERT ON sa_documents
+      WHEN NEW.id='${fault}' AND NEW.kind='provider_log_v1'
+      BEGIN SELECT RAISE(ABORT,'fixture log write fault'); END`);
+    async function reopen(){
+      await mf.dispose();mf=await start(dir,settings);
+      const r=await mf.dispatchFetch(url+"/"+peer,{headers});
+      assert.equal(r.status,200,await r.clone().text());
+      assert.equal((await r.json()).status.state,"idle");
+      db=await storage();
+      assert.deepEqual(await read(peer),expected);
+      assert.deepEqual(await read(fenced),original);
+      assert.deepEqual(await read(orphan),original);
+      assert.deepEqual(await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json(),[]);
+    }
+    await reopen();
+    assert.deepEqual(await read(fault),original);
+    await db.exec("DROP TRIGGER reject_log");
+    await reopen();
+    assert.deepEqual(await read(fault),expected);
   }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
 });
