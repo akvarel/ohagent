@@ -6,6 +6,8 @@ import type { CreateThreadInput, QueueEntry, QueuedMessage, QueuedTool, ThreadRe
 import { SqliteThreadFiles } from "./files";
 import type { ScopedFileBinding } from "./scoped-attachments";
 
+const DOCUMENT_PART_BYTES = 256 * 1024;
+
 export type DeferredScopedLaunch = {
   agent: string;
   name: string;
@@ -74,11 +76,24 @@ export class SqliteThreadStore {
     const row = this.sql.exec<{ payload: string }>("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id, kind).toArray()[0];
     if (!row) return fallback;
     if (row.payload !== "chunks") return JSON.parse(row.payload) as T;
-    const parts = this.sql.exec<{ data: ArrayBuffer }>(
-      "SELECT data FROM sa_document_parts WHERE id=? AND kind=? ORDER BY part", id, kind,
-    ).toArray();
-    const text = new TextDecoder("utf8", { fatal: true, ignoreBOM: false });
-    return JSON.parse(parts.map(part => text.decode(part.data, { stream: true })).join("") + text.decode()) as T;
+    // A missing part inside a string can leave perfectly valid JSON. Check
+    // the writer's layout before handing a shortened document to the engine.
+    const decoder = new TextDecoder("utf8", { fatal: true, ignoreBOM: false });
+    const text: string[] = [];
+    let previousSize = DOCUMENT_PART_BYTES;
+    for (const { part, data } of this.sql.exec<{ part: number; data: ArrayBuffer }>(
+      "SELECT part,data FROM sa_document_parts WHERE id=? AND kind=? ORDER BY part", id, kind,
+    )) {
+      if (part !== text.length || previousSize !== DOCUMENT_PART_BYTES ||
+          !(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > DOCUMENT_PART_BYTES)
+        throw Error("Invalid thread document part");
+      previousSize = data.byteLength;
+      text.push(decoder.decode(data, { stream: true }));
+    }
+    // A single part (including one exactly at the limit) is stored inline.
+    if (text.length < 2) throw Error("Incomplete thread document");
+    text.push(decoder.decode());
+    return JSON.parse(text.join("")) as T;
   }
   put(id: string, kind: string, value: unknown) {
     // A package can still unwind an interrupted promise after the deletion
@@ -86,7 +101,7 @@ export class SqliteThreadStore {
     if (id && this.deletionRoot(id)) return;
     const payload = JSON.stringify(value);
     const bytes = new TextEncoder().encode(payload);
-    const chunk = 256 * 1024;
+    const chunk = DOCUMENT_PART_BYTES;
     this.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM sa_document_parts WHERE id=? AND kind=?", id, kind);
       if (bytes.length <= chunk) {

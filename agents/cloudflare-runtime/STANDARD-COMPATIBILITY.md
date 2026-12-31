@@ -2024,6 +2024,29 @@ for a valid zero-byte file. This is structural validation, not a checksum,
 a consistent snapshot across concurrent same-size overwrites, automatic
 repair or evidence about remote file backends.
 
+### Large client messages: acceptance faults and persisted history
+
+[Thread Client API §§3.2, 11–12, 16](https://standardagentspec.org/0.2.0/specification/threads/client-api/):
+a workerd test injects SQLite AFTER INSERT failures on the second file
+and the second queue part of a large message with two thumbnails.
+Both return 500 without the internal error text. Thread documents, file
+metadata and both sets of parts match the prior rows, no message frame
+appears before the heartbeat response, and history survives restart.
+An explicit retry after removing the faults returns 202, then one input
+with that ID, the two original files and one handler reply are observed.
+
+Deleting a middle history part inside a long ASCII string previously
+returned 200 with shortened, still parseable JSON. The shared store now
+checks contiguous part numbers, BLOB types, full interior parts and a
+nonempty bounded final part before returning decoded chunked documents.
+Missing and short interior parts fail the authorized history read with
+500; visitor access remains denied and independent file reads still work.
+Restoration recovers the exact page. A two-byte UTF-8 character split
+across a storage boundary survives decoding. The persisted format has
+not changed. This does not detect arbitrary valid same-size substitutions,
+prove crash recovery at every commit boundary, or deduplicate a retry
+after an ambiguous response to a successful write.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |

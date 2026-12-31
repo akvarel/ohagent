@@ -6450,3 +6450,103 @@ test("incomplete file parts fail closed on client downloads and agent streams ac
     mf = await start(dir);
   }
 });
+
+test("chunked client messages roll back failed acceptance and reject gaps even in parseable JSON", { timeout: 45000 }, async () => {
+  const isolated = await mkdtemp(join(tmpdir(), "ohagent-chunked-history-"));
+  await mf.dispose();
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = () => mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const owner = "fixture-owner";
+  let socket;
+  try {
+    mf = await start(isolated, false, false, true);
+    const { id, path, history, stored } = await archiveFixture(owner);
+    const storage = await db();
+    const messages = path + "/messages";
+    const input = {
+      role: "user", content: "begin:" + "x".repeat(540000) + ":end",
+      attachments: ["first", "second"].map(name => ({
+        name: name + ".txt", mimeType: "text/plain", data: btoa(name), thumbnail: btoa("preview"),
+      })),
+    };
+    const tables = ["sa_documents", "sa_document_parts", "sa_files", "sa_file_parts"];
+    const snapshot = async () => Promise.all(tables.map(table =>
+      storage.exec("SELECT * FROM " + table + " WHERE id=? ORDER BY rowid", id)));
+    const before = await snapshot();
+    const connection = connect(await upgrade({ thread: id, tenant: "tenant-1", tree: "unused" }, "", { token: owner }));
+    socket = connection.ws;
+    await frameUntil(connection, f => f.type === "thread_status");
+    for (const [table, condition] of [
+      ["sa_file_parts", "NEW.path LIKE '%/second.txt'"],
+      ["sa_document_parts", "NEW.kind='queue' AND NEW.part=1"],
+    ]) {
+      await storage.exec(`CREATE TRIGGER reject_input AFTER INSERT ON ${table}
+        WHEN NEW.id='${id}' AND ${condition} BEGIN SELECT RAISE(ABORT,'storage-fault-marker'); END`);
+      const failed = await managed(messages, owner, "POST", input);
+      assert.equal(failed.status, 500, table);
+      assert(!JSON.stringify(failed.body).includes("storage-fault-marker"));
+      await storage.exec("DROP TRIGGER reject_input");
+      assert.deepEqual(await snapshot(), before);
+      assert.deepEqual(await managed(messages), history);
+    }
+    socket.send("stream_ping");
+    await frameUntil(connection, f => f === "stream_pong");
+    assert.equal(connection.frames.filter(f => f.type === "message_data").length, 0);
+    socket.close();
+    socket = undefined;
+    await mf.dispose();
+    mf = await start(isolated, false, false, true);
+    assert.deepEqual(await managed(messages), history);
+    const accepted = await managed(messages, owner, "POST", input);
+    assert.equal(accepted.status, 202);
+    let complete;
+    for (let i = 0; i < 80; i++) {
+      complete = await managed(messages);
+      if (complete.body.total === 4 && (await managed(path)).body.status.state === "idle") break;
+      await sleep(25);
+    }
+    assert.equal(complete.body.total, 4);
+    const message = complete.body.messages[2];
+    assert.equal(message.id, accepted.body.messageId);
+    assert(message.content === input.content);
+    assert.equal(message.attachments.length, 2);
+    assert(complete.body.messages[3].content === "handler:" + input.content);
+    for (const [i, attachment] of message.attachments.entries())
+      assert.equal(await (await scopedFile(id, attachment.path)).text(), ["first", "second"][i]);
+
+    // Remove a whole interior part containing only ASCII inside a JSON string.
+    // Concatenating the remaining parts still yields valid UTF-8 and valid JSON.
+    const live = await db();
+    await live.exec("CREATE TABLE saved_part AS SELECT * FROM sa_document_parts WHERE id=? AND kind='messages' AND part=1", id);
+    const [saved] = await live.exec("SELECT length(data) AS n FROM saved_part");
+    assert.equal(saved.n, 256 * 1024);
+    await live.exec("DELETE FROM sa_document_parts WHERE id=? AND kind='messages' AND part=1", id);
+    await mf.dispose();
+    mf = await start(isolated, false, false, true);
+    assert.equal((await managed(messages, "fixture-visitor")).status, 403);
+    assert.equal((await managed(messages)).status, 500, "must not silently shorten persisted text");
+    assert.equal(await (await scopedFile(id, stored)).text(), "<p>archive</p>");
+    const reopened = await db();
+    await reopened.exec("INSERT INTO sa_document_parts SELECT * FROM saved_part");
+    await reopened.exec("UPDATE sa_document_parts SET data=substr(data,1,100) WHERE id=? AND kind='messages' AND part=1", id);
+    assert.equal((await managed(messages)).status, 500, "short interior part");
+    await reopened.exec("INSERT OR REPLACE INTO sa_document_parts SELECT * FROM saved_part");
+    assert.deepEqual(await managed(messages), complete);
+    // Split a two-byte character exactly across the first part boundary,
+    // keeping the byte count unchanged. A per-row UTF-8 decode would fail.
+    const [first] = await reopened.exec("SELECT data FROM sa_document_parts WHERE id=? AND kind='messages' AND part=0", id);
+    const part0 = Buffer.from(first.data).toString("utf8");
+    const contentStart = part0.indexOf(input.content.slice(0, 100));
+    assert(contentStart >= 0 && part0.endsWith("xxx"));
+    const splitAt = part0.length - contentStart - 1;
+    await reopened.exec("UPDATE sa_document_parts SET data=CAST(substr(data,1,262143)||x'c4' AS BLOB) WHERE id=? AND kind='messages' AND part=0", id);
+    await reopened.exec("UPDATE sa_document_parts SET data=CAST(x'81'||substr(data,2) AS BLOB) WHERE id=? AND kind='messages' AND part=1", id);
+    message.content = input.content.slice(0, splitAt) + "ā" + input.content.slice(splitAt + 2);
+    assert.deepEqual(await managed(messages), complete);
+  } finally {
+    socket?.close();
+    await mf?.dispose();
+    await rm(isolated, { recursive: true, force: true });
+    mf = await start(dir);
+  }
+});
