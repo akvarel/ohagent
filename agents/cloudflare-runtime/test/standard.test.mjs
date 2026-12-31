@@ -6378,3 +6378,75 @@ test("retired managed packages preserve authorized snapshots without reactivatin
     mf = await start(dir);
   }
 });
+
+test("incomplete file parts fail closed on client downloads and agent streams across restart", { timeout: 45000 }, async () => {
+  const isolated = await mkdtemp(join(tmpdir(), "ohagent-file-parts-"));
+  await mf.dispose();
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = () => mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const owner = "fixture-owner";
+  try {
+    mf = await start(isolated, false, false, true);
+    const { id, path, stored } = await archiveFixture(owner);
+    const n = 256 * 1024;
+    const bytes = Buffer.concat([Buffer.alloc(n, 17), Buffer.alloc(n, 33), Buffer.from([49, 50, 51])]);
+    const sent = await managed(path + "/messages", owner, "POST", {
+      role: "user", content: "binary", attachments: [
+        { name: "multi.bin", mimeType: "application/octet-stream", data: bytes.toString("base64") },
+        { name: "empty.bin", mimeType: "application/octet-stream", data: "" },
+      ],
+    });
+    assert.equal(sent.status, 202);
+    let history;
+    for (let i = 0; i < 100; i++) {
+      history = await managed(path + "/messages");
+      if (history.body.total === 4 && (await managed(path)).body.status.state === "idle") break;
+      await sleep(20);
+    }
+    const [file, empty] = history.body.messages.find(m => m.id === sent.body.messageId).attachments;
+    const stream = entry => managed(path + "/test/transfer?stream=1&path=" + encodeURIComponent(entry.path));
+    const valid = async () => {
+      assert.deepEqual(Buffer.from(await (await scopedFile(id, file.path)).arrayBuffer()), bytes);
+      assert.deepEqual((await stream(file)).body, [[0,3,false,n,17],[1,3,false,n,33],[2,3,true,3,49]]);
+      const blank = await scopedFile(id, empty.path);
+      assert.equal(blank.status, 200);
+      assert.equal((await blank.arrayBuffer()).byteLength, 0);
+      assert.deepEqual((await stream(empty)).body, [[0,1,true,0,null]]);
+    };
+    const broken = async (label, entry = file) => {
+      const response = await scopedFile(id, entry.path);
+      assert.equal(response.status, 500, label);
+      assert.equal((await response.json()).error.code, "endpoint_failed");
+      assert.equal((await stream(entry)).status, 500, label);
+      assert.equal((await managed(path + "/fs" + entry.path, "fixture-visitor")).status, 403);
+      assert.equal(await (await scopedFile(id, stored)).text(), "<p>archive</p>");
+      assert.deepEqual(await managed(path + "/messages"), history);
+    };
+    await valid();
+    await (await db()).exec("UPDATE sa_file_parts SET data=substr(data,1,2) WHERE id=? AND path=? AND part=2", id, file.path);
+    await broken("short final chunk");
+    await (await db()).exec("UPDATE sa_file_parts SET data=x'313233' WHERE id=? AND path=? AND part=2", id, file.path);
+    await (await db()).exec("DELETE FROM sa_file_parts WHERE id=? AND path=? AND part=1", id, file.path);
+    await mf.dispose();
+    mf = await start(isolated, false, false, true);
+    await broken("missing middle on restart");
+    await (await db()).exec("INSERT INTO sa_file_parts VALUES(?,?,1,?)", id, file.path, Uint8Array.from(bytes.subarray(n, 2 * n)).buffer);
+    await valid();
+    const storage = await db();
+    await storage.exec("UPDATE sa_file_parts SET part=3 WHERE id=? AND path=? AND part=2", id, file.path);
+    await broken("same number of rows but wrong final index");
+    await storage.exec("UPDATE sa_file_parts SET part=2,data='123' WHERE id=? AND path=? AND part=3", id, file.path);
+    await broken("same length but not a blob");
+    await storage.exec("UPDATE sa_file_parts SET data=x'313233' WHERE id=? AND path=? AND part=2", id, file.path);
+    for (const entry of [file, empty]) {
+      await (await db()).exec("INSERT INTO sa_file_parts VALUES(?,?,9,x'01')", id, entry.path);
+      await broken("extra part", entry);
+      await (await db()).exec("DELETE FROM sa_file_parts WHERE id=? AND path=? AND part=9", id, entry.path);
+    }
+    await valid();
+  } finally {
+    await mf?.dispose();
+    await rm(isolated, { recursive: true, force: true });
+    mf = await start(dir);
+  }
+});

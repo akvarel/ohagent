@@ -2004,6 +2004,26 @@ directory, live migration, replay guarantee or upgrade of active jobs.
 Quiesce work before retiring packages; discovery probes each configured
 scope and has not been load tested for large inventories.
 
+### File reads after partial storage loss
+
+[Thread Client API §§3.2 and 14](https://standardagentspec.org/0.2.0/specification/threads/client-api/):
+a missing file is a 404, but an existing file with incomplete SQLite data
+is a storage failure, not a successful download padded with zero bytes.
+Buffered reads and agent streams check the declared size, exact contiguous
+part indices, BLOB types and byte lengths before returning data. The layout
+query reads at most the expected part count plus one, without materializing
+all bytes in JS. Streams recheck the size of each fetched part after yields.
+
+Workerd tests use a real managed upload with three parts and an empty
+sibling. Short tail, missing middle across restart, displaced final index,
+same-length text and extra rows (including on the empty file) fail both
+download and agent stream with 500. Unauthorized access remains denied;
+history and an independent file survive. Restoring the parts recovers
+the original bytes and chunk boundaries, including one empty stream chunk
+for a valid zero-byte file. This is structural validation, not a checksum,
+a consistent snapshot across concurrent same-size overwrites, automatic
+repair or evidence about remote file backends.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |

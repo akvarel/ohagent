@@ -69,9 +69,29 @@ export class SqliteThreadFiles {
       return this.set(this.make(p, false, bytes.length, opts, type));
     });
   }
+  // Check the entire layout before exposing bytes, including to a streaming
+  // reader. Keep the preflight bounded and avoid loading all blobs into JS.
+  private checkParts(record: FileRecord) {
+    if (!Number.isSafeInteger(record.size) || record.size < 0 || record.size > MAX_FILE)
+      throw Error("Invalid thread file size");
+    const count = Math.ceil(record.size / CHUNK);
+    let next = 0;
+    for (const row of this.sql.exec<{ part: number; size: number; kind: string }>(
+      "SELECT part,length(data) AS size,typeof(data) AS kind FROM sa_file_parts WHERE id=? AND path=? ORDER BY part LIMIT ?",
+      this.root, record.path, count + 1,
+    )) {
+      if (next >= count || row.part !== next || row.kind !== "blob" ||
+          row.size !== Math.min(CHUNK, record.size - next * CHUNK))
+        throw Error("Invalid thread file part");
+      next++;
+    }
+    if (next !== count) throw Error("Incomplete thread file");
+    return count;
+  }
   readFile(p: string): ArrayBuffer | null {
     const record = this.statFile(p);
     if (!record || record.isDirectory) return null;
+    this.checkParts(record);
     const out = new Uint8Array(record.size);
     for (const row of this.sql.exec<{ part: number; data: ArrayBuffer }>(
       "SELECT part,data FROM sa_file_parts WHERE id=? AND path=? ORDER BY part", this.root, record.path,
@@ -81,12 +101,16 @@ export class SqliteThreadFiles {
   async *readFileStream(p: string, opts: { signal?: AbortSignal } = {}): AsyncGenerator<FileChunk> {
     const record = this.statFile(p);
     if (!record || record.isDirectory) throw Error("Thread file not found");
-    const totalChunks = Math.max(1, Math.ceil(record.size / CHUNK));
+    if (opts.signal?.aborted) return;
+    const totalChunks = Math.max(1, this.checkParts(record));
     for (let index = 0; index < totalChunks; index++) {
       if (opts.signal?.aborted) return;
       const row = this.sql.exec<{ data: ArrayBuffer }>("SELECT data FROM sa_file_parts WHERE id=? AND path=? AND part=?",
         this.root, record.path, index).toArray()[0];
-      if (!row && record.size) throw Error("Thread file changed during streaming");
+      // The consumer may have yielded control since the layout check.
+      if (record.size && (!(row?.data instanceof ArrayBuffer) ||
+          row.data.byteLength !== Math.min(CHUNK, record.size - index * CHUNK)))
+        throw Error("Thread file changed during streaming");
       yield { data: new Uint8Array(row?.data ?? new ArrayBuffer(0)), index, totalChunks, isLast: index + 1 === totalChunks };
     }
   }

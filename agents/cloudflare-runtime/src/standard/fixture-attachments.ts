@@ -150,6 +150,14 @@ export const transferFile = defineThreadEndpoint(async (req, state) => {
   const path = params.get("path");
   if (!path || !(path === sourcePath || path.startsWith("/attachments/"))) return Response.json(null, { status: 404 });
   const file = await state.statFile(path);
+  if (params.get("stream") === "1") {
+    const stream = await state.readFileStream(path);
+    if (!stream) return Response.json(null, { status: 404 });
+    const chunks = [];
+    for await (const chunk of stream)
+      chunks.push([chunk.index, chunk.totalChunks, chunk.isLast, chunk.data.length, chunk.data[0] ?? null]);
+    return Response.json(chunks);
+  }
   const bytes = await state.readFile(path);
   if (!file || !bytes) return Response.json(null, { status: 404 });
   return Response.json({ name: file.name, size: file.size, mimeType: file.mimeType, metadata: file.metadata,
