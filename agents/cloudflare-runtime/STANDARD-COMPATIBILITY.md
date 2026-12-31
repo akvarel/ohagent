@@ -2087,6 +2087,25 @@ lists are rejected without detachment. This is not a full web-platform
 serializer: no DOMException, transfer support, general proxy detection,
 boxed primitive parity or all exotic objects are claimed.
 
+### QuickJS runtime error locations
+
+[Code Execution §4.2](https://standardagentspec.org/0.2.0/specification/threads/code-execution/#42-codeexecutionerror):
+each run records the entry and loaded relative source labels separately
+from injected binding modules. Runtime diagnostics now map each recognized
+QuickJS frame to its own prefix length, not the entry prefix for every
+file. The first recognized guest frame supplies the error filename. Both
+the structured position and stack use original 1-based coordinates for
+unchanged source, including TypeScript whose erasure was a no-op. For
+transformed units the label remains but generated positions are omitted.
+A runtime error does not receive a link-failure specifier.
+
+Workerd covers entry evaluation, static and dynamic dependencies, a
+re-exported function throwing inside a nested module with an entry caller,
+changed and unchanged TypeScript, and an imported host function throwing
+with a private stack marker. This does not implement source maps or promise
+positions for unrecognized frame formats. Guest-authored diagnostics are
+not trusted provenance.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |

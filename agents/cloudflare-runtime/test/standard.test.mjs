@@ -6648,3 +6648,30 @@ test("QuickJS guest structuredClone is available in TS dependencies and rejects 
   assert.equal(body.status, "success", JSON.stringify(body.error));
   assert.deepEqual(body.result, { error: true, map: true, rejected: true, retained: true });
 });
+
+test("QuickJS runtime locations distinguish source modules from generated wrappers", async () => {
+  const id = await make("handler_probe");
+  for (const [scenario, filename, line, column, message] of [
+    ["js-entry", "src/main.js", 2, 16, "entry"],
+    ["unchanged", "src/unchanged.ts", 1, 16, "unchanged"],
+    ["js-relative", "./src/bad.js", 2, 16, "relative"],
+    ["js-nested", "./src/lib/b.js", 3, 23, "nested"],
+    ["js-dynamic", "./src/bad.js", 1, 16, "dynamic"],
+    ["ts-relative", "./src/a.ts", undefined, undefined, "typed"],
+    ["js-bridge", "src/main.js", 2, 26, "bridge"],
+  ]) {
+    const { status, body } = await endpoint(id, "/test/code/runtime-" + scenario, { token: "fixture-owner" });
+    assert.equal(status, 200);
+    assert.equal(body.status, "error", scenario);
+    assert.equal(body.error.message, message);
+    assert.equal(body.error.filename, filename, scenario);
+    assert.equal(body.error.line, line, scenario);
+    assert.equal(body.error.column, column, scenario);
+    assert.equal(body.error.specifier, undefined);
+    const stack = body.error.stack;
+    assert(!stack.includes("private-host-frame") && !stack.includes("ohagent-bindings"));
+    if (line) assert(stack.split("\n")[0].includes(filename + ":" + line + ":" + column), stack);
+    else assert(!/:\d+:\d+/.test(stack.split("\n")[0]), stack);
+    if (scenario === "js-nested") assert(stack.includes("sandbox:src/main.js:2:26"), stack);
+  }
+});

@@ -23,7 +23,7 @@ import { subpromptAttachmentPatch } from "./subprompt-attachment-patch.mjs";
 import { subpromptContextPatch } from "./subprompt-context-patch.mjs";
 import { providerHistoryPatch } from "./provider-history-patch.mjs";
 import { immediateBootstrapPatch } from "./immediate-bootstrap-patch.mjs";
-import { sandboxDiagnosticPatch } from "./sandbox-diagnostic-patch.mjs";
+import { sandboxDiagnosticPatch, sandboxSourceUnitsPatch } from "./sandbox-diagnostic-patch.mjs";
 import { sandboxBindingsPatch } from "./sandbox-bindings-patch.mjs";
 import { sandboxTransferPatch } from "./sandbox-transfer-patch.mjs";
 import { sandboxBinaryPatch } from "./sandbox-binary-patch.mjs";
@@ -444,6 +444,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     } } : options.globals ?? {};`);
       source = sandboxDiagnosticPatch(source, replace);
       source = sandboxBindingsPatch(source, replace);
+      source = sandboxSourceUnitsPatch(source, replace);
       source = sandboxTransferPatch(source, replace);
       source = sandboxBinaryPatch(source, replace);
       source = sandboxRecordPatch(source, replace);

@@ -113,6 +113,26 @@ const moduleCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
 };
 
 const syntaxCases: Record<string, readonly [string, CodeExecutionOptions]> = {
+  "runtime-unchanged": ["throw new Error('unchanged');", { filename: "src/unchanged.ts" }],
+  "runtime-js-entry": ["const prefix = 1;\nthrow new Error('entry');",
+    { filename: "src/main.js", language: "javascript" }],
+  "runtime-js-relative": ['import "./bad.js"; export default 1;',
+    { filename: "src/main.js", language: "javascript", modules: { "./src/bad.js": "const n = 1;\nthrow new Error('relative');" } }],
+  "runtime-js-nested": ['import { fail } from "./a.js";\nexport default () => fail();',
+    { filename: "src/main.js", language: "javascript", modules: {
+      "./src/a.js": 'export { fail } from "./lib/b.js";',
+      "./src/lib/b.js": "export function fail() {\n  const n = 1;\n  throw new RangeError('nested');\n}",
+    } }],
+  "runtime-js-dynamic": ['export default async () => await import("./bad.js");',
+    { filename: "src/main.js", language: "javascript", modules: { "./src/bad.js": "throw new Error('dynamic');" } }],
+  "runtime-ts-relative": ['import { fail } from "./a.ts"; export default () => fail();',
+    { filename: "src/main.ts", modules: { "./src/a.ts": "export function fail(): never { throw new Error('typed'); }" } }],
+  "runtime-js-bridge": ['import { fail } from "api";\nexport default () => fail();',
+    { filename: "src/main.js", language: "javascript", imports: { api: { fail() {
+      const error = new Error("bridge");
+      error.stack = "private-host-frame";
+      throw error;
+    } } } }],
   "syntax-js-entry": ["const prefix = 1;\nexport const value = ;",
     { filename: "src/main.js", language: "javascript" }],
   "syntax-ts-entry": ["const prefix: number = 1;\nexport const value: number = ;",
