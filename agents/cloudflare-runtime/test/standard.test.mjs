@@ -6629,3 +6629,22 @@ for (const queued of [false, true]) test(
     mf = await start(dir);
   }
 });
+
+test("QuickJS guest structuredClone preserves local graphs without transferring host functions", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/guest-clone", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.status, "success", JSON.stringify(body.error));
+  assert.deepEqual(body.result, { graph: true, binary: true, record: true, sparse: true, special: true,
+    denied: Array(5).fill("DataCloneError"), propagated: true, clean: true });
+  assert.deepEqual(body.logs, []);
+  assert.deepEqual(body.reports, []);
+});
+
+test("QuickJS guest structuredClone is available in TS dependencies and rejects ownership transfer", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/guest-clone-module", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.status, "success", JSON.stringify(body.error));
+  assert.deepEqual(body.result, { error: true, map: true, rejected: true, retained: true });
+});

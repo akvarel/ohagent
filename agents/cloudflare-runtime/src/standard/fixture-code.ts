@@ -4,6 +4,56 @@ import { Buffer } from "node:buffer";
 
 // Fixed synthetic programs only. Requests cannot supply code or options.
 const exportCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
+  "guest-clone-module": [`
+    import { duplicate } from "./copy.ts";
+    const original = new TypeError("local");
+    original.cause = original;
+    const clone = duplicate(original);
+    const memory = new Uint8Array([5, 6, 7]);
+    let rejected = false;
+    try { structuredClone(memory, { transfer: [memory.buffer] }); }
+    catch (error) { rejected = error.name === "DataCloneError"; }
+    const graph = new Map();
+    graph.set(graph, graph);
+    const other = duplicate(graph);
+    export default { error: clone instanceof TypeError && clone !== original &&
+      clone.message === "local" && clone.cause === clone,
+      map: other.get(other) === other, rejected, retained: memory.byteLength === 3 && memory[0] === 5 };
+  `, { modules: { "./copy.ts": "export const duplicate = <T>(value: T) => structuredClone(value);" } }],
+  "guest-clone": [`
+    import { probe } from "fixture";
+    const source = { n: 1 };
+    const buffer = new ArrayBuffer(16);
+    const bytes = new Uint8Array(buffer, 3, 5);
+    bytes[0] = 9;
+    const sparse = new Array(8);
+    sparse[5] = source;
+    const root = { source, sparse, buffer, bytes, view: new DataView(buffer, 3, 2),
+      map: new Map([[source, new Set([source])]]), date: new Date(42), regex: /ok/gi,
+      number: -0, big: 42n, absent: undefined, ["__proto__"]: source };
+    root.self = root;
+    root.regex.lastIndex = 2;
+    const copy = structuredClone(root);
+    copy.source.n = 7;
+    copy.view.setUint8(0, 4);
+    const denied = [];
+    for (const value of [probe, () => 1, Promise.resolve(1), Symbol("x"), new WeakMap()]) {
+      try { structuredClone({ nested: value }); } catch (e) { denied.push(e.name); }
+    }
+    const marker = new Error("getter");
+    let propagated = false;
+    try { structuredClone({ get key() { throw marker; } }); } catch (error) { propagated = error === marker; }
+    export default {
+      graph: copy.self === copy && copy.map.get(copy.source).has(copy.source) && copy.source !== source && source.n === 1,
+      binary: copy.bytes.buffer === copy.view.buffer && copy.buffer === copy.bytes.buffer && copy.buffer !== buffer &&
+        copy.bytes[0] === 4 && bytes[0] === 9 && copy.bytes.byteOffset === 3 && copy.bytes.length === 5,
+      record: Object.hasOwn(copy, "__proto__") && copy.__proto__ === copy.source && Object.getPrototypeOf(copy) === Object.prototype,
+      sparse: !(0 in copy.sparse) && copy.sparse[5] === copy.source && copy.sparse.length === 8,
+      special: copy.date.getTime() === 42 && copy.regex.flags === "gi" && copy.regex.lastIndex === 0 &&
+        Object.is(copy.number, -0) && copy.big === 42n && Object.hasOwn(copy, "absent"),
+      denied, propagated, clean: typeof process === "undefined" && typeof fetch === "undefined",
+    };
+  `, { language: "javascript", imports: { fixture: { probe: () => { throw Error("not callable during clone"); } } } }],
   value: ["export default 42"],
   callable: ["export default function total(a: number, b: number) { return a + b; }", { execute: { args: [20, 22] } }],
   named: ["export const product = (a: number, b: number) => a * b;", { execute: { fn: "product", args: [6, 7] } }],

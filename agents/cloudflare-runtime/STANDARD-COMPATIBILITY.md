@@ -2068,6 +2068,25 @@ one invocation of the interrupted stream. These checks cover a transient
 terminal write fault, not persistent outages, all parent/child settlement
 paths or cancellation of arbitrary native side effects.
 
+### Guest-local structuredClone
+
+[Code Execution §6.1](https://standardagentspec.org/0.2.0/specification/threads/code-execution/#61-no-host-capabilities-on-globalthis):
+the QuickJS bootstrap installs a copy-only structuredClone in each guest.
+It uses guest constructors and creates no bridge, RPC or host capability.
+It is separate from the boundary codec: local values need not cross to
+the host to be copied. Function proxies are not cloned.
+
+Workerd tests exercise JavaScript entry and TypeScript dependency calls,
+cycles and aliases across records, sparse arrays, Map and Set, a self-keyed
+Map, own __proto__ data, signed zero, BigInt, undefined, Date, RegExp,
+cyclic TypeError cause, shared ArrayBuffer with overlapping Uint8Array
+and DataView, and independent source mutations. Getter exceptions retain
+identity. Tested functions (including a bridged import), symbols, promises
+and WeakMap produce a guest error named DataCloneError. Nonempty transfer
+lists are rejected without detachment. This is not a full web-platform
+serializer: no DOMException, transfer support, general proxy detection,
+boxed primitive parity or all exotic objects are claimed.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
