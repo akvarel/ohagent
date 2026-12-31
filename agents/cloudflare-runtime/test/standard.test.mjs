@@ -2976,8 +2976,8 @@ function connect(response) {
   return { ws, frames };
 }
 
-async function frameUntil(connection, test) {
-  const stop = Date.now() + 3500;
+async function frameUntil(connection, test, timeout = 3500) {
+  const stop = Date.now() + timeout;
   while (Date.now() < stop) {
     const found = connection.frames.find(test);
     if (found) return found;
@@ -6543,6 +6543,85 @@ test("chunked client messages roll back failed acceptance and reject gaps even i
     await reopened.exec("UPDATE sa_document_parts SET data=CAST(x'81'||substr(data,2) AS BLOB) WHERE id=? AND kind='messages' AND part=1", id);
     message.content = input.content.slice(0, splitAt) + "ā" + input.content.slice(splitAt + 2);
     assert.deepEqual(await managed(messages), complete);
+  } finally {
+    socket?.close();
+    await mf?.dispose();
+    await rm(isolated, { recursive: true, force: true });
+    mf = await start(dir);
+  }
+});
+
+for (const queued of [false, true]) test(
+  "Stop survives a failed terminal status commit in the same isolate, queued successor: " + queued, async () => {
+  const isolated = await mkdtemp(join(tmpdir(), "ohagent-stop-commit-"));
+  await mf.dispose();
+  const owner = "fixture-owner";
+  let socket;
+  try {
+    mf = await start(isolated, false, false, true);
+    const made = await managed("/threads", owner, "POST", { agent_id: "ohagent-standard-fixture/probe" });
+    assert.equal(made.status, 200);
+    const id = made.body.threadId, path = "/threads/" + id;
+    const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+    const storage = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const read = async kind => JSON.parse((await storage.exec("SELECT payload FROM sa_documents WHERE id=? AND kind=?", id, kind))[0].payload);
+    const c = connect(await upgrade({ thread: id, tenant: "tenant-1", tree: "unused" }, "", { token: owner }));
+    socket = c.ws;
+    const accepted = await managed(path + "/messages", owner, "POST", { role: "user", content: "stream-stop-fixture" });
+    assert.equal(accepted.status, 202);
+    const delta = await frameUntil(c, f => f.type === "message_chunk");
+    const running = (await managed(path)).body.status;
+    assert.equal(running.state, "running");
+    const successor = queued ? await managed(path + "/messages", owner, "POST",
+      { role: "user", content: "independent successor" }) : null;
+    if (successor) assert.equal(successor.status, 202);
+    await storage.exec(`CREATE TRIGGER fail_stop_status AFTER INSERT ON sa_documents
+      WHEN NEW.id='${id}' AND NEW.kind='thread' AND json_extract(NEW.payload,'$.status.reason')='aborted_by_user'
+      BEGIN SELECT RAISE(ABORT,'stop settlement fault'); END`);
+    const stop = () => managed(path + "/stop", owner, "POST");
+    assert.deepEqual(await stop(), { status: 200, body: { status: "stopped" } });
+    const failed = await frameUntil(c, f => f.type === "message_data" && f.message_id === delta.message_id && f.data.status === "failed");
+    assert.equal(failed.data.content, "visible ");
+    assert.equal(await read("user_stop_since"), running.since);
+    assert.deepEqual((await read("thread")).status, running);
+    assert.equal(await read("model_draft"), null);
+    assert(!c.frames.some(f => f.type === "thread_status" && f.status.reason === "aborted_by_user"));
+    await storage.exec("DROP TRIGGER fail_stop_status");
+    // No second Stop or eviction. For the queued case, let the durable
+    // watchdog alone recover the old turn and then start the successor.
+    if (!successor) assert.equal((await managed(path + "/test/stream-recovery")).body, 1);
+    const terminal = await frameUntil(c, f => f.type === "thread_status" && f.status.state !== "running" &&
+      ["aborted_by_user", "execution_lost"].includes(f.status.reason), 8000);
+    assert.equal(terminal.status.reason, "aborted_by_user");
+    assert.equal(terminal.status.state, "idle");
+    if (successor) {
+      await frameUntil(c, f => f.type === "message_data" && f.data.content === "fixture-ok");
+      await frameUntil(c, f => f.type === "thread_status" && f.status.state === "idle" &&
+        c.frames.indexOf(f) > c.frames.indexOf(terminal));
+    }
+    const final = (await managed(path)).body.status;
+    if (!successor) assert.deepEqual(final, terminal.status);
+    assert.equal(final.state, "idle");
+    const page = await managed(path + "/messages");
+    assert.deepEqual(page.body.messages.slice(0, 2).map(m => m.id), [accepted.body.messageId, delta.message_id]);
+    assert.equal(page.body.total, successor ? 4 : 2);
+    if (successor) {
+      assert.equal(page.body.messages[2].id, successor.body.messageId);
+      assert.equal(page.body.messages[3].content, "fixture-ok");
+    }
+    assert.deepEqual(page.body.messages[1], failed.data);
+    const prior = c.frames.length;
+    assert.equal((await stop()).status, 200);
+    socket.send("stream_ping");
+    await frameUntil(c, f => f === "stream_pong");
+    assert.deepEqual(c.frames.slice(prior), ["stream_pong"]);
+    socket.close();
+    socket = undefined;
+    await mf.dispose();
+    mf = await start(isolated);
+    assert.deepEqual((await managed(path)).body.status, final);
+    assert.deepEqual(await managed(path + "/messages"), page);
+    assert.equal((await managed(path + "/test/stream-recovery")).body, 1);
   } finally {
     socket?.close();
     await mf?.dispose();

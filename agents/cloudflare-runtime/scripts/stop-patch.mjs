@@ -2,7 +2,22 @@
 // Keep its reason on the exact active execution and pass the existing signal
 // to model I/O and guest code without clearing queued work.
 export function stopPatch(part, source, replace) {
+  // The host reuses Thread instances across pumps. If the SQLite write
+  // fails, keep the old running timestamp so recovery still recognizes
+  // its durable Stop marker. Only publish an acknowledged status.
+  if (part === "thread") return replace(source,
+    `    setStatusRecord(status) {
+        this.data.status = status;
+        this.save();`,
+    `    setStatusRecord(status) {
+        this.store.save({ ...this.data, status });
+        this.data.status = status;`);
   if (part !== "runtime") return source;
+  // If Stop settlement rolled back, the watchdog (or the next pump)
+  // must settle that exact run before a successor clears its Stop marker.
+  source = replace(source,
+    "            if (queued.length && !thread.data.terminated) {",
+    "            if (queued.length && !thread.data.terminated && !(execution.userAborted && thread.data.status.state === 'running')) {");
   source = replace(source, "    requestSessionStop(thread, options) {", `    abortByUser(threadId) {
         const run = this.executions.get(threadId);
         if (!run || run.userAborted || run.thread.data.status.state !== 'running') return;

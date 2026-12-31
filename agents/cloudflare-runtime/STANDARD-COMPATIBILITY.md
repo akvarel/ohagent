@@ -2047,6 +2047,27 @@ not changed. This does not detect arbitrary valid same-size substitutions,
 prove crash recovery at every commit boundary, or deduplicate a retry
 after an ambiguous response to a successful write.
 
+### Stop recovery after a rolled-back terminal status
+
+[Thread Client API §§15–16](https://standardagentspec.org/0.2.0/specification/threads/client-api/):
+a cooperative streamed provider stops after publishing a partial response.
+A SQLite AFTER INSERT trigger rejects the terminal thread status after
+the failed message has committed. The status setter now saves the candidate
+before replacing the cached status or publishing a frame. The old running
+timestamp therefore still matches the durable Stop marker on the next
+pump. A queued successor cannot clear that marker through automatic
+restart while an aborted run still has a running status.
+
+Workerd exercises recovery in the same isolate after lifting the fault:
+an endpoint wakes the empty-queue case; the watchdog alone recovers the
+queued case. Both publish idle with reason aborted_by_user, not execution_lost.
+The original partial response remains failed under the same ID; the queued
+successor, if present, follows with one reply. A repeated idle Stop emits
+no update, and another restart preserves exact history, final status and
+one invocation of the interrupted stream. These checks cover a transient
+terminal write fault, not persistent outages, all parent/child settlement
+paths or cancellation of arbitrary native side effects.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
