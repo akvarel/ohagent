@@ -11,7 +11,7 @@ import type { RuntimeEvent } from "./.engine/contract.js";
 import type { RuntimeOptions } from "./.engine/runtime.js";
 import type { Thread } from "./.engine/thread.js";
 import type { CreateThreadInput, ThreadStore } from "./.engine/store.js";
-import { GLOBAL_SCOPE, publicAgentId, registerCatalog } from "./registry";
+import { GLOBAL_SCOPE, packageName, publicAgentId, registerCatalog } from "./registry";
 import type { LocalModule, PackedModule } from "./registry";
 import { SqliteThreadStore } from "./store";
 import { privateSkillShard, skillMutation, skillNamespace, SqliteSkillLibrary } from "./skills";
@@ -32,6 +32,9 @@ export interface StandardEndpointIngress {
   // Optional fixture catalog/directory. The application supplies a tenant for
   // a verified identity; do not let an external caller select the partition.
   managedTenant?(caller: ThreadUser, env: StandardEnv): string | Promise<string>;
+  // Trusted deployment inventory only. These package IDs have no executable
+  // registration; expose existing managed snapshots, not arbitrary shards.
+  archivedManagedPackages?: readonly string[];
   managedAdmin?(caller: ThreadUser, env: StandardEnv): boolean | Promise<boolean>;
   // Optional trusted synchronous account-environment authority. The scope
   // is the thread's persisted owner and canonical managed tenant, never
@@ -445,6 +448,12 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
   if (!/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/.test(prefix)) throw Error("Invalid thread endpoint prefix");
   if (packages.has(GLOBAL_SCOPE)) throw Error("Reserved local definition scope");
   const scopeIds = [...packages.keys(), ...(local ? [GLOBAL_SCOPE] : [])];
+  const archived = new Set(ingress?.archivedManagedPackages ?? []);
+  for (const pkg of archived) {
+    if (typeof pkg !== "string" || !packageName.test(pkg) || packages.has(pkg))
+      throw Error("Invalid or installed managed archive package");
+    scopeIds.push(pkg);
+  }
   const routes = new Map<string, { threadEndpoints?: LocalModule["threadEndpoints"] }>(packages);
   if (local) routes.set(GLOBAL_SCOPE, local);
   const matchEndpoint = registerEndpoints(routes);
@@ -752,7 +761,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
 
     managedOwner(threadId: string) {
       const record = this.#store.load(threadId);
-      return record ? { owner: record.user_id } : null;
+      return record ? { owner: record.user_id, terminated: record.terminated !== null } : null;
     }
 
     async #deleteManagedThread(threadId: string, injectedFailure: boolean) {
@@ -1108,12 +1117,22 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
             const matches = await Promise.all(scopeIds.map(async pkg => {
               const shard = trees.getByName(managedName(tenant, pkg));
               const row = await shard.managedOwner(thread);
-              return row ? { shard, owner: row.owner } : null;
+              return row ? { shard, ...row, archived: archived.has(pkg) } : null;
             }));
+            // Never authorize one shard using a colliding thread in another.
+            if (matches.filter(Boolean).length > 1)
+              return endpointError(503, "ambiguous_thread", "Thread location is ambiguous");
             const match = matches.find(row => row !== null);
             if (match) {
               stub = match.shard;
               threadAccess = match.owner === caller.id || Boolean(await ingress.managedAdmin?.(caller, env));
+              if (match.archived) {
+                if (!threadAccess) return endpointError(403, "forbidden", "Thread access is denied");
+                if (match.terminated && req.method === "POST" && parsed.path.length === 1 && parsed.path[0] === "messages")
+                  return endpointError(423, "thread_terminated", "Thread cannot accept work");
+                if (req.method !== "GET" || !(manage || hasClientMessageRoute(parsed.path)))
+                  return endpointError(403, "thread_archived", "Archived threads are read-only");
+              }
             }
           }
           if (manage && stub) {

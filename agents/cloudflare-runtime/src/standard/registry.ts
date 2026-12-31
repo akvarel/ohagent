@@ -17,7 +17,7 @@ export type PackedModule = Definitions & {
   __meta: { packageId: string; version: string; entryAgents: string[]; packedAt: number; parentHooks?: Record<string, ParentHookRequirement[]> };
 };
 const definitionName = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
-const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+export const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
 const discoveredSource = Symbol("discovered source");
 type VerifiedPack = PackedModule & { [discoveredSource]?: "npm" | "local" };

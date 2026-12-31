@@ -11,7 +11,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 
 const bundle = fileURLToPath(new URL("../.bundle/standard/", import.meta.url));
 let mf, dir, num = 0;
-async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff, deferScopedKick = false, pauseQueuedHandoffResult = false, accountScopeVersion = "off") {
+async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shortWatchdog = pauseHandoff, deferScopedKick = false, pauseQueuedHandoffResult = false, accountScopeVersion = "off", rollout = "normal") {
   const wasm = (await readdir(bundle)).find(entry => entry.endsWith(".wasm"));
   assert(wasm, "Wasm must be statically bundled");
   return new Miniflare({
@@ -28,7 +28,7 @@ async function start(root, pauseHandlerClaim = false, pauseHandoff = false, shor
         FIXTURE_SHORT_WATCHDOG: shortWatchdog ? "yes" : "no",
         FIXTURE_DEFER_SCOPED_KICK: deferScopedKick ? "yes" : "no",
         FIXTURE_PAUSE_QUEUED_HANDOFF_RESULT: pauseQueuedHandoffResult ? "yes" : "no",
-        FIXTURE_ACCOUNT_SCOPE_VERSION: accountScopeVersion },
+        FIXTURE_ROLLOUT: rollout, FIXTURE_ACCOUNT_SCOPE_VERSION: accountScopeVersion },
     }),
     resourcePersistencePath: root,
     unsafeInspectDurableObjects: shortWatchdog,
@@ -6220,6 +6220,27 @@ test("relationship traversal cannot read or write another thread's durable KV", 
   }
 });
 
+async function archiveFixture(owner) {
+  const made = await managed("/threads", owner, "POST", { agent_id: "ohagent-standard-fixture/handler_probe" });
+  assert.equal(made.status, 200);
+  const id = made.body.threadId, path = "/threads/" + id;
+  const input = { role: "user", content: "archive", attachments: [
+    { name: "Rīga #1.html", mimeType: "text/html", data: btoa("<p>archive</p>") },
+  ] };
+  const accepted = await managed(path + "/messages", owner, "POST", input);
+  assert.equal(accepted.status, 202);
+  let history;
+  for (let i = 0; i < 100; i++) {
+    history = await managed(path + "/messages");
+    if (history.body.total === 2 && (await managed(path)).body.status.state === "idle") break;
+    await sleep(20);
+  }
+  assert.deepEqual(history.body.messages.map(m => m.content), ["archive", "handler:archive"]);
+  const stored = history.body.messages[0].attachments[0].path.split("/").map(encodeURIComponent).join("/");
+  const meta = await managed(path);
+  return { id, path, input, accepted, history, stored, meta };
+}
+
 test("archived client history and files survive a package version conflict without enabling execution", async () => {
   const isolated = await mkdtemp(join(tmpdir(), "ohagent-archive-"));
   await mf.dispose();
@@ -6228,23 +6249,7 @@ test("archived client history and files survive a package version conflict witho
   const owner = "fixture-owner";
   try {
     mf = await start(isolated, false, false, true);
-    const made = await managed("/threads", owner, "POST", { agent_id: "ohagent-standard-fixture/handler_probe" });
-    assert.equal(made.status, 200);
-    const id = made.body.threadId, path = "/threads/" + id;
-    const input = { role: "user", content: "archive", attachments: [
-      { name: "Rīga #1.html", mimeType: "text/html", data: btoa("<p>archive</p>") },
-    ] };
-    const accepted = await managed(path + "/messages", owner, "POST", input);
-    assert.equal(accepted.status, 202);
-    let history;
-    for (let i = 0; i < 100; i++) {
-      history = await managed(path + "/messages");
-      if (history.body.total === 2 && (await managed(path)).body.status.state === "idle") break;
-      await sleep(20);
-    }
-    assert.deepEqual(history.body.messages.map(m => m.content), ["archive", "handler:archive"]);
-    const stored = history.body.messages[0].attachments[0].path.split("/").map(encodeURIComponent).join("/");
-    const meta = await managed(path);
+    const { id, path, input, accepted, history, stored, meta } = await archiveFixture(owner);
     const pin = "ohagent-standard-fixture@0.0.0-retired";
     await (await db()).exec("UPDATE sa_documents SET payload=? WHERE id='' AND kind='package'", JSON.stringify(pin));
     await mf.dispose();
@@ -6283,6 +6288,90 @@ test("archived client history and files survive a package version conflict witho
     assert.equal((await managed(path + "/messages", "fixture-visitor")).status, 403);
     assert.deepEqual(await managed(path + "/messages"), history);
     assert.equal(await (await scopedFile(id, stored)).text(), "<p>archive</p>");
+  } finally {
+    await mf?.dispose();
+    await rm(isolated, { recursive: true, force: true });
+    mf = await start(dir);
+  }
+});
+
+test("retired managed packages preserve authorized snapshots without reactivating agents", async () => {
+  const isolated = await mkdtemp(join(tmpdir(), "ohagent-archive-"));
+  await mf.dispose();
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = () => mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const owner = "fixture-owner";
+  try {
+    mf = await start(isolated, false, false, true);
+    const { id, path, input, accepted, history, stored, meta } = await archiveFixture(owner);
+    const agent_id = meta.body.thread.agent_id;
+    const second = await managed("/threads", owner, "POST", { agent_id });
+    const removed = "/threads/" + second.body.threadId;
+    assert.equal((await managed(removed, owner, "DELETE")).status, 200);
+    const snapshot = async () => (await db()).exec("SELECT kind,payload FROM sa_documents WHERE id=? ORDER BY kind", id);
+    const baseline = await snapshot();
+    const restart = async mode => {
+      await mf.dispose();
+      mf = await start(isolated, false, false, true, false, false, "off", mode);
+    };
+    const filtered = "/threads?agent_id=" + encodeURIComponent(agent_id);
+    for (const mode of ["secondary-update", "absent", "retired", "normal"]) {
+      await restart(mode);
+      const list = await managed(filtered);
+      assert.equal(list.status, 200);
+      assert.equal((await managed(removed)).status, 404);
+      if (mode === "absent") {
+        assert.equal(list.body.total, 0);
+        assert.equal((await managed(path)).status, 404);
+        assert.equal((await managed(path + "/messages")).status, 404);
+        assert.equal((await scopedFile(id, stored)).status, 404);
+        continue;
+      }
+      assert.equal(list.body.total, 1, mode);
+      assert.equal(list.body.threads[0].id, id);
+      assert.deepEqual(await managed(path + "/messages"), history);
+      assert.equal(await (await scopedFile(id, stored)).text(), "<p>archive</p>");
+      assert.equal((await managed(path + "/messages", "fixture-visitor")).status, 403);
+      const actual = await managed(path);
+      if (mode === "retired") {
+        assert.deepEqual(actual.body, { ...meta.body, agent: null });
+        assert.equal(list.body.threads[0].agent.title, "handler_probe");
+        assert.equal((await managed(filtered, "fixture-visitor")).body.total, 0);
+        assert.equal((await managed(filtered, "fixture-owner-other")).body.total, 0);
+        assert.equal((await managed(path, "fixture-owner-other")).status, 404);
+        assert.equal((await managed(path + "/fs" + stored, "fixture-visitor")).status, 403);
+        assert.deepEqual(await managed(path + "/messages", "fixture-admin"), history);
+        assert(!(await managed("/agents")).body.agents.some(agent => agent.id === agent_id));
+        assert.equal((await managed("/threads", owner, "POST", { agent_id })).status, 404);
+        for (const [suffix, method, data] of [["/messages","POST",input], ["/messages/" + accepted.body.messageId,"DELETE"],
+          ["","PATCH",{ tags:["new"] }], ["","DELETE"], ["/stop","POST"], ["/stream","GET"], ["/probe","GET"]]) {
+          const denied = await managed(path + suffix, owner, method, data);
+          assert.equal(denied.status, 403, suffix);
+          assert.equal(denied.body.error.code, "thread_archived");
+        }
+      } else {
+        assert.deepEqual(actual, meta);
+        if (mode === "secondary-update")
+          assert.equal((await managed(path + "/messages", owner, "POST", input)).body.error.code, "package_version_conflict");
+      }
+      if (mode === "retired") {
+        // A stale duplicate directory entry must not shadow the archive.
+        const secondary = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", {
+          name: JSON.stringify(["managed", "tenant-1", "@fixtures/secondary"]),
+        });
+        const row = baseline.find(r => r.kind === "thread");
+        await secondary.exec("INSERT INTO sa_documents VALUES(?, 'thread', ?)", id, row.payload);
+        assert.equal((await managed(path + "/messages")).status, 503);
+        await secondary.exec("DELETE FROM sa_documents WHERE id=? AND kind='thread'", id);
+        const archivedDb = await db();
+        await archivedDb.exec("UPDATE sa_documents SET payload=json_set(payload,'$.terminated',?) WHERE id=? AND kind='thread'",
+          Date.now() * 1000, id);
+        assert.equal((await managed(path + "/messages", owner, "POST", input)).status, 423);
+        assert.deepEqual(await managed(path + "/messages"), history);
+        await archivedDb.exec("UPDATE sa_documents SET payload=? WHERE id=? AND kind='thread'", row.payload, id);
+      }
+      assert.deepEqual(await snapshot(), baseline);
+    }
   } finally {
     await mf?.dispose();
     await rm(isolated, { recursive: true, force: true });

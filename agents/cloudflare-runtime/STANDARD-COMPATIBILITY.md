@@ -1977,6 +1977,33 @@ fallback listing title and preserved history and file. This exercises an
 installed package with a different version, not removal of the entire shard
 from the routing catalog, schema migration or live upgrade coordination.
 
+### Optional managed archive directory (rollout policy, not a new spec clause)
+
+The trusted host can list retired package IDs in
+`StandardEndpointIngress.archivedManagedPackages`. Keep the same managed
+tenant, storage namespace and encryption configuration. This extends only
+the discovery list, never the executable catalog. Invalid, local or still
+installed IDs are rejected; duplicates are collapsed. The owner and
+authorized administrators can list and read thread metadata, history and
+files. Other operations, including streams, packed endpoints, edits and
+deletion, are denied by this archive policy (403; sending to a terminated
+thread still returns 423). An ambiguous direct lookup fails closed (503).
+Use a separate authorized retention process for disposal. Do not treat
+this policy as termination, or a 404 after dropping a scope as erasure.
+
+A workerd restart sequence holds the SQLite state fixed, changes the
+secondary package version (reads available, execution conflict), removes
+the original package registration (no managed discovery or direct read
+without a locator), enables its archive entry (snapshot available, absent
+agent descriptor, no create or dispatch), then restores the original
+catalog. Tests include a deleted control, same owner in another tenant,
+visitor and admin, duplicate-location and terminated-row fixtures, exact
+history/file and retained thread documents. The fixture varies registration
+rather than removing code from the bundle. This is not a production
+directory, live migration, replay guarantee or upgrade of active jobs.
+Quiesce work before retiring packages; discovery probes each configured
+scope and has not been load tested for large inventories.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |

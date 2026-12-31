@@ -1,3 +1,4 @@
+import { env as fixtureBindings } from "cloudflare:workers";
 import { discoveredLocal } from "./.generated-local";
 import { discoveredPacks } from "./.generated-packs";
 import { packValidationFixture } from "./pack-validation-fixture";
@@ -13,14 +14,23 @@ let failedScopedQueue = false;
 let failedEffectClaim = false;
 const directoryProfiles = new Map<string, unknown>();
 
-const host = standardHost(new Map([
-  ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack], [secondaryFixture.__meta.packageId, secondaryFixture],
-]),
+// Vary registration between fresh workerd isolates, never via a request.
+const rollout = (fixtureBindings as { FIXTURE_ROLLOUT?: string }).FIXTURE_ROLLOUT;
+const installed = new Map([
+  ...discoveredPacks, [fixturePack.__meta.packageId, fixturePack] as const,
+  [secondaryFixture.__meta.packageId, secondaryFixture] as const,
+]);
+if (rollout === "retired" || rollout === "absent") installed.delete(fixturePack.__meta.packageId);
+if (rollout === "secondary-update") installed.set(secondaryFixture.__meta.packageId, {
+  ...secondaryFixture, __meta: { ...secondaryFixture.__meta, version: "2.0.0" },
+});
+const host = standardHost(installed,
   (_env, key) => key === "FIXTURE_CARRY_INSTANCE" ? "fixture-instance-carry" : key === "FIXTURE_FLAG_VETO" ? "yes" : key.startsWith("FIXTURE_FLAG_") ? "false" : key === "OPENAI_API_KEY" ? "synthetic-no-network" : key === "FIXTURE_ACCOUNT_ENV" ? "synthetic-instance-3561" : key === "FIXTURE_ACCOUNT_UNAVAILABLE" ? "synthetic-fallback-3581" : undefined,
   // Synthetic routing and identities ONLY. Never expose this fixture or
   // use the test location header as an authorization decision in an app.
   {
     testClientApi: true,
+    archivedManagedPackages: rollout === "retired" ? [fixturePack.__meta.packageId] : [],
     pauseFixtureHandlerClaim(message, env) {
       if ((env as { FIXTURE_PAUSE_HANDLER_CLAIM?: string }).FIXTURE_PAUSE_HANDLER_CLAIM === "yes" &&
           message.content === "handler-pre-claim-fixture") return new Promise<void>(() => {});
