@@ -81,19 +81,24 @@ export function hasClientMessageRoute(path: readonly string[]) {
   return path[0] === "messages" || path[0] === "fs";
 }
 
+/** Authorized, unfenced reads use the stored snapshot, never a replacement agent. */
+export function readClientSnapshot(req: Request, path: readonly string[], id: string, store: SqliteThreadStore) {
+  if (path[0] === "fs" && path.length > 1) return readFile(store, id, path.slice(1));
+  if (path[0] === "messages" && path.length === 1) return listMessages(store, id, new URL(req.url));
+  return endpointError(404, "route_not_found", "Thread client route not found");
+}
+
 /** Called only after trusted ingress resolves and authorizes the addressed thread. */
 export async function clientMessageResponse(req: Request, path: readonly string[], thread: Thread,
   store: SqliteThreadStore, kick: () => void, pending?: (message: Message) => void) {
   const [route, targetMessageId] = path;
   const id = thread.threadId;
-  if (route === "fs" && path.length > 1 && req.method === "GET") return readFile(store, id, path.slice(1));
   if (route === "messages" && path.length === 2 && req.method === "DELETE") {
     if (!await thread.deleteMessage(targetMessageId!)) throw new HttpError(404, "message_not_found");
     return Response.json({ success: true });
   }
   if (route !== "messages" || path.length !== 1)
     return endpointError(404, "route_not_found", "Thread client route not found");
-  if (req.method === "GET") return listMessages(store, id, new URL(req.url));
   if (req.method !== "POST") return endpointError(404, "route_not_found", "Thread client route not found");
 
   const input = parse(send, await readJson(req, 8 * 1024 * 1024, true));

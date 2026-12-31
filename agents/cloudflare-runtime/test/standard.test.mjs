@@ -6219,3 +6219,73 @@ test("relationship traversal cannot read or write another thread's durable KV", 
     mf=await start(dir);
   }
 });
+
+test("archived client history and files survive a package version conflict without enabling execution", async () => {
+  const isolated = await mkdtemp(join(tmpdir(), "ohagent-archive-"));
+  await mf.dispose();
+  const name = JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]);
+  const db = () => mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+  const owner = "fixture-owner";
+  try {
+    mf = await start(isolated, false, false, true);
+    const made = await managed("/threads", owner, "POST", { agent_id: "ohagent-standard-fixture/handler_probe" });
+    assert.equal(made.status, 200);
+    const id = made.body.threadId, path = "/threads/" + id;
+    const input = { role: "user", content: "archive", attachments: [
+      { name: "Rīga #1.html", mimeType: "text/html", data: btoa("<p>archive</p>") },
+    ] };
+    const accepted = await managed(path + "/messages", owner, "POST", input);
+    assert.equal(accepted.status, 202);
+    let history;
+    for (let i = 0; i < 100; i++) {
+      history = await managed(path + "/messages");
+      if (history.body.total === 2 && (await managed(path)).body.status.state === "idle") break;
+      await sleep(20);
+    }
+    assert.deepEqual(history.body.messages.map(m => m.content), ["archive", "handler:archive"]);
+    const stored = history.body.messages[0].attachments[0].path.split("/").map(encodeURIComponent).join("/");
+    const meta = await managed(path);
+    const pin = "ohagent-standard-fixture@0.0.0-retired";
+    await (await db()).exec("UPDATE sa_documents SET payload=? WHERE id='' AND kind='package'", JSON.stringify(pin));
+    await mf.dispose();
+    mf = await start(isolated, false, false, true);
+    assert.deepEqual(await managed(path), meta);
+    for (const suffix of ["/messages", "/fs" + stored])
+      assert.equal((await managed(path + suffix, "fixture-visitor")).status, 403);
+    assert.equal((await managed(path + "/messages", owner, "POST", input)).status, 409);
+    assert.equal((await managed(path + "/messages/" + accepted.body.messageId, owner, "DELETE")).status, 409);
+    assert.deepEqual(await managed(path + "/messages"), history);
+    const page = await managed(path + "/messages?limit=1&order=asc");
+    assert.deepEqual(page.body, { messages: history.body.messages.slice(0, 1), total: 2, hasMore: true });
+    const file = await scopedFile(id, stored);
+    assert.equal(file.status, 200);
+    assert.equal(file.headers.get("content-disposition"), "attachment");
+    assert.equal(file.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(file.headers.get("content-type"), "text/html");
+    assert.equal(await file.text(), "<p>archive</p>");
+    assert.equal((await scopedFile(id, "/missing")).status, 404);
+    assert.deepEqual(await managed(path), meta);
+    assert.equal((await (await db()).exec("SELECT payload FROM sa_documents WHERE id='' AND kind='package'"))[0].payload,
+      JSON.stringify(pin));
+
+    // Simulate an older thread whose individual agent is no longer in
+    // the installed catalog. Keep the same shard, owner and history.
+    const retired = "ohagent-standard-fixture/retired_probe";
+    await (await db()).exec("UPDATE sa_documents SET payload=json_set(payload,'$.agent_id',?) WHERE id=? AND kind='thread'", retired, id);
+    await mf.dispose();
+    mf = await start(isolated, false, false, true);
+    const archived = await managed(path);
+    assert.deepEqual(archived.body, { ...meta.body, thread: { ...meta.body.thread, agent_id: retired }, agent: null });
+    const listing = await managed("/threads?agent_id=" + encodeURIComponent(retired));
+    assert.equal(listing.body.total, 1);
+    assert.equal(listing.body.threads[0].id, id);
+    assert.equal(listing.body.threads[0].agent.title, "retired_probe");
+    assert.equal((await managed(path + "/messages", "fixture-visitor")).status, 403);
+    assert.deepEqual(await managed(path + "/messages"), history);
+    assert.equal(await (await scopedFile(id, stored)).text(), "<p>archive</p>");
+  } finally {
+    await mf?.dispose();
+    await rm(isolated, { recursive: true, force: true });
+    mf = await start(dir);
+  }
+});

@@ -18,7 +18,7 @@ import { privateSkillShard, skillMutation, skillNamespace, SqliteSkillLibrary } 
 import type { SkillMutation, SkillOperation, SkillScope } from "./skills";
 import { StreamTickets, publishMessage, publishRuntimeEvent, ticketPath, upgradeStream, wantsUpgrade } from "./client-stream";
 import { clientCreateThread, clientUpdateThread, describeAgent, readAgent, threadListEntry, threadPagination, threadSummary } from "./client-threads";
-import { clientMessageResponse, hasClientMessageRoute } from "./client-messages";
+import { clientMessageResponse, hasClientMessageRoute, readClientSnapshot } from "./client-messages";
 import { endpointCaller, endpointError, invokeEndpoint, parseEndpointPath, registerEndpoints } from "./endpoints";
 
 export interface StandardEndpointIngress {
@@ -866,6 +866,10 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const found = isMessageRoute || variables ? undefined : matchEndpoint(req.method, parsed.path);
       if (!isMessageRoute && !variables && !found) return endpointError(404, "endpoint_not_found", "Thread endpoint not found");
       try {
+        // A package upgrade can block execution, but must not strand the
+        // owner's durable history. Mutations still require the pinned project.
+        if (isMessageRoute && req.method === "GET")
+          return readClientSnapshot(req, parsed.path, threadId, this.#store);
         const full = this.#store.get<string>("", "package", "");
         const packageId = full.slice(0, full.lastIndexOf("@"));
         const { catalog } = await this.#getProject(packageId);

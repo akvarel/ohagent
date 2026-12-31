@@ -1959,6 +1959,24 @@ untyped error. These checks do not infer missing provider-specific codes
 from response prose or guarantee arbitrary third-party error fields,
 encoded credentials, constructor errors or independent decision calls.
 
+### Client reads across a package version conflict
+
+[Thread Client API §§7–8, 11, 14](https://standardagentspec.org/0.2.0/specification/threads/client-api/):
+authorized history pages and file downloads read the thread store directly
+after access, existence and deletion-fence checks. They do not instantiate
+the agent or require a compatible execution bundle. This availability
+policy does not authorize running a replacement package.
+
+The workerd fixture creates a managed handler thread, stores a message and
+HTML attachment, then simulates a retired package version in SQLite.
+After restart, the owner sees identical history, pagination and bytes,
+with nosniff and forced download; a visitor cannot read either resource.
+Message submission and deletion still return 409 and leave the pin intact.
+Another restart with an absent agent name verifies the null read descriptor,
+fallback listing title and preserved history and file. This exercises an
+installed package with a different version, not removal of the entire shard
+from the routing catalog, schema migration or live upgrade coordination.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
