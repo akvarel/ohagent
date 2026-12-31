@@ -17,11 +17,18 @@ export async function syntheticResponses(req, settings, observations) {
     observations.push({ rejected: true, origin: url.origin, path: url.pathname });
     return new Response("Unexpected synthetic provider request", { status: 400 });
   }
+  const transport = req.headers.get("x-fixture-transport");
+  const route = req.headers.get("x-fixture-route");
+  if (settings.transport && (!transport || !route || observations.some(b=>b.transport===transport))) {
+    observations.push({rejected:true, transport, route});
+    return new Response("Missing or repeated request transport", {status:400});
+  }
   const b = await req.json();
-  observations.push({...b, authVariant:req.headers.get("authorization")==="Bearer "+settings.rotatedKey?"rotated":"original"});
+  observations.push({...b, ...(settings.transport?{transport,route}:{}), authVariant:req.headers.get("authorization")==="Bearer "+settings.rotatedKey?"rotated":"original"});
+  const noToolFirst = settings.requireRetry && observations.length === 1;
   const items = b.input ?? [];
   const outputs = items.filter(item => item.type === "function_call_output");
-  const isFollowup = items.some(item => item.role === "user" && item.content?.some(part => part.text === "Check again."));
+  const isFollowup = b.instructions === "Direct transport receipt probe." || items.some(item => item.role === "user" && item.content?.some(part => part.text === "Check again."));
   if (b.model !== settings.model || b.store !== false || b.reasoning?.effort !== "low" ||
       !b.tools?.some(t=>t.type === "function" && t.name === "calculate_minor" && t.strict === true)) {
     return new Response("Wrong synthetic request shape", { status: 400 });
@@ -41,7 +48,7 @@ export async function syntheticResponses(req, settings, observations) {
   const message = { type: "message", id: "msg_synthetic", status: "completed", role: "assistant",
     content: [{type:"output_text",text:isFollowup?settings.nextText:settings.finalText,annotations:[]}] };
   const response = { id: "resp_synthetic_"+(isFollowup?"followup":outputs.length), object:"response", created_at:1,
-    model:settings.model,status:"completed",output:isFollowup ? [message] : outputs.length ? [finalReasoning,message] : [reasoning,call],
+    model:settings.model,status:"completed",output:isFollowup || noToolFirst ? [message] : outputs.length ? [finalReasoning,message] : [reasoning,call],
     usage:{input_tokens:100,output_tokens:10,total_tokens:110,input_tokens_details:{cached_tokens:0},output_tokens_details:{reasoning_tokens:2}} };
   const terminal = !outputs.length && !isFollowup ? (nestedRun ? (nestedRequest ? "stream-echo" : undefined) : settings.terminal) : undefined;
   const incomplete = terminal === "incomplete" || terminal === "filtered";
@@ -49,7 +56,7 @@ export async function syntheticResponses(req, settings, observations) {
     terminal === "failed" || terminal === "stream-echo" ? {...response,status:"failed",error:{code:"server_error",message:terminal === "stream-echo" ? secretDiagnostic : "Synthetic failed response"}} : response;
   if (!b.stream) return Response.json(terminalResponse);
   const events = [{type:"response.created",response:{...response,status:"in_progress",output:[]}}];
-  if (!outputs.length && !isFollowup) {
+  if (!outputs.length && !isFollowup && !noToolFirst) {
     events.push({type:"response.reasoning.delta",item_id:reasoning.id,delta:"Synthetic arithmetic."},
       {type:"response.output_item.added",output_index:1,item:{...call,arguments:"",status:"in_progress"}},
       {type:"response.function_call_arguments.delta",item_id:call.id,output_index:1,delta:call.arguments.slice(0,11)},
@@ -58,7 +65,7 @@ export async function syntheticResponses(req, settings, observations) {
       {type:"response.output_item.done",output_index:1,item:call});
   } else {
     const text=message.content[0].text;
-    if (!isFollowup) events.push({type:"response.reasoning.delta",item_id:finalReasoning.id,delta:"Synthetic final reasoning."});
+    if (!isFollowup && !noToolFirst) events.push({type:"response.reasoning.delta",item_id:finalReasoning.id,delta:"Synthetic final reasoning."});
     events.push({type:"response.output_item.added",output_index:0,item:{...message,content:[],status:"in_progress"}},
       {type:"response.output_text.delta",item_id:message.id,output_index:0,content_index:0,delta:text.slice(0,10)},
       {type:"response.output_text.delta",item_id:message.id,output_index:0,content_index:0,delta:text.slice(10)},

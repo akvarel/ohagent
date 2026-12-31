@@ -420,3 +420,133 @@ for(const terminal of ["auth-echo","stream-echo","nested-echo"]) test(`published
     assert.deepEqual(await observations(),[]);
   }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
 });
+
+test("published OpenAI adapter uses a fresh extension transport for each request even without extension config", async () => {
+  const settings={...responsesSettings,transport:true,agent:"transport_probe"};
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-transport-"));
+  let mf;
+  try {
+    mf=await start(dir,settings);
+    const headers={authorization:"Bearer fixture-owner"};
+    async function client(path,method="GET",body) {
+      const r=await mf.dispatchFetch("http://runtime"+path,{method,headers,...(body===undefined?{}:{body:JSON.stringify(body)})});
+      assert(r.ok,await r.clone().text());return r.json();
+    }
+    const create=()=>client("/standard/threads","POST",{agent_id:settings.packageId+"/"+settings.agent});
+    const made=await create();
+    const id={thread:made.threadId};
+    const path="/standard/threads/"+id.thread;
+    async function read(thread) {
+      const base="/standard/threads/"+thread;
+      const {status}=await client(base);
+      const {messages}=await client(base+"/messages?order=asc&depth=4&includeSilent=true");
+      return {status,messages};
+    }
+    const observe=async()=>await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json();
+    async function send(content) {
+      const r=await mf.dispatchFetch("http://runtime"+path+"/messages",{method:"POST",headers,body:JSON.stringify({role:"user",content})});
+      assert.equal(r.status,202,await r.clone().text());
+    }
+    async function settle(final) {
+      for(let i=0;i<200;i++){
+        const s=await read(id.thread);
+        if(s.status.state==="idle"&&s.messages.at(-1)?.content===final)return s;
+        if(s.status.state==="failed")assert.fail(JSON.stringify({s,wire:await observe()}));
+        await sleep(20);
+      }
+      assert.fail("did not settle");
+    }
+    await send(settings.input);
+    const first=await settle(settings.finalText);
+    const wire=await observe();
+    assert.equal(wire.length,2,JSON.stringify(wire));
+    assert(wire.every(b=>b.transport.startsWith(id.thread+":")&&b.route==="initial"));
+    assert.notEqual(wire[0].transport,wire[1].transport);
+    assert.equal(first.messages.find(m=>m.role==="tool").content,'{"total":84}');
+    assert(!wire[1].input.some(item=>item.type==="reasoning"),"dynamic transport has no stable provenance");
+    const setRoute=await mf.dispatchFetch("http://runtime"+path+"/test/transport",{method:"POST",headers,body:JSON.stringify({route:"changed"})});
+    assert.equal(setRoute.status,200,await setRoute.clone().text());
+    assert.equal((await mf.dispatchFetch("http://runtime"+path+"/test/credential",{method:"POST",headers,body:JSON.stringify({value:settings.rotatedKey})})).status,200);
+    await send("Check again.");
+    const second=await settle(settings.nextText);
+    const followup=await observe();
+    assert.equal(followup.length,3);assert.equal(followup[2].route,"changed");assert.equal(followup[2].authVariant,"rotated");
+    assert.equal(new Set(followup.map(b=>b.transport)).size,3);
+    for(const invalid of ["broken_transport_prompt","invalid_transport_prompt"]){
+      const r=await mf.dispatchFetch("http://runtime"+path+"/test/transport",{method:"POST",headers,body:JSON.stringify({invalid})});
+      assert.equal(r.status,200,await r.clone().text());
+      const result=await r.json();assert.equal(result.status,"error",JSON.stringify(result));
+      assert(!JSON.stringify(result).includes(settings.key));assert(!JSON.stringify(result).includes(settings.rotatedKey));
+      assert.match(JSON.stringify(result),invalid.startsWith("broken")?/public-marker/:/transport/i);
+    }
+    assert.equal((await observe()).length,3,"construction failure must not use the default network transport");
+    const direct=await mf.dispatchFetch("http://runtime"+path+"/test/transport",{method:"POST",headers,body:JSON.stringify({invalid:"direct_transport_prompt"})});
+    assert.equal(direct.status,200,await direct.clone().text());
+    const directResult=await direct.json();
+    assert.equal(directResult.status,"success",JSON.stringify(directResult));
+    assert.match(JSON.stringify(directResult),/Synthetic receipt checked again/);
+    const all=await observe();
+    assert.equal(all.length,4);assert.equal(all[3].stream,false);
+    assert.equal(all[3].route,"changed");assert.equal(all[3].authVariant,"rotated");
+    assert.equal(new Set(all.map(b=>b.transport)).size,4);
+    // Another thread on the same live tree cannot inherit route or credential.
+    const peerMade=await create();const peer={thread:peerMade.threadId};
+    assert.notEqual(peer.thread,id.thread);
+    const peerPath="/standard/threads/"+peer.thread;
+    const peerSend=await mf.dispatchFetch("http://runtime"+peerPath+"/messages",{method:"POST",headers,body:JSON.stringify({role:"user",content:"Check again."})});
+    assert.equal(peerSend.status,202,await peerSend.clone().text());
+    for(let i=0;i<200;i++){
+      const s=await read(peer.thread);
+      if(s.status.state==="idle"&&s.messages.at(-1)?.content===settings.nextText)break;
+      assert.notEqual(s.status.state,"failed",JSON.stringify(s));await sleep(20);
+    }
+    const peerWire=await observe();assert.equal(peerWire.length,5);
+    assert(peerWire[4].transport.startsWith(peer.thread+":"));assert.equal(peerWire[4].route,"initial");assert.equal(peerWire[4].authVariant,"original");
+    const durable=await read(id.thread);
+    await mf.dispose();mf=await start(dir,settings);
+    assert.deepEqual((await read(id.thread)).messages,durable.messages);
+    assert.deepEqual(await observe(),[]);
+    await send("Check again.");await settle(settings.nextText);
+    const restarted=await observe();assert.equal(restarted.length,1);
+    assert(restarted[0].transport.startsWith(id.thread+":"));assert.equal(restarted[0].route,"changed");assert.equal(restarted[0].authVariant,"rotated");
+    assert(!restarted[0].input.some(item=>item.type==="reasoning"));
+    assert(second.messages.length>first.messages.length);
+  }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
+});
+
+test("required-tool retry reconstructs the published OpenAI adapter transport before another model request", async () => {
+  const settings={...responsesSettings,transport:true,requireRetry:true,agent:"required_transport_probe"};
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-transport-retry-"));
+  let mf;
+  try {
+    mf=await start(dir,settings);
+    async function legacy(path,value) {
+      const r=await mf.dispatchFetch("http://runtime"+path,{method:"POST",body:JSON.stringify(value)});
+      assert(r.ok,await r.clone().text());return r.json();
+    }
+    const identity={tenant:"tenant-1",tree:settings.tree,package:settings.packageId,agent:settings.agent};
+    const made=await legacy("/threads/create",identity);
+    const id={tenant:identity.tenant,tree:identity.tree,thread:made.thread};
+    const headers={"x-fixture-tree":id.tree,authorization:"Bearer fixture-owner"};
+    const path="/standard/threads/"+id.thread;
+    const r=await mf.dispatchFetch("http://runtime"+path+"/messages",{method:"POST",headers,body:JSON.stringify({role:"user",content:settings.input})});
+    assert.equal(r.status,202,await r.clone().text());
+    const observe=async()=>await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json();
+    let settled;
+    for(let i=0;i<200;i++){
+      settled=await legacy("/threads/status",id);
+      if(settled.status.state==="failed"||settled.status.state==="idle"&&settled.messages.length>=3)break;
+      await sleep(20);
+    }
+    const wire=await observe();
+    assert.equal(settled.status.state,"idle",JSON.stringify({settled,wire}));
+    assert.equal(wire.length,2,JSON.stringify(wire));
+    assert(wire.every(b=>b.transport.startsWith(id.thread+":")&&b.tool_choice==="required"));
+    assert.notEqual(wire[0].transport,wire[1].transport);
+    assert.deepEqual(wire[0].input,wire[1].input);
+    assert.deepEqual(settled.messages.map(m=>m.role),["user","assistant","tool"]);
+    assert.equal(settled.messages[2].content,'{"total":84}');
+    const count=await mf.dispatchFetch("http://runtime"+path+"/test/calculation-count",{headers});
+    assert.deepEqual(await count.json(),{count:1});
+  }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
+});

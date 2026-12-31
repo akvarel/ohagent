@@ -10,6 +10,7 @@ const host = standardHost(discoveredPacks,
     ["DESIGNER_MODEL_API_KEY", "ANTHROPIC_API_KEY"].includes(name) ? "synthetic-external-agent-key" : undefined,
   {
     testClientApi: true,
+    managedTenant: () => "tenant-1",
     observeFixtureRuntimeEvent,
     async locate(req) {
       const tree = req.headers.get("x-fixture-tree");
