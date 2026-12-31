@@ -13,6 +13,10 @@ const host = standardHost(discoveredPacks,
     fixtureRecoveryAlarmMs: env => (env as {FIXTURE_FAST_ALARM?:string}).FIXTURE_FAST_ALARM === "yes" ? 800 : undefined,
     managedTenant: () => "tenant-1",
     observeFixtureRuntimeEvent,
+    observeProviderFailure(event) {
+      observeFixtureRuntimeEvent(event);
+      if (event.origin === "platform-router") throw Error("Synthetic diagnostics sink failure");
+    },
     async locate(req) {
       const tree = req.headers.get("x-fixture-tree");
       return tree === "external-motion" || tree === "external-diagram" || tree === "external-responses" ? { tenant: "tenant-1", tree } : null;

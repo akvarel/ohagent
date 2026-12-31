@@ -1,3 +1,4 @@
+import { ProviderStreamFailure } from "./provider-failure";
 import type { Message, ProviderRequest, ProviderResponse, ProviderStreamChunk, ProviderToolCallPart } from "@standardagents/spec";
 
 /** A terminal tool-choice mismatch; do not run the transport fallback chain. */
@@ -84,7 +85,7 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
     } else if (chunk.type === "image-done") images.push(chunk.image);
     else if (chunk.type === "provider-tool-done") providerTools.push(chunk.tool);
     else if (chunk.type === "web-search-done") reportedNativeSearch = true;
-    else if (chunk.type === "error") throw Error(chunk.error);
+    else if (chunk.type === "error") throw new ProviderStreamFailure(chunk.error, chunk.code);
     else if (chunk.type === "finish") {
       finish = chunk;
       break;

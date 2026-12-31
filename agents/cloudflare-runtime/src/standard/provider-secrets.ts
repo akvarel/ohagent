@@ -1,3 +1,4 @@
+import { failureFields } from "./provider-failure";
 import { ProviderError } from "@standardagents/spec";
 
 /** Only the resolved connection configuration for this provider attempt. No
@@ -55,14 +56,12 @@ export function sanitizeProviderError(error: unknown, secrets: readonly string[]
   const pattern = new RegExp(ordered.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
   const mask = (text: string) => text.replace(pattern, match => labels.get(match)!);
   const message = mask(error instanceof Error ? error.message : String(error));
-  if (error instanceof ProviderError) {
-    // Preserve the typed local retry contract, without its raw cause or
-    // upstream response. The call site also classifies retry before masking.
-    return new ProviderError(message, ["rate_limit", "invalid_request", "auth_error", "server_error", "timeout", "unknown"].includes(error.code) ? error.code : "unknown",
-      Number.isFinite(error.statusCode) ? error.statusCode : undefined,
-      Number.isFinite(error.retryAfter) ? error.retryAfter : undefined,
-      { origin: error.origin && mask(error.origin) === error.origin ? error.origin : undefined,
-        upstream: error.upstream ? mask(error.upstream) : undefined });
+  const fields = failureFields(error, value => mask(value) === value);
+  if (fields) {
+    // Normalize cross-SDK errors only for reporting and the safe return.
+    // Retry admission still uses the original exception at the call site.
+    return new ProviderError(message, fields.code, fields.statusCode, fields.retryAfter,
+      { origin: fields.origin, upstream: fields.upstream });
   }
   return new Error(message);
 }

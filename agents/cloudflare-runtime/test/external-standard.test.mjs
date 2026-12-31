@@ -404,6 +404,12 @@ for(const terminal of ["auth-echo","stream-echo","nested-echo"]) test(`published
       assert(logs.some(e=>e.type==="error"&&e.message.includes("public-marker")),JSON.stringify(logs));
       clean(logs);
     }
+    const failures=(await errors()).filter(e=>e.type==="provider_failure");
+    assert.deepEqual(failures,[{type:"provider_failure",threadId:id.thread,nested:terminal==="nested-echo",
+      method:"stream",origin:"provider:fixture_responses",...(terminal==="auth-echo"
+        ? {code:"auth_error",statusCode:401,retryable:false}
+        : {code:"server_error",retryable:true})}]);
+    assert(!JSON.stringify(frames).includes("provider_failure"));
     clean(settled);clean(frames);ws.close(1000);
     if(terminal==="auth-echo"||terminal==="nested-echo"){
       // Even if a thread input was explicitly classified for display, a
@@ -413,6 +419,9 @@ for(const terminal of ["auth-echo","stream-echo","nested-echo"]) test(`published
       assert.equal(r.status,200,await r.clone().text());const direct=await r.json();
       assert.equal(direct.status,"error");assert(clean(direct).includes("public-marker"),JSON.stringify(direct));
       assert.equal(direct.cause,null);
+      assert.deepEqual((await errors()).filter(e=>e.type==="provider_failure").at(-1),
+        {type:"provider_failure",threadId:id.thread,nested:true,method:"generate",origin:"provider:fixture_responses",
+          code:"auth_error",statusCode:401,retryable:false});
       const after=await observations();assert.equal(after.at(-1).stream,false);assert.equal(after.at(-1).authVariant,"rotated");
     }
     clean((await legacy("/threads/status",id)).messages);
@@ -792,5 +801,42 @@ test("metadata recovery isolates a failed log rewrite and skips deletion fences 
     await db.exec("DROP TRIGGER reject_log");
     await reopen();
     assert.deepEqual(await read(fault),expected);
+  }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
+});
+
+test("SDK provider diagnostics preserve foreign attribution but reject malformed fields and prose",async()=>{
+  const settings=responsesSettings;
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-diagnostics-"));
+  let mf;
+  try {
+    mf=await start(dir,settings);
+    const headers={authorization:"Bearer fixture-owner"};
+    async function client(path,body) {
+      const r=await mf.dispatchFetch("http://runtime/standard/threads"+path,{headers,
+        ...(body===undefined?{}:{method:"POST",body:JSON.stringify(body)})});
+      assert(r.ok,await r.clone().text());return r.json();
+    }
+    const {threadId}=await client("",{agent_id:settings.packageId+"/"+settings.agent});
+    const path="/"+threadId;
+    const common={type:"provider_failure",threadId,nested:true,method:"generate"};
+    const expected=[];
+    for(const [mode,fields] of [
+      ["typed",{origin:"provider:fixture-router",upstream:"lab-west",code:"rate_limit",statusCode:429,retryAfter:7,retryable:true}],
+      ["router",{origin:"platform-router",upstream:"lab-east",code:"timeout",statusCode:429,retryAfter:7,retryable:true}],
+      ["invalid",{origin:"provider:fixture_responses",code:"unknown",retryable:false}],
+      ["plain",null],
+    ]){
+      const result=await client(path+"/test/nested-error",{mode});
+      assert.equal(result.status,"error");assert.equal(result.cause,null);
+      assert(!JSON.stringify(result).includes("Synthetic diagnostics sink failure"));
+      if(mode==="router")assert.match(result.message,/auth_error is just prose/);
+      const events=await client(path+"/test/runtime-errors");
+      for(const token of [settings.key,settings.accountSecret])assert(!JSON.stringify([result,events]).includes(token));
+      if(fields)expected.push({...common,...fields});
+      assert.deepEqual(events.filter(e=>e.type==="provider_failure"),expected);
+    }
+    assert.deepEqual((await client(path+"/messages")).messages,[]);
+    const outbound=await mf.getWorker("provider-fixture");
+    assert.deepEqual(await (await outbound.fetch("http://fixture/observed")).json(),[]);
   }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
 });

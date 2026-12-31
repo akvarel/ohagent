@@ -1,11 +1,25 @@
 // Synthetic, local packed agent; the provider is the unchanged published adapter.
-import { defineAgent, defineModel, definePrompt, defineProvider, defineTool, defineThreadEndpoint, providerEnv, providerValue } from "@standardagents/spec";
+import { ProviderError, defineAgent, defineModel, definePrompt, defineProvider, defineTool, defineThreadEndpoint, providerEnv, providerValue } from "@standardagents/spec";
 import { openrouter } from "@standardagents/openrouter";
 import { openai } from "@standardagents/openai";
 import { z } from "zod";
 export const __meta = { packageId: "@ohagent/responses-portability-fixture", version: "1.0.0",
   entryAgents: ["responses_probe", "transport_probe", "required_transport_probe", "metadata_probe", "router_chat", "router_responses"], packedAt: 0 };
 const provider = defineProvider({
+  overrides:{
+    async generate({state,config},next) {
+      const mode=await state.getValue("diagnostic-mode");
+      if (!mode) return next();
+      const error=new ProviderError("auth_error is just prose: "+config.apiKey, "rate_limit",429,7,
+        {origin:"provider:fixture-router", upstream:"lab-west", cause:new Error(config.apiKey)});
+      if(mode==="invalid")Object.assign(error,{code:"not-a-code",statusCode:1.5,retryAfter:-4,
+        origin:"provider:"+config.apiKey,upstream:config.defaultHeaders["x-fixture-account"]});
+      if(mode==="router")Object.assign(error,{origin:"platform-router",upstream:"lab-east",code:"timeout"});
+      Object.defineProperty(error,"isRetryable",{get(){throw Error("Do not read foreign retry getter");}});
+      if(mode==="plain")throw new Error("rate_limit 429 provider:wrong "+config.apiKey);
+      throw error;
+    }
+  },
   name: "fixture_responses", label: "Synthetic Responses transport", baseProvider: openai,
   config: { apiKey: providerEnv("FIXTURE_RESPONSES_KEY", { valueType: "secret", required: true }),
     baseUrl: providerValue("https://openai-fixture.invalid/v1"),
@@ -165,7 +179,7 @@ export const tools = {
 // events, never provider request headers. It is not part of the production host.
 const events = new Map();
 export function observeFixtureRuntimeEvent(event) {
-  if (event.type !== "log" && event.type !== "error") return;
+  if (event.type !== "log" && event.type !== "error" && event.type !== "provider_failure") return;
   const list=events.get(event.threadId)??[];
   if (list.length<32) list.push(structuredClone(event));
   events.set(event.threadId,list);
@@ -188,7 +202,9 @@ export const threadEndpoints = {
   }),
   "test/runtime-errors.get": async () => defineThreadEndpoint(async (_req,state) =>
     Response.json(events.get(state.threadId)??[])),
-  "test/nested-error.post": async () => defineThreadEndpoint(async (_req,state) => {
+  "test/nested-error.post": async () => defineThreadEndpoint(async (req,state) => {
+    const {mode}=await req.json();
+    if (["typed","invalid","router","plain"].includes(mode)) await state.setValue("diagnostic-mode",mode);
     try { return Response.json(await state.invokeTool("nested_receipt", {})); }
     catch (error) { return Response.json({status:"error",message:error.message,stack:error.stack,cause:error.cause?.message??null}); }
   }),

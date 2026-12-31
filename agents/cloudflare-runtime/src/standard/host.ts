@@ -27,6 +27,8 @@ export interface StandardEndpointIngress {
   // until the full client route set and WebSocket contract are implemented.
   testClientApi?: true;
   observeFixtureRuntimeEvent?(event: RuntimeEvent): void;
+  // Trusted operator diagnostics only. Never projected to the client stream.
+  observeProviderFailure?(event: Extract<RuntimeEvent, {type:"provider_failure"}>): void;
   // Optional fixture catalog/directory. The application supplies a tenant for
   // a verified identity; do not let an external caller select the partition.
   managedTenant?(caller: ThreadUser, env: StandardEnv): string | Promise<string>;
@@ -595,6 +597,11 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
         store: this.#store as unknown as ThreadStore, instanceEnv: key => envLookup(this.env, key), providerRetries: 0,
         streamAssistant: ingress?.testClientApi,
         onEvent: event => {
+          if (event.type === "provider_failure") {
+            if (this.#store.deletionRoot(event.threadId)) return;
+            ingress?.observeProviderFailure?.(event);
+            return;
+          }
           if (event.type === "handler_failed") {
             // Exception text may include provider responses or instance
             // secrets. Log the runtime failure and its correlation IDs only.

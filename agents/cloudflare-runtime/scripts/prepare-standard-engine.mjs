@@ -672,6 +672,18 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
     source = providerTransportPatch(part, source, replace);
     source = providerMetadataPatch(part, source, replace);
     if (part === "runtime") {
+      source = 'import { providerFailure } from "../provider-failure.ts";\n' + source;
+      source = replace(source, "                            if (required && !effective.signal?.aborted && (consuming || nativeMayRun))",
+        `                            if (!effective.signal?.aborted && !draft?.persistenceFailed) {
+                                try {
+                                    const failure = providerFailure(error, provider.name, thread.threadId, nested,
+                                        draft ? "stream" : "generate", attemptSecrets, thread.knownSecretEnv());
+                                    if (failure) this.notify(failure);
+                                } catch { /* Optional observers cannot affect provider settlement. */ }
+                            }
+                            if (required && !effective.signal?.aborted && (consuming || nativeMayRun))`);
+    }
+    if (part === "runtime") {
       // Both root and nested requests use the same context assembly. Keep
       // progressive skill disclosure before the system hook and out of history.
       source = replace(source, "let system = await this.runtime.renderPrompt(thread, prompt, new Set());",
@@ -683,7 +695,7 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
   if (part === "thread") declaration = replace(declaration, "drainQueue(): Promise<QueueEntry[]>;",
     "drainQueue(activeSide: 'a' | 'b'): Promise<QueueEntry[]>;");
   if (part === "contract") declaration = replace(declaration, "export type RuntimeEvent = ",
-    "export type RuntimeEvent = { type: 'handler_failed'; threadId: string; messageId: string; handler: string } | ");
+    "export type RuntimeEvent = { type: 'handler_failed'; threadId: string; messageId: string; handler: string } | import(\"../provider-failure\").ProviderFailure | ");
   if (part === "store") {
     declaration = replace(declaration, "    env: Record<string, string>;", "    env: Record<string, string>;\n    runtimeOnlyEnv?: string[];");
     declaration = replace(declaration, "    env?: Record<string, string>;", "    env?: Record<string, string>;\n    runtimeOnlyEnv?: string[];");
