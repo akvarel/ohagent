@@ -1,9 +1,10 @@
 // Synthetic, local packed agent; the provider is the unchanged published adapter.
 import { defineAgent, defineModel, definePrompt, defineProvider, defineTool, defineThreadEndpoint, providerEnv, providerValue } from "@standardagents/spec";
+import { openrouter } from "@standardagents/openrouter";
 import { openai } from "@standardagents/openai";
 import { z } from "zod";
 export const __meta = { packageId: "@ohagent/responses-portability-fixture", version: "1.0.0",
-  entryAgents: ["responses_probe", "transport_probe", "required_transport_probe", "metadata_probe"], packedAt: 0 };
+  entryAgents: ["responses_probe", "transport_probe", "required_transport_probe", "metadata_probe", "router_chat", "router_responses"], packedAt: 0 };
 const provider = defineProvider({
   name: "fixture_responses", label: "Synthetic Responses transport", baseProvider: openai,
   config: { apiKey: providerEnv("FIXTURE_RESPONSES_KEY", { valueType: "secret", required: true }),
@@ -91,7 +92,20 @@ const metadataProvider = defineProvider({
     },
   }
 });
+const router = defineProvider({
+  name: "fixture_router", baseProvider: openrouter,
+  config: {apiKey:providerEnv("FIXTURE_RESPONSES_KEY",{valueType:"secret",required:true}),
+    baseUrl:providerValue("https://router-fixture.invalid/v1")}
+});
+const routerAgent = name => defineAgent({name,description:"Synthetic router metadata probe",
+  sideA:{prompt:name+"_prompt",stopOnResponse:true,maxSteps:2},sideB:{human:true}});
+const routerPrompt = name => definePrompt({name:name+"_prompt",toolDescription:"Router probe",
+  prompt:"Synthetic router test.",model:name+"_model",includeChat:true});
+const routerModel = (name,useResponsesApi) => defineModel({name:name+"_model",model:"fixture/portable",
+  provider:router,providerOptions:{useResponsesApi},capabilities:{supportsStreaming:true}});
 export const agents = {
+  router_chat: async()=>routerAgent("router_chat"),
+  router_responses: async()=>routerAgent("router_responses"),
   metadata_probe: async () => defineAgent({name:"metadata_probe",description:"Metadata collection fixture",
     sideA:{prompt:"metadata_prompt",stopOnResponse:true,maxSteps:3},sideB:{human:true}}),
   required_transport_probe: async () => defineAgent({ name: "required_transport_probe", description: "Synthetic required-tool retry",
@@ -104,6 +118,8 @@ export const agents = {
 const transportPrompt = (name, model, toolChoice) => definePrompt({name, toolDescription: "Synthetic transport test",
   prompt: "Transport receipt probe.", model, tools: name === "transport_prompt" ? ["calculate_minor", "broken_transport_prompt", "invalid_transport_prompt", "direct_transport_prompt"] : ["calculate_minor"], includeChat: true, reasoning: {level:33}, toolChoice});
 export const prompts = {
+  router_chat_prompt: async()=>routerPrompt("router_chat"),
+  router_responses_prompt: async()=>routerPrompt("router_responses"),
   metadata_prompt: async () => definePrompt({name:"metadata_prompt",toolDescription:"Metadata root",
     prompt:"Metadata fixture.", model:"metadata_model", tools:["calculate_minor","metadata_direct"],includeChat:true,reasoning:{level:33}}),
   metadata_direct: async () => definePrompt({name:"metadata_direct",toolDescription:"Metadata direct",
@@ -123,6 +139,8 @@ export const prompts = {
 const transportModel = (name, provider) => defineModel({name, model:"gpt-6-sol", provider,
   capabilities:{supportsImages:true,supportsToolCalls:true,supportsStreaming:true},providerOptions:{service_tier:"default"}});
 export const models = {
+  router_chat_model: async()=>routerModel("router_chat",false),
+  router_responses_model: async()=>routerModel("router_responses",true),
   metadata_model: async () => transportModel("metadata_model",metadataProvider),
   transport_model: async () => transportModel("transport_model", transportProvider),
   broken_transport_model: async () => transportModel("broken_transport_model", brokenTransport),

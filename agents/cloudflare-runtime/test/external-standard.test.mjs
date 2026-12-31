@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
+import { syntheticRouter } from "./external-router-fixture.mjs";
 import { responsesSettings, syntheticResponses } from "./external-responses-fixture.mjs";
 import { scenarios, syntheticAnthropic } from "./external-model-fixture.mjs";
 
@@ -31,7 +32,7 @@ async function start(dir, settings) {
       durableObjects:{STANDARD_TREES:{className:"StandardTree",useSQLite:true}},
       bindings:{STANDARD_STORAGE_KEY:"ab".repeat(32)},outboundService:"provider-fixture"},
     {name:"provider-fixture",modules:true,compatibilityDate:"2026-11-30",script:`
-      const provider=${(settings.tree==="external-responses" ? syntheticResponses : syntheticAnthropic).toString()};
+      const provider=${(settings.router ? syntheticRouter : settings.tree==="external-responses" ? syntheticResponses : syntheticAnthropic).toString()};
       const settings=${JSON.stringify(settings)}, observations=[];
       export default { async fetch(req) {
         if(req.url==="http://fixture/observed") return Response.json(observations);
@@ -640,5 +641,77 @@ for (const mode of ["release","stop","failure","null","delete","timeout","direct
     assert.deepEqual((await inspect()).summaries,[]);
     const outbound=await mf.getWorker("provider-fixture");
     assert.deepEqual(await (await outbound.fetch("http://fixture/observed")).json(),[]);
+  }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
+});
+
+for(const router of ["chat","responses"]) test("published OpenRouter "+router+" correlates streamed and generated usage with private lookup records",async()=>{
+  const lock=JSON.parse(await readFile(join(project,"package-lock.json"),"utf8"));
+  const installed=lock.packages["node_modules/@standardagents/openrouter"];
+  assert.equal(installed.version,"0.45.10");
+  assert.equal(installed.integrity,"sha512-Om9v2PPFV3LCpYwia9FzRm4+M9AO9rdKe0aJmQjugjSukOcqQHrcIojBWRQahD7LFkM3uM5x1F2w5jMZUFRgnw==");
+  const source=await readFile(join(project,"node_modules/@standardagents/openrouter/dist/index.js"));
+  assert.equal(createHash("sha256").update(source).digest("hex"),"db8621ae3a9852020146a76a61137f569a8cd6c0dd26bde77a3793fa3c3315ab");
+  const settings={...responsesSettings,router,agent:"router_"+router,model:"fixture/portable"};
+  const dir=await mkdtemp(join(tmpdir(),"ohagent-router-"));
+  let mf;
+  try {
+    mf=await start(dir,settings);
+    const headers={authorization:"Bearer fixture-owner"};
+    async function client(path,body) {
+      const r=await mf.dispatchFetch("http://runtime/standard/threads"+path,{headers,
+        ...(body===undefined?{}:{method:"POST",body:JSON.stringify(body)})});
+      assert(r.ok,await r.clone().text());return r.json();
+    }
+    const {threadId}=await client("",{agent_id:settings.packageId+"/"+settings.agent});
+    const path="/"+threadId;
+    async function logs(){
+      const name=JSON.stringify(["managed","tenant-1",settings.packageId]);
+      const db=await mf.unsafeGetDurableObjectStorage("external-standard","StandardTree",{name});
+      const rows=await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='provider_log_v1'",threadId);
+      return rows.length?JSON.parse(rows[0].payload):[];
+    }
+    const wire=async()=>await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json();
+    const expected=[],generation=i=>"gen/"+router+"+"+i+"?test&case=1";
+    for(let i=1;i<=4;i++){
+      if(i===2)await client(path+"/test/credential",{value:settings.rotatedKey});
+      await client(path+"/messages",{role:"user",content:"Synthetic turn "+i});
+      for(let j=0;j<250;j++){
+        const {status}=await client(path);
+        if(status.state==="idle"&&(await client(path+"/messages")).messages.length===i*2)break;
+        if(status.state==="failed"||j===249)assert.fail(JSON.stringify({status,wire:await wire(),errors:await client(path+"/test/runtime-errors")}));
+        await sleep(20);
+      }
+      const history=(await client(path+"/messages")).messages;
+      const answer=history.at(-1);
+      assert.equal(answer.content,"Synthetic answer "+i);
+      assert.deepEqual(answer.metadata.usage.pricing,{inputPerMillion:2,outputPerMillion:8,cachedInputPerMillion:0.5});
+      // The Responses SDK strips the non-schema provider field on generate.
+      // Its model prefix fallback is NOT evidence of the serving lab.
+      assert.equal(answer.metadata.usage.provider,router==="responses"&&i>1?"fixture":"wire-lab");
+      assert(!JSON.stringify(history).includes("serving-lab-"));
+      const entries=await logs();
+      assert.equal(entries.length,i);
+      const id=generation(i);
+      expected.push({kind:"inference",id,index:i,stream:i===1});
+      if(i===1)expected.push({kind:"lookup",id,retry:true});
+      expected.push({kind:"lookup",id,retry:false});
+      const traffic=await wire();
+      assert.deepEqual(traffic.filter(o=>o.kind!=="catalog"),expected);
+      assert.equal(traffic.filter(o=>o.kind==="catalog").length,1);
+      const row=entries.at(-1);
+      assert.equal(row.status,i===4?"unavailable":"complete");
+      assert.deepEqual(row.summary,{model:settings.model,finishReason:"stop",responseId:id,
+        usage:{promptTokens:40,completionTokens:10+i,totalTokens:50+i}});
+      if(i===4)assert.equal(row.metadata,undefined);
+      else assert.deepEqual(row.metadata,{actual_provider:"serving-lab-"+i,native_tokens_prompt:100+i,
+        native_tokens_completion:10+i,generation_latency:30+i,...(i===1?{generation_cost:0.0042}:i===2?{generation_cost:0}:{})});
+      for(const token of [settings.key,settings.rotatedKey])assert(!JSON.stringify([history,entries]).includes(token));
+    }
+    const records=await logs(),history=(await client(path+"/messages")).messages;
+    assert.equal(new Set(records.map(r=>r.id)).size,4);
+    await mf.dispose();mf=await start(dir,settings);
+    assert.deepEqual(await logs(),records);
+    assert.deepEqual((await client(path+"/messages")).messages,history);
+    assert.deepEqual(await wire(),[]);
   }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
 });
