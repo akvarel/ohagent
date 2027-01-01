@@ -19,9 +19,11 @@ export const choiceRouter = definePrompt({ name: "tool_choice_router", prompt: "
   model: "tool_choice_model", requiredSchema: z.object({ command: z.string() }),
   tools: ["tool_choice_record", { name: "tool_choice_none", initUserMessageProperty: "command" },
     { name: "tool_choice_required", initUserMessageProperty: "command" }] });
-export const choiceRecord = defineTool({ description: "Store a test-only marker", args: z.object({}),
-  async execute(state) {
+export const choiceRecord = defineTool({ description: "Store a test-only marker", args: z.object({
+  sample: z.object({ amount: z.number() }).optional(),
+}), async execute(state, args) {
     await state.setValue("tool-choice-write", true);
+    if (args.sample) return { status: "success", result: "amount:" + args.sample.amount };
     return { status: "success", result: "unexpected runtime tool execution" };
   } });
 export const choiceInspect = defineThreadEndpoint(async (_req, state) =>
@@ -44,6 +46,7 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
         if (mode === "duplicate") second.id = call.id;
         if (mode === "blank") second.id = "";
         if (mode === "array") second.arguments = [];
+        if (mode === "uncloneable") second.arguments = { callback: () => 1 };
         // Simulate an adapter returning a value outside the SDK union.
         const finishReason = mode === "unknown-finish" ? "unrecognized" as ProviderResponse["finishReason"] : "tool_calls";
         return { finishReason, usage, content: null, toolCalls: [call, second] };
@@ -107,6 +110,22 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
           yield { type: "content-delta" as const, delta: "invalid continuation" };
           yield { type: "reasoning-delta" as const, delta: "invalid reasoning" };
           yield { type: "finish" as const, finishReason: "stop" as const, usage: response.usage };
+          return;
+        }
+        if (command === "batch:reuse" || command === "batch:rewrite-finish") {
+          const args = { sample: { amount: 10 } };
+          for (const id of ["one", "two"]) {
+            yield { type: "tool-call-start" as const, id, name: "tool_choice_record" };
+            yield { type: "tool-call-done" as const, id, arguments: args };
+            args.sample.amount += 10;
+          }
+          const finish = { type: "finish" as const, finishReason: command === "batch:reuse"
+            ? "tool_calls" as const : "length" as const, usage: response.usage };
+          try { yield finish; }
+          finally {
+            args.sample.amount = 999;
+            if (command === "batch:rewrite-finish") finish.finishReason = "tool_calls";
+          }
           return;
         }
         if (command === "batch:native-eof") {

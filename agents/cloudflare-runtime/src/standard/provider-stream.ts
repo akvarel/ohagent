@@ -63,6 +63,13 @@ export function modelDraftRecord(draft: ModelDraft): Message {
   };
 }
 
+// Providers may reuse mutable buffers on next() or during iterator return().
+// Detach retained payloads at delivery, not after the stream has closed.
+function retain<T>(value: T): T {
+  try { return structuredClone(value); }
+  catch { throw new ProviderTerminalError(); }
+}
+
 export async function collectProviderStream(stream: AsyncIterable<ProviderStreamChunk>, draft: ModelDraft,
   publish: ((kind: "content" | "reasoning", chunk: string, first: boolean) => void) | undefined,
   signal?: AbortSignal, choice?: ProviderRequest["toolChoice"]): Promise<ProviderResponse> {
@@ -95,21 +102,23 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
       }
     } else if (chunk.type === "tool-call-start") {
       if (calls.has(chunk.id)) throw new ProviderTerminalError();
-      calls.set(chunk.id, { name: chunk.name, extra: chunk.extraContent });
+      calls.set(chunk.id, { name: chunk.name, extra: retain(chunk.extraContent) });
     } else if (chunk.type === "tool-call-delta") {
       const call = calls.get(chunk.id);
       if (!call || call.args !== undefined || typeof chunk.argumentsDelta !== "string") throw new ProviderTerminalError();
     } else if (chunk.type === "tool-call-done") {
       const call = calls.get(chunk.id);
       if (!call || call.args !== undefined || chunk.arguments === undefined) throw new ProviderTerminalError();
-      call.args = chunk.arguments;
-      call.extra = chunk.extraContent ?? call.extra;
-    } else if (chunk.type === "image-done") images.push(chunk.image);
-    else if (chunk.type === "provider-tool-done") providerTools.push(chunk.tool);
+      call.args = retain(chunk.arguments);
+      if (chunk.extraContent != null) call.extra = retain(chunk.extraContent);
+    } else if (chunk.type === "image-done") images.push(retain(chunk.image));
+    else if (chunk.type === "provider-tool-done") providerTools.push(retain(chunk.tool));
     else if (chunk.type === "web-search-done") reportedNativeSearch = true;
     else if (chunk.type === "error") throw new ProviderStreamFailure(chunk.error, chunk.code);
     else if (chunk.type === "finish") {
-      finish = chunk;
+      const id = (chunk as { responseId?: unknown }).responseId;
+      finish = retain({ type: chunk.type, finishReason: chunk.finishReason, usage: chunk.usage,
+        reasoningDetails: chunk.reasoningDetails, ...(typeof id === "string" ? { responseId: id } : {}) });
       break;
     }
   }

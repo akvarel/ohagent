@@ -6839,7 +6839,7 @@ for (const cut of ["none", "claim", "pending"]) {
 for (const direct of [false, true]) {
   test("auto tool batches are validated before any dispatch, direct: " + direct, async () => {
     const owner = { token: "fixture-owner" };
-    const modes = ["valid", "array", "blank", "duplicate", ...(direct ? [] : ["orphan", "late"])];
+    const modes = ["valid", "array", "blank", "duplicate", ...(direct ? [] : ["orphan", "late", "uncloneable"])];
     for (const mode of modes) {
       const id = await make("tool_choice_parent");
       const valid = mode === "valid";
@@ -6907,5 +6907,26 @@ for (const kind of ["search", "native", "local"]) {
           { wrote: false, fallback: false, requests: [{ toolChoice: "none", tools: ["tool_choice_record"] }] });
       } finally { c.ws.close(1000); }
     }
+  });
+}
+
+for (const mode of ["reuse", "rewrite-finish"]) {
+  test("stream events retain their values across provider buffer reuse: " + mode, async () => {
+    const id = await make("tool_choice_parent"), owner = { token: "fixture-owner" };
+    const accepted = mode === "reuse";
+    const done = await turn(id, "batch:" + mode, s => s.status.state === "failed" ||
+      (s.status.state === "idle" && s.messages.some(m => m.role === "assistant")));
+    assert.equal(done.status.state, accepted ? "idle" : "failed");
+    assert.deepEqual(done.messages.filter(m => m.role === "tool").map(m => [m.tool_call_id, m.content]),
+      accepted ? [["one", "amount:10"], ["two", "amount:20"]] : []);
+    const calls = done.messages.flatMap(m => m.tool_calls ? JSON.parse(m.tool_calls) : []);
+    assert.deepEqual(calls.map(c => JSON.parse(c.function.arguments).sample.amount), accepted ? [10, 20] : []);
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
+      { wrote: accepted, requests: [mode], fallback: false });
+    await mf.dispose();
+    mf = await start(dir);
+    const history = (await endpoint(id, "/messages", owner)).body.messages;
+    assert.deepEqual(history.map(m => [m.id, m.content, m.tool_calls]),
+      done.messages.map(m => [m.id, m.content, m.tool_calls]));
   });
 }
