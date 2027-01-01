@@ -103,6 +103,19 @@ const model = defineModel({ name: "scripted", model: "secondary-model", capabili
   }
   return { name: "Secondary", specificationVersion: "1", generate, async stream(request) {
     const response = await generate(request);
+    if (response.content === "secondary:queued prompt gated") {
+      return (async function* () {
+        yield { type: "content-delta" as const, delta: "first " };
+        yield { type: "reasoning-delta" as const, delta: "step " };
+        while (!await context?.state?.getValue("continue-model-stream")) {
+          if (request.signal?.aborted) throw Error("Gated stream stopped");
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        yield { type: "reasoning-delta" as const, delta: "two" };
+        yield { type: "content-delta" as const, delta: "last" };
+        yield { type: "finish" as const, finishReason: "stop" as const, usage: response.usage };
+      })();
+    }
     if (response.content === "secondary:queued prompt partial") {
       return (async function* () {
         yield { type: "content-delta" as const, delta: "partial" };
@@ -159,6 +172,11 @@ export const secondaryFixture: PackedModule = {
     "foreign/queue.post": async () => defineThreadEndpoint((_req, state) => {
       state.queueTool("record", {});
       state.queueTool("ohagent-standard-fixture/record", {});
+      return Response.json({ queued: true });
+    }),
+    "foreign/queue-gated.post": async () => defineThreadEndpoint((_req, state) => {
+      state.queueTool("fallback_prompt", { question: "queued prompt gated" });
+      state.queueTool("fallback_prompt", { question: "queued prompt fallback" });
       return Response.json({ queued: true });
     }),
     "foreign/queue-stream.post": async () => defineThreadEndpoint((_req, state) => {

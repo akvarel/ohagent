@@ -6765,3 +6765,73 @@ for (const stopped of [false, true]) {
     assert.deepEqual(trace.body.map(call => call.input.question), ["queued prompt partial", "queued prompt fallback"]);
   });
 }
+
+for (const cut of ["none", "claim", "pending"]) {
+  test("gated queued stream preserves successor and filters late frames, deletion: " + cut, async () => {
+    const id = await make("handler_probe"), owner = { token: "fixture-owner" };
+    const submit = { ...owner, method: "POST" };
+    const sockets = [];
+    const subscribe = async query => {
+      const c = connect(await upgrade(id, query, owner));
+      sockets.push(c);
+      return c;
+    };
+    let final;
+    try {
+      const full = await subscribe("?depth=1&reasoning=true&includeSilent=true");
+      const plain = await subscribe("?depth=1&includeSilent=true");
+      const root = await subscribe("?depth=0&reasoning=true&includeSilent=true");
+      assert.equal((await endpoint(id, "/foreign/queue-gated", submit)).status, 200);
+      const first = await frameUntil(full, f => f.type === "reasoning_chunk" && f.chunk === "step ");
+      const mid = first.message_id;
+      const pending = full.frames.find(f => f.message_id === mid && f.type === "message_data").data;
+      assert.equal(pending.status, "pending");
+      await frameUntil(plain, f => f.message_id === mid && f.type === "message_chunk");
+      const before = (await endpoint(id, "/messages?depth=1&includeSilent=true", owner)).body.messages;
+      const claim = before.find(m => m.id === pending.parent_id);
+      const call = JSON.parse(claim.tool_calls)[0].id;
+      if (cut !== "none") {
+        const path = "/messages/" + (cut === "claim" ? claim.id : mid);
+        assert.equal((await endpoint(id, path, { token: "fixture-visitor", method: "DELETE" })).status, 403);
+        assert.equal((await endpoint(id, path, { ...owner, method: "DELETE" })).status, 200);
+        assert.equal((await endpoint(id, path, { ...owner, method: "DELETE" })).status, 404);
+      }
+      assert.equal((await endpoint(id, "/test/continue-stream", submit)).status, 200);
+      const done = await waitFor(id, s => s.status.state === "idle" &&
+        s.messages.some(m => m.role === "tool" && m.content === "secondary:queued prompt fallback"));
+      const next = done.messages.find(m => m.role === "tool" && m.content === "secondary:queued prompt fallback");
+      for (const c of sockets) {
+        await frameUntil(c, f => f.message_id === next.id && f.type === "message_data" && f.data.status === "completed");
+        if (cut === "claim") assert(!c.frames.some(f => f.data?.tool_call_id === call));
+      }
+      const chunks = (c, type) => c.frames.filter(f => f.message_id === mid && f.type === type).map(f => f.chunk);
+      for (const c of [full, plain]) {
+        assert.deepEqual(chunks(c, "message_chunk"), cut === "none" ? ["first ", "last"] : ["first "]);
+        assert.deepEqual(c.frames.filter(f => f.message_id === mid && f.type === "message_data").map(f => f.data.status),
+          cut === "none" ? ["pending", "completed"] : ["pending"]);
+      }
+      assert.deepEqual(chunks(full, "reasoning_chunk"), cut === "none" ? ["step ", "two"] : ["step "]);
+      assert.deepEqual(chunks(plain, "reasoning_chunk"), []);
+      assert(!root.frames.some(f => f.message_id === mid));
+      const result = done.messages.filter(m => m.tool_call_id === call);
+      const nested = done.messages.filter(m => m.id === mid);
+      if (cut === "none") {
+        assert.deepEqual(result.map(m => m.content), ["first last"]);
+        assert.deepEqual(nested.map(m => [m.created_at, m.parent_id, m.content, m.reasoning_content]),
+          [[pending.created_at, claim.id, "first last", "step two"]]);
+      } else {
+        assert.equal(nested.length, 0);
+        if (cut === "claim") {
+          assert(!done.messages.some(m => m.id === claim.id || m.parent_id === claim.id));
+          assert.equal(result.length, 0);
+        } else assert.deepEqual(result.map(m => m.tool_status), ["error"]);
+      }
+      final = (await endpoint(id, "/messages?depth=1&includeSilent=true", owner)).body.messages;
+    } finally { for (const c of sockets) c.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual((await endpoint(id, "/messages?depth=1&includeSilent=true", owner)).body.messages, final);
+    const trace = await endpoint(id, "/foreign/queue-prompt", owner);
+    assert.deepEqual(trace.body.map(call => call.input.question), ["queued prompt gated", "queued prompt fallback"]);
+  });
+}
