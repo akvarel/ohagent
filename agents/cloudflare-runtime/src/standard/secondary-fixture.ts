@@ -102,7 +102,17 @@ const model = defineModel({ name: "scripted", model: "secondary-model", capabili
         toolCalls: [{ id: "secondary-" + crypto.randomUUID(), name: "record", arguments: {} }] };
   }
   return { name: "Secondary", specificationVersion: "1", generate, async stream(request) {
-    return fixtureProviderStream(await generate(request));
+    const response = await generate(request);
+    if (response.content === "secondary:queued prompt partial") {
+      return (async function* () {
+        yield { type: "content-delta" as const, delta: "partial" };
+        yield { type: "reasoning-delta" as const, delta: "unfinished" };
+        // Deliberately ignore cancellation until the isolate is discarded.
+        await new Promise(resolve => setTimeout(resolve, 60000));
+        yield* fixtureProviderStream(response);
+      })();
+    }
+    return fixtureProviderStream(response);
   } };
 } });
 const record = defineTool({ description: "Foreign private record implementation", args: z.object({}),
@@ -149,6 +159,11 @@ export const secondaryFixture: PackedModule = {
     "foreign/queue.post": async () => defineThreadEndpoint((_req, state) => {
       state.queueTool("record", {});
       state.queueTool("ohagent-standard-fixture/record", {});
+      return Response.json({ queued: true });
+    }),
+    "foreign/queue-stream.post": async () => defineThreadEndpoint((_req, state) => {
+      state.queueTool("fallback_prompt", { question: "queued prompt partial" });
+      state.queueTool("fallback_prompt", { question: "queued prompt fallback" });
       return Response.json({ queued: true });
     }),
     "foreign/queue-fallback.post": async () => defineThreadEndpoint((_req, state) => {

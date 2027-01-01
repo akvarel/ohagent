@@ -6694,3 +6694,74 @@ test("QuickJS reports syntax errors in TypeScript namespaces before execution", 
   assert.equal(body.error.line, 2);
   assert.equal(body.error.column, 20);
 });
+
+for (const stopped of [false, true]) {
+  test("interrupted queued nested stream recovers its own claim and successor, Stop: " + stopped, async () => {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const owner = { token: "fixture-owner" }, submit = { ...owner, method: "POST" };
+    const id = await make("handler_probe");
+    const c = connect(await upgrade(id, "?depth=1&includeSilent=true&reasoning=true", owner));
+    let pending;
+    try {
+      assert.equal((await endpoint(id, "/foreign/queue-stream", submit)).status, 200);
+      const delta = await frameUntil(c, f => f.type === "message_chunk" && f.depth === 1);
+      assert.equal(delta.chunk, "partial");
+      await frameUntil(c, f => f.type === "reasoning_chunk" && f.message_id === delta.message_id);
+      pending = c.frames.find(f => f.type === "message_data" && f.message_id === delta.message_id).data;
+      assert.equal(pending.status, "pending");
+      if (stopped) assert.equal((await endpoint(id, "/stop", submit)).status, 200);
+    } finally { c.ws.close(1000); }
+    // Interrupt recovery itself between the nested record and the root
+    // settlement. Abort the last write *inside* the root transaction.
+    const name = JSON.stringify([id.tenant, id.tree]);
+    const storage = () => mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name });
+    const db = await storage();
+    await db.exec(`CREATE TRIGGER reject_claim_clear AFTER INSERT ON sa_documents
+      WHEN NEW.id='${id.thread}' AND NEW.kind='queued_tool_in_flight' AND NEW.payload='null'
+      BEGIN SELECT RAISE(ABORT,'queued stream settlement fault'); END`);
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const recovering = await storage();
+    const read = async kind => JSON.parse((await recovering.exec(
+      "SELECT payload FROM sa_documents WHERE id=? AND kind=?", id.thread, kind))[0].payload);
+    await endpoint(id, "/test/waiting", owner);
+    for (let i = 0; i < 100 && await read("model_draft"); i++) await sleep(20);
+    assert.equal(await read("model_draft"), null);
+    const partial = await read("messages");
+    assert.deepEqual(partial.filter(m => m.id === pending.id).map(m => m.status), ["failed"]);
+    assert.equal((await read("queued_tool_in_flight")).draftId, pending.parent_id);
+    assert(!partial.some(m => m.role === "tool"), "root tool result must roll back with claim clearance");
+    assert.equal((await read("queue")).length, 1, "successor remains queued");
+    await recovering.exec("DROP TRIGGER reject_claim_clear");
+    if (stopped) {
+      await mf.dispose();
+      mf = await start(dir);
+    }
+    assert.equal((await endpoint(id, "/test/waiting", owner)).status, 200);
+    const done = await waitFor(id, s => s.status.state === "idle" &&
+      s.messages.filter(m => m.role === "tool" && m.depth === 0).length === 2);
+    const claims = done.messages.filter(m => m.metadata?.queued_tool);
+    assert.equal(claims.length, 2);
+    assert.equal(pending.parent_id, claims[0].id);
+    const results = done.messages.filter(m => m.role === "tool" && m.depth === 0);
+    assert.deepEqual(results.map(m => m.tool_call_id), claims.map(m => JSON.parse(m.tool_calls)[0].id));
+    const outcome = stopped ? "aborted" : "interrupted";
+    assert.deepEqual([results[0].tool_status, results[0].metadata.queued_tool_outcome], ["error", outcome]);
+    assert.deepEqual([results[1].tool_status, results[1].content], ["success", "secondary:queued prompt fallback"]);
+    const rows = done.messages.filter(m => m.depth === 1 && m.role === "assistant");
+    assert.equal(rows.length, 2);
+    const [failed, success] = rows;
+    assert.deepEqual([failed.id, failed.created_at, failed.parent_id, failed.status, failed.content,
+      failed.reasoning_content, failed.metadata.model_draft_outcome],
+      [pending.id, pending.created_at, claims[0].id, "failed", null, null, outcome]);
+    assert.equal(success.parent_id, claims[1].id);
+    assert.equal(success.content, results[1].content);
+    await mf.dispose();
+    mf = await start(dir);
+    const history = await endpoint(id, "/messages?depth=1&includeSilent=true", owner);
+    assert.deepEqual(history.body.messages.filter(m => m.id === pending.id), [failed]);
+    const trace = await endpoint(id, "/foreign/queue-prompt", owner);
+    assert.deepEqual(trace.body.map(call => call.input.question), ["queued prompt partial", "queued prompt fallback"]);
+  });
+}
