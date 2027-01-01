@@ -4,6 +4,24 @@ import { Buffer } from "node:buffer";
 
 // Fixed synthetic programs only. Requests cannot supply code or options.
 const exportCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
+  "ts-namespaces": [`
+    import type { Amount } from "./numbers.ts";
+    import { Units } from "./numbers.ts";
+    namespace Price {
+      const multiplier = 3;
+      export function calculate<T extends number>(n: T): Amount { return n * multiplier; }
+    }
+    namespace Price { export const gross = Price.calculate(Units.Kind.Single); }
+    const ignored: string = 7;
+    export default { gross: Price.gross, name: Units.Kind[2],
+      nested: Units.Inner.value, hidden: "multiplier" in Price, ignored } satisfies object;
+  `, { modules: { "./numbers.ts": `
+    export type Amount = number;
+    export namespace Units {
+      export enum Kind { Single = 2, Double = 4 }
+      export namespace Inner { export const value = Kind.Double as number; }
+    }
+  ` } }],
   "guest-clone-module": [`
     import { duplicate } from "./copy.ts";
     const original = new TypeError("local");
@@ -113,6 +131,8 @@ const moduleCases: Record<string, readonly [string, CodeExecutionOptions?]> = {
 };
 
 const syntaxCases: Record<string, readonly [string, CodeExecutionOptions]> = {
+  "runtime-keyword": ["throw new Error('namespace Example');", { filename: "src/keyword.ts" }],
+  "ts-invalid-namespace": ["namespace Broken {\n  export const x = ;\n}", { filename: "src/broken.ts" }],
   "runtime-unchanged": ["throw new Error('unchanged');", { filename: "src/unchanged.ts" }],
   "runtime-js-entry": ["const prefix = 1;\nthrow new Error('entry');",
     { filename: "src/main.js", language: "javascript" }],

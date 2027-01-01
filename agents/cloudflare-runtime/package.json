@@ -21,6 +21,7 @@
     "@t-works/standardagents-runtime": "0.2.5",
     "quickjs-emscripten-core": "0.32.0",
     "sucrase": "3.35.0",
+    "typescript": "5.9.3",
     "yaml": "2.8.2",
     "zod": "4.6.7"
   },
@@ -28,7 +29,6 @@
     "@cloudflare/workers-types": "5.20261203.1",
     "@types/node": "24.19.4",
     "miniflare": "5.20261201.0-beta",
-    "typescript": "5.9.3",
     "wrangler": "4.171.0"
   }
 }

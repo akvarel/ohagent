@@ -38,7 +38,7 @@ evidence, not a proof of the Workers port or a certification suite.
   copied file bytes, child threads, effects triggered by alarms, and
   `ThreadState.decide()` outside a turn.
 - `runCode` uses statically bundled QuickJS/Wasm and a fresh guest context.
-  Type erasure uses Sucrase. Guest heap is capped at 64 MiB, and a CPU safety
+  Type erasure uses Sucrase or TypeScript for namespaces. Guest heap is capped at 64 MiB, and a CPU safety
   cap counts QuickJS interrupt checkpoints. There is no implicit wall-clock
   timeout: an agent can impose one with `CodeExecution.terminate()`. Untrusted
   packages are not the same as untrusted code passed to the sandbox: do not
@@ -2106,6 +2106,28 @@ with a private stack marker. This does not implement source maps or promise
 positions for unrecognized frame formats. Guest-authored diagnostics are
 not trusted provenance.
 
+### TypeScript namespaces in guest modules
+
+[Code Execution §7](https://standardagentspec.org/0.2.0/specification/threads/code-execution/#7-typescript):
+Sucrase silently erased a relative module's exported value namespace,
+leaving the entry unable to import it. For TypeScript containing a possible
+namespace or legacy module keyword, inspect the syntax tree. Only units with
+a top-level module declaration use the pinned TypeScript compiler to lower
+the entire unit to ESNext with verbatim module syntax, without type checking,
+tsconfig lookup or host module resolution. The browser compiler is bundled
+statically and initialized on demand with its Node system disabled. Only
+QuickJS evaluates the result. Plain JavaScript bypasses both transforms.
+
+Workerd covers merged declarations, private members, exported nested
+namespaces, enum reverse mapping, a generic function, type-only imports,
+assertions, satisfies, an intentional semantic type mismatch, a syntax
+failure with original coordinates, and a keyword in a string that must not
+change runtime coordinates. This is not a full TypeScript conformance suite.
+The standard fixture dry run grows from about 632 to 2339 KiB gzip.
+The separate external-package fixture is now about 3193 KiB gzip, above
+a 3 MiB compressed budget. Host parsing and lowering are outside QuickJS's heap and interrupt limits;
+measure real isolate startup, CPU and peak memory before deployment.
+
 ## Full release: open requirements
 
 | Area | Work remaining before claiming full compatibility |
@@ -2118,7 +2140,7 @@ not trusted provenance.
 | [Thread Client API](https://standardagentspec.org/0.2.0/specification/threads/client-api/) | Optional to omit under the base requirement (SHOULD), but needed for full client compatibility. The test-only messages/files HTTP slice is verified. Streaming milestone: ticket issuance and atomic redemption, WebSocket status, message and event frames, heartbeat, and incremental assistant content and reasoning on the SDK stream. HTTP Stop is verified for a streaming provider and a cooperative handler. Packed catalog listing and client thread create/list/read/update/delete are verified with synthetic identities. Recursive deletion covers active conversation and active native/sandbox/decision effects, exact descendant and child-only selections, and a post-fence restart/retry with an independent same-tree peer. Remaining: production directory and identity, broader deletion fault injection and remaining active message deletion boundaries (published pending model and input IDs, creation-hook races and stale unclaimed handler iteration verified), other Stop recovery boundaries and broader cancellation, provider-specific stream parity, direct named invocation traces, broader nested chunk delivery (including interrupted queued and secret-safe streams), and end-to-end conformance. Do not mount the partial client API outside the fixture. |
 | [Durable KV](https://standardagentspec.org/0.2.0/infrastructure/runtime/#141-runtime-semantics) | Same-key values on parent and two children remain separate after direct and transitive relationship traversal. Workerd verifies rejection of foreign reads/writes from endpoints and a handler and live effect, return-to-origin access, JSON structure and special keys, absent/deleted values, and reopening SQLite. Existing caps are documented above. Remaining: broader storage fault/capacity and context coverage; trusted native package internals and deliberate information transfer are not a sandbox boundary. |
 | [Agent Skills](https://standardagentspec.org/0.2.0/specification/threads/#74-agent-skills) | Private library methods, durable owner/tenant isolation across packages, validated YAML/paths, opt-in mutation authorization, disabled filtering, actual handler access and restart verified. Root/nested ambient name-description projection and explicit tool disclosure are verified, without implicit body reads. Remaining: real owner authorization, scope/freshness races and broader resource limits, optional reviewed shared library if exposed. Ordinary tenant code must never mutate shared skills. |
-| Sandbox | Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass, including reentrant callbacks during codec and async resolution, post-fault effect fencing and checkpoint classification. Remaining: broader isolation coverage, diagnostics, other clone types and graph semantics across distinct transfers (standalone ArrayBuffer, representative typed arrays, DataView and shared binary backing within one graph, special record keys, sparse array shape, cycles and aliases within individual cloned value graphs and separate slots of a single call, malformed argument/array/graph/binary-view wire, signed zero, invalid dates and host-to-guest native Promise values verified), and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
+| Sandbox | TypeScript namespace execution passes for the entry and relative module cases above. Configured exports, core clone/bridge cases, relative/bare module linkage, opt-in reports, bridged timing and yield cancellation pass in workerd. The documented entry/relative parse diagnostics and guest heap budget cases pass. Fresh guest state, module-only bindings and option rejection are verified for the documented paths. The documented guest execution, host-to-guest input and final export encoding and parked async and synchronous bridge-return, bridge argument and console encoding heap cases pass, including reentrant callbacks during codec and async resolution, post-fault effect fencing and checkpoint classification. Remaining: broader isolation coverage, diagnostics, other clone types and graph semantics across distinct transfers (standalone ArrayBuffer, representative typed arrays, DataView and shared binary backing within one graph, special record keys, sparse array shape, cycles and aliases within individual cloned value graphs and separate slots of a single call, malformed argument/array/graph/binary-view wire, signed zero, invalid dates and host-to-guest native Promise values verified), and heap failure paths during other bridge calls/results and remaining setup operations. Verify behavior within Cloudflare's account CPU and memory limits. |
 | Flatly wiring | Local workerd Queue → authenticated synthetic claim/decrypt in a job-scoped DO → one-call trusted Standard JSON proposal, or two calls with one reviewed QuickJS calculation → fenced synthetic completion is verified, including attempt reuse after rejected completion acknowledgement and no replay after interrupted generation. Real SQLite receipt-write failure, generation-replacement rollback, final-result fencing and exact replay after a separately durable synthetic authority commit followed by HTTP 503 are verified across restart. Remaining: real Flatly transport/permissions/current-generation checks and delegated result token, key rotation, real agent/package and broader multicall/tool/attachment support, document retention policy, and a separately authorized dev Worker end-to-end run. No production deployment. |
 
 The UserState and related user endpoints are currently described as a draft

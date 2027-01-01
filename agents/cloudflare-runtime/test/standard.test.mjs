@@ -6654,6 +6654,7 @@ test("QuickJS runtime locations distinguish source modules from generated wrappe
   for (const [scenario, filename, line, column, message] of [
     ["js-entry", "src/main.js", 2, 16, "entry"],
     ["unchanged", "src/unchanged.ts", 1, 16, "unchanged"],
+    ["keyword", "src/keyword.ts", 1, 16, "namespace Example"],
     ["js-relative", "./src/bad.js", 2, 16, "relative"],
     ["js-nested", "./src/lib/b.js", 3, 23, "nested"],
     ["js-dynamic", "./src/bad.js", 1, 16, "dynamic"],
@@ -6674,4 +6675,22 @@ test("QuickJS runtime locations distinguish source modules from generated wrappe
     else assert(!/:\d+:\d+/.test(stack.split("\n")[0]), stack);
     if (scenario === "js-nested") assert(stack.includes("sandbox:src/main.js:2:26"), stack);
   }
+});
+
+test("QuickJS executes merged and nested TypeScript namespaces in entry and relative modules", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/ts-namespaces", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.status, "success", JSON.stringify(body.error));
+  assert.deepEqual(body.result, { gross: 6, name: "Single", nested: 4, hidden: false, ignored: 7 });
+});
+
+test("QuickJS reports syntax errors in TypeScript namespaces before execution", async () => {
+  const id = await make("handler_probe");
+  const { status, body } = await endpoint(id, "/test/code/ts-invalid-namespace", { token: "fixture-owner" });
+  assert.equal(status, 200);
+  assert.equal(body.status, "link_error", JSON.stringify(body));
+  assert.equal(body.error.filename, "src/broken.ts");
+  assert.equal(body.error.line, 2);
+  assert.equal(body.error.column, 20);
 });

@@ -712,3 +712,17 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
 await copyFile(join(dist, "..", "LICENSE"), new URL("UPSTREAM-LICENSE", out));
 
 await copyFile(require.resolve("@jitl/quickjs-wasmfile-release-sync/wasm"), new URL("quickjs.wasm", out));
+
+// Load the pinned compiler as a browser script, never its Node system.
+// Keep the Apache notice and defer initialization until a namespace is seen.
+const compiler = await readFile(require.resolve("typescript"), "utf8");
+await writeFile(new URL("guest-ts.js", out), `let compiler;
+export function getCompiler() {
+  if (compiler) return compiler;
+  const process = undefined, require = undefined, module = undefined;
+  ${compiler}
+  return compiler = ts;
+}
+`);
+await writeFile(new URL("guest-ts.d.ts", out),
+  'export function getCompiler(): typeof import("typescript");\n');
