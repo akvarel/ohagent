@@ -6938,3 +6938,21 @@ test("direct generate retains nested arguments before provider buffer reuse", as
   assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
     { wrote: 20, requests: ["direct-reuse"], fallback: false });
 });
+
+for (const mode of ["duplicate", "overlap", "sequential"]) {
+  test("filtered history pairs only unambiguous tool IDs: " + mode, async () => {
+    const id = await make("tool_order_probe");
+    const actual = await turn(id, "fixture pairing " + mode, body =>
+      body.status.state === "idle" && hasText("fixture pairing complete")(body));
+    const { projection } = (await endpoint(id, "/test/tool-order", { token: "fixture-owner" })).body;
+    const ids = mode === "sequential" ? ["fixture-failure", "fixture-success", "fixture-failure"] : ["fixture-success"];
+    assert.deepEqual(projection.flatMap(m => m.toolCalls?.map(c => c.id) ?? []), ids);
+    const results = projection.filter(m => m.role === "tool");
+    assert.deepEqual(results.map(m => m.toolCallId), ids);
+    if (mode === "sequential") assert.equal(results.at(-1).content, "new result");
+    if (mode === "overlap") assert.equal(projection.at(-1).content, "second request");
+    assert.deepEqual(actual.messages.filter(m => m.role === "tool").map(m => m.tool_call_id),
+      ["fixture-failure", "fixture-success"]);
+    assert.equal(actual.messages.filter(m => m.tool_calls).length, 1);
+  });
+}

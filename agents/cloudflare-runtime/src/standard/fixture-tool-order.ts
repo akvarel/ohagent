@@ -131,6 +131,20 @@ export const orderDone = defineHook({ id: "order_done", hook: "tool_call_done",
 
 export const orderFilter = defineHook({ id: "order_filter", hook: "filter_messages",
   async execute(state, messages) {
+    const mode = messages.find(row => row.role === "user")?.content;
+    const index = messages.findIndex(row => row.tool_calls);
+    if (index >= 0 && typeof mode === "string" && mode.startsWith("fixture pairing ")) {
+      const row = messages[index]!;
+      const calls = JSON.parse(row.tool_calls!);
+      const copy = { ...row, id: "copy", content: "second request", tool_calls: JSON.stringify([calls[0]]) };
+      if (mode.endsWith("duplicate"))
+        return messages.map(m => m === row ? { ...row, tool_calls: JSON.stringify([...calls, calls[0]]) } : m);
+      if (mode.endsWith("sequential")) {
+        const answer = messages.find(m => m.tool_call_id === failureId);
+        return answer ? [...messages, copy, { ...answer, id: "second-answer", content: "new result" }] : messages;
+      }
+      return [...messages.slice(0, index + 1), copy, ...messages.slice(index + 1)];
+    }
     return await state.getValue("tool-order-hide-success")
       ? messages.filter(message => message.tool_call_id !== successId)
       : messages;
@@ -213,6 +227,10 @@ export const toolOrderModel = defineModel({ name: "tool_order_model", model: "to
       if (results.length) {
         await trace(state, "provider:results");
         await state.setValue("tool-order-provider", results);
+        if (typeof current === "string" && current.startsWith("fixture pairing ")) {
+          await state.setValue("tool-order-projection", req.messages);
+          return { finishReason: "stop", usage, content: "fixture pairing complete" };
+        }
         if (await state.getValue("tool-order-interleave")) {
           await state.setValue("tool-order-projection", req.messages);
           return { finishReason: "stop", usage, content: "fixture finished interleaved tools" };

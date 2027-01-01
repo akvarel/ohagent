@@ -8,7 +8,7 @@ type Results = Map<string, ProviderToolMessage>;
 export function pairToolResults(history: readonly ProviderMessage[],
   derive?: (original: ProviderAssistantMessage, projected: ProviderAssistantMessage) => void): ProviderMessage[] {
   const groups = new Map<ProviderAssistantMessage, Results>();
-  const pending = new Map<string, { name: string; results: Results }>();
+  const pending = new Map<string, { name: string; results: Results } | null>();
   const visible: ProviderMessage[] = [];
   for (const message of history) {
     if (message.role === "tool") {
@@ -23,7 +23,13 @@ export function pairToolResults(history: readonly ProviderMessage[],
     if (message.role !== "assistant" || !message.toolCalls?.length) continue;
     const results: Results = new Map();
     groups.set(message, results);
-    for (const call of message.toolCalls) pending.set(call.id, { name: call.name, results });
+    for (const call of message.toolCalls) {
+      // Filters can duplicate a request or remove an earlier result. Once
+      // two outstanding calls share an ID, no later result can identify its
+      // owner reliably. Quarantine that ID for the rest of this projection.
+      // A settled ID was deleted above and can be used again normally.
+      pending.set(call.id, pending.has(call.id) ? null : { name: call.name, results });
+    }
   }
 
   return visible.flatMap<ProviderMessage>(message => {
