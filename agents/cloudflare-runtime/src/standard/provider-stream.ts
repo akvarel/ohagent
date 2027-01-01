@@ -70,6 +70,21 @@ function retain<T>(value: T): T {
   catch { throw new ProviderTerminalError(); }
 }
 
+// Keep the SDK envelope and the response ID used by metadata lookup, not
+// adapter-private properties. Dispatch and history must see the same data
+// as validation even if generate() returned a reusable object.
+export function retainGenerated(response: ProviderResponse & { responseId?: string }): ProviderResponse {
+  try {
+    const { content, reasoning, reasoningDetails, toolCalls, images, providerTools,
+      finishReason, usage, metadata, responseId } = response;
+    return structuredClone({ content, reasoning, reasoningDetails, toolCalls, images, providerTools,
+      finishReason, usage, metadata, responseId });
+  } catch {
+    // A response was delivered; do not treat snapshot failure as transport failure.
+    throw new ProviderTerminalError();
+  }
+}
+
 export async function collectProviderStream(stream: AsyncIterable<ProviderStreamChunk>, draft: ModelDraft,
   publish: ((kind: "content" | "reasoning", chunk: string, first: boolean) => void) | undefined,
   signal?: AbortSignal, choice?: ProviderRequest["toolChoice"]): Promise<ProviderResponse> {

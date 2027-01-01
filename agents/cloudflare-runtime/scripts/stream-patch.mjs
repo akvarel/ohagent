@@ -9,7 +9,7 @@ export function streamPatch(part, source, replace) {
       "        if (acceptedId) message.id = acceptedId;\n        if (presentation) message.created_at = presentation.createdAt;");
   }
   if (part !== "runtime") return source;
-  source = 'import { collectProviderStream, modelDraftRecord, ProviderToolChoiceError, ProviderTerminalError, validateProviderTerminal, requiredToolOutcome } from "../provider-stream.ts";\n' + source;
+  source = 'import { retainGenerated, collectProviderStream, modelDraftRecord, ProviderToolChoiceError, ProviderTerminalError, validateProviderTerminal, requiredToolOutcome } from "../provider-stream.ts";\n' + source;
   source = replace(source, "this.onEvent = options.onEvent;", "this.onEvent = options.onEvent;\n        this.streamAssistant = options.streamAssistant ?? false;");
   source = replace(source, "async callModel(thread, prompt, request)", "async callModel(thread, prompt, request, draft)");
   source = replace(source, "        let lastError;", `        let lastError;
@@ -59,7 +59,7 @@ export function streamPatch(part, source, replace) {
                                 consuming = true;
                                 response = await collectProviderStream(stream, draft, publish, effective.signal, effective.toolChoice);
                             }
-                            else response = await provider.generate(effective);
+                            else response = retainGenerated(await provider.generate(effective));
                         }
                         catch (error) {
                             if (required && !effective.signal?.aborted && (consuming || nativeMayRun))

@@ -6839,7 +6839,7 @@ for (const cut of ["none", "claim", "pending"]) {
 for (const direct of [false, true]) {
   test("auto tool batches are validated before any dispatch, direct: " + direct, async () => {
     const owner = { token: "fixture-owner" };
-    const modes = ["valid", "array", "blank", "duplicate", ...(direct ? [] : ["orphan", "late", "uncloneable"])];
+    const modes = ["valid", "array", "blank", "duplicate", "uncloneable", ...(direct ? [] : ["orphan", "late"])];
     for (const mode of modes) {
       const id = await make("tool_choice_parent");
       const valid = mode === "valid";
@@ -6922,7 +6922,7 @@ for (const mode of ["reuse", "rewrite-finish"]) {
     const calls = done.messages.flatMap(m => m.tool_calls ? JSON.parse(m.tool_calls) : []);
     assert.deepEqual(calls.map(c => JSON.parse(c.function.arguments).sample.amount), accepted ? [10, 20] : []);
     assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
-      { wrote: accepted, requests: [mode], fallback: false });
+      { wrote: accepted ? 20 : false, requests: [mode], fallback: false });
     await mf.dispose();
     mf = await start(dir);
     const history = (await endpoint(id, "/messages", owner)).body.messages;
@@ -6930,3 +6930,11 @@ for (const mode of ["reuse", "rewrite-finish"]) {
       done.messages.map(m => [m.id, m.content, m.tool_calls]));
   });
 }
+
+test("direct generate retains nested arguments before provider buffer reuse", async () => {
+  const id = await make("tool_choice_parent"), owner = { token: "fixture-owner" };
+  const response = await endpoint(id, "/test/tool-choice", { ...owner, method: "POST", data: "batch:direct-reuse" });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
+    { wrote: 20, requests: ["direct-reuse"], fallback: false });
+});

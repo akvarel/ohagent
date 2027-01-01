@@ -22,12 +22,12 @@ export const choiceRouter = definePrompt({ name: "tool_choice_router", prompt: "
 export const choiceRecord = defineTool({ description: "Store a test-only marker", args: z.object({
   sample: z.object({ amount: z.number() }).optional(),
 }), async execute(state, args) {
-    await state.setValue("tool-choice-write", true);
+    await state.setValue("tool-choice-write", args.sample?.amount ?? true);
     if (args.sample) return { status: "success", result: "amount:" + args.sample.amount };
     return { status: "success", result: "unexpected runtime tool execution" };
   } });
 export const choiceInspect = defineThreadEndpoint(async (_req, state) =>
-  Response.json({ wrote: !!await state.getValue("tool-choice-write"), requests: await state.getValue("tool-choice-requests"),
+  Response.json({ wrote: await state.getValue("tool-choice-write") ?? false, requests: await state.getValue("tool-choice-requests"),
     fallback: !!await state.getValue("tool-choice-fallback") }));
 export const choiceModel = defineModel({ name: "tool_choice_model", model: "choice-fixture",
   fallbacks: ["tool_choice_fallback"], provider: (_config, context) => {
@@ -43,6 +43,15 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
         await context?.state?.setValue("tool-choice-requests", [...(calls ?? []), mode]);
         const call = { id: "batch-first", name: "tool_choice_record", arguments: {} };
         const second = { ...call, id: "batch-second" };
+        if (mode === "direct-reuse") {
+          const sample = { amount: 20 };
+          Object.defineProperty(second, "arguments", { enumerable: true, get() {
+            queueMicrotask(() => { sample.amount = 999; });
+            return { sample };
+          } });
+          return { finishReason: "tool_calls", usage, content: null, toolCalls: [call, second],
+            privateCleanup() {} } as ProviderResponse;
+        }
         if (mode === "duplicate") second.id = call.id;
         if (mode === "blank") second.id = "";
         if (mode === "array") second.arguments = [];
