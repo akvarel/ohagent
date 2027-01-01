@@ -6883,3 +6883,29 @@ test("tool evidence before a stream cut blocks fallback even without published t
   assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
     { wrote: false, requests: ["unknown-finish"], fallback: false });
 });
+
+for (const kind of ["search", "native", "local"]) {
+  test("toolChoice none stops consuming at first forbidden tool evidence: " + kind, async () => {
+    const owner = { token: "fixture-owner" };
+    for (const phase of ["first", "partial"]) {
+      const id = await make("tool_choice_closed");
+      const c = connect(await upgrade(id, "?reasoning=true", owner));
+      try {
+        const done = await turn(id, "closed:" + kind + ":" + phase, s => s.status.state === "failed" ||
+          (s.status.state === "idle" && s.messages.some(m => m.role === "assistant")));
+        assert.equal(done.status.state, "failed");
+        await frameUntil(c, f => f.type === "thread_status" && f.status.state === "failed");
+        const rows = done.messages.filter(m => m.role !== "user");
+        assert.deepEqual(rows.map(m => [m.role, m.status, m.content, m.tool_calls, m.reasoning_content]),
+          phase === "first" ? [] : [["assistant", "failed", "before tool", null, null]]);
+        const deltas = c.frames.filter(f => f.type === "message_chunk" || f.type === "reasoning_chunk");
+        assert.deepEqual(deltas.map(f => f.chunk), phase === "first" ? [] : ["before tool"]);
+        const frames = c.frames.filter(f => f.type === "message_data" && f.data.role === "assistant");
+        assert.deepEqual(frames.map(f => f.data.status), phase === "first" ? [] : ["pending", "failed"]);
+        assert(frames.every(f => f.message_id === rows[0].id));
+        assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
+          { wrote: false, fallback: false, requests: [{ toolChoice: "none", tools: ["tool_choice_record"] }] });
+      } finally { c.ws.close(1000); }
+    }
+  });
+}

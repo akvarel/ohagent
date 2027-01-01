@@ -65,7 +65,7 @@ export function modelDraftRecord(draft: ModelDraft): Message {
 
 export async function collectProviderStream(stream: AsyncIterable<ProviderStreamChunk>, draft: ModelDraft,
   publish: ((kind: "content" | "reasoning", chunk: string, first: boolean) => void) | undefined,
-  signal?: AbortSignal, requireTool = false): Promise<ProviderResponse> {
+  signal?: AbortSignal, choice?: ProviderRequest["toolChoice"]): Promise<ProviderResponse> {
   const calls = new Map<string, { name: string; args?: Record<string, unknown>; extra?: Record<string, unknown> }>();
   const images: NonNullable<ProviderResponse["images"]> = [];
   const providerTools: NonNullable<ProviderResponse["providerTools"]> = [];
@@ -76,7 +76,12 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
     // A tool-only stream need not publish a text draft. Preserve evidence
     // of possible action across EOF, provider errors and iterator throws.
     if (chunk.type === "tool-call-start" || chunk.type === "provider-tool-done" ||
-        chunk.type === "web-search-done") draft.toolActivity = true;
+        chunk.type === "web-search-done") {
+      draft.toolActivity = true;
+      // Do not wait for finish: a search may have no corresponding
+      // providerTools entry, and later text must not reach subscribers.
+      if (choice === "none") throw new ProviderToolChoiceError("none");
+    }
     if (chunk.type === "content-delta" || chunk.type === "reasoning-delta") {
       if (!chunk.delta.length) continue;
       if (chunk.type === "content-delta") content += chunk.delta;
@@ -114,7 +119,7 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
     if (!call.name || call.args === undefined) throw new ProviderTerminalError();
     return { id, name: call.name, arguments: call.args, ...(call.extra && { extraContent: call.extra }) };
   });
-  if (requireTool && reportedNativeSearch && !toolCalls.length) throw new ProviderToolChoiceError("required");
+  if (choice === "required" && reportedNativeSearch && !toolCalls.length) throw new ProviderToolChoiceError("required");
   const responseId = (finish as {responseId?: unknown}).responseId;
   return { content: content || null, reasoning: reasoning || null, reasoningDetails: finish.reasoningDetails,
     ...(typeof responseId === "string" ? { responseId } : {}),

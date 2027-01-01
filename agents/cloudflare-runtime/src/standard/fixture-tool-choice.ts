@@ -93,6 +93,22 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
         if (request.messages.at(-1)?.content === "required incomplete")
           yield { type: "tool-call-start" as const, id: "fixture-incomplete-tool", name: "tool_choice_record" };
         const command = request.messages.at(-1)?.content;
+        if (typeof command === "string" && command.startsWith("closed:")) {
+          const [, kind, phase] = command.split(":");
+          if (phase === "partial") yield { type: "content-delta" as const, delta: "before tool" };
+          if (kind === "search") {
+            yield { type: "web-search-done" as const, result: { id: "fixture-search", status: "completed" as const } };
+          } else if (kind === "native") {
+            yield { type: "provider-tool-done" as const, tool: { id: "fixture-native", name: "fixture-native", status: "completed" as const } };
+          } else {
+            yield { type: "tool-call-start" as const, id: "fixture-local", name: "tool_choice_record" };
+            yield { type: "tool-call-done" as const, id: "fixture-local", arguments: {} };
+          }
+          yield { type: "content-delta" as const, delta: "invalid continuation" };
+          yield { type: "reasoning-delta" as const, delta: "invalid reasoning" };
+          yield { type: "finish" as const, finishReason: "stop" as const, usage: response.usage };
+          return;
+        }
         if (command === "batch:native-eof") {
           yield { type: "provider-tool-done" as const, tool: { id: "native-id", name: "fixture-native", status: "completed" as const } };
           return;

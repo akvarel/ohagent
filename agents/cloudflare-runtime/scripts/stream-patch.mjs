@@ -57,7 +57,7 @@ export function streamPatch(part, source, replace) {
                             if (draft) {
                                 const stream = await provider.stream(effective);
                                 consuming = true;
-                                response = await collectProviderStream(stream, draft, publish, effective.signal, required);
+                                response = await collectProviderStream(stream, draft, publish, effective.signal, effective.toolChoice);
                             }
                             else response = await provider.generate(effective);
                         }
