@@ -44,7 +44,9 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
         if (mode === "duplicate") second.id = call.id;
         if (mode === "blank") second.id = "";
         if (mode === "array") second.arguments = [];
-        return { finishReason: "tool_calls", usage, content: null, toolCalls: [call, second] };
+        // Simulate an adapter returning a value outside the SDK union.
+        const finishReason = mode === "unknown-finish" ? "unrecognized" as ProviderResponse["finishReason"] : "tool_calls";
+        return { finishReason, usage, content: null, toolCalls: [call, second] };
       }
       const nestedCommand = last?.content === "nested required missing" ? "required missing"
         : last?.content === "nested required native" ? "required native" : null;
@@ -91,10 +93,21 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
         if (request.messages.at(-1)?.content === "required incomplete")
           yield { type: "tool-call-start" as const, id: "fixture-incomplete-tool", name: "tool_choice_record" };
         const command = request.messages.at(-1)?.content;
+        if (command === "batch:native-eof") {
+          yield { type: "provider-tool-done" as const, tool: { id: "native-id", name: "fixture-native", status: "completed" as const } };
+          return;
+        }
+        if (command === "batch:search-error") {
+          yield { type: "web-search-done" as const, result: { id: "search-id", status: "completed" as const } };
+          yield { type: "error" as const, error: "fixture upstream error", code: "server_error" as const };
+          return;
+        }
         if (command === "batch:orphan")
           yield { type: "tool-call-delta" as const, id: "unknown", argumentsDelta: "{}" };
         for await (const chunk of fixtureProviderStream(response)) {
+          if (chunk.type === "finish" && command === "batch:eof") return;
           yield chunk;
+          if (chunk.type === "tool-call-start" && command === "batch:throw") throw Error("fixture stream cut");
           if (chunk.type === "tool-call-start" && command === "batch:valid")
             yield { type: "tool-call-delta" as const, id: chunk.id, argumentsDelta: "{}" };
           if (chunk.type === "tool-call-done" && command === "batch:late")

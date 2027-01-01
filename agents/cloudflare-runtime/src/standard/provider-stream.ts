@@ -31,7 +31,7 @@ function validBatch(calls: ProviderToolCallPart[]): boolean {
 
 export function validateProviderTerminal(response: ProviderResponse): void {
   if (response.toolCalls !== undefined && !validBatch(response.toolCalls)) throw new ProviderTerminalError();
-  if (response.finishReason === "error" || (response.toolCalls?.length &&
+  if (!["stop", "length", "tool_calls", "content_filter"].includes(response.finishReason) || (response.toolCalls?.length &&
       (response.finishReason === "length" || response.finishReason === "content_filter"))) {
     throw new ProviderTerminalError();
   }
@@ -51,7 +51,7 @@ export function requiredToolOutcome(request: ProviderRequest, response: Provider
 }
 
 export type ModelDraft = {
-  id: string; createdAt: number; prompt: string; depth?: number; parentId?: string; published: boolean; persistenceFailed?: boolean; content: string; reasoning: string;
+  id: string; createdAt: number; prompt: string; depth?: number; parentId?: string; published: boolean; toolActivity?: boolean; persistenceFailed?: boolean; content: string; reasoning: string;
 };
 
 export function modelDraftRecord(draft: ModelDraft): Message {
@@ -73,6 +73,10 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
   let finish: Extract<ProviderStreamChunk, { type: "finish" }> | undefined;
   for await (const chunk of stream) {
     signal?.throwIfAborted();
+    // A tool-only stream need not publish a text draft. Preserve evidence
+    // of possible action across EOF, provider errors and iterator throws.
+    if (chunk.type === "tool-call-start" || chunk.type === "provider-tool-done" ||
+        chunk.type === "web-search-done") draft.toolActivity = true;
     if (chunk.type === "content-delta" || chunk.type === "reasoning-delta") {
       if (!chunk.delta.length) continue;
       if (chunk.type === "content-delta") content += chunk.delta;

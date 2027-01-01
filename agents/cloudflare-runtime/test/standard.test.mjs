@@ -6865,3 +6865,21 @@ for (const direct of [false, true]) {
     }
   });
 }
+
+test("tool evidence before a stream cut blocks fallback even without published text", async () => {
+  const owner = { token: "fixture-owner" };
+  for (const mode of ["native-eof", "search-error", "throw", "eof", "unknown-finish"]) {
+    const id = await make("tool_choice_parent");
+    const done = await turn(id, "batch:" + mode, s => s.status.state === "failed" ||
+      (s.status.state === "idle" && s.messages.some(m => m.role === "assistant")));
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
+      { wrote: false, requests: [mode], fallback: false }, mode);
+    assert.equal(done.status.state, "failed", mode);
+    assert.deepEqual(done.messages.map(m => m.role), ["user"], mode);
+  }
+  const id = await make("tool_choice_parent");
+  const direct = await endpoint(id, "/test/tool-choice", { ...owner, method: "POST", data: "batch:unknown-finish" });
+  assert.equal(direct.status, 500);
+  assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
+    { wrote: false, requests: ["unknown-finish"], fallback: false });
+});

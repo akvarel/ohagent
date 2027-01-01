@@ -85,7 +85,7 @@ export function streamPatch(part, source, replace) {
                     }
                     return response;`);
   source = replace(source, "                    lastError = error;",
-    "                    if (error instanceof ProviderToolChoiceError || error instanceof ProviderTerminalError || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw error;\n                    lastError = error;");
+    "                    if (error instanceof ProviderToolChoiceError || error instanceof ProviderTerminalError || draft?.toolActivity || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw error;\n                    lastError = error;");
   source = replace(source, `            let response;
             try {
                 response = await this.runtime.callModel(this.thread, prompt, request);`, `            let response;

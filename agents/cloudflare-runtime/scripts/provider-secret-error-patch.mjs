@@ -18,9 +18,9 @@ export function providerSecretErrorPatch(part, source, replace) {
                 try {
                     const { provider, secrets } = await this.providerFor(thread, model);
                     attemptSecrets = secrets;`);
-  source = replace(source, `                    if (error instanceof ProviderToolChoiceError || error instanceof ProviderTerminalError || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw error;
+  source = replace(source, `                    if (error instanceof ProviderToolChoiceError || error instanceof ProviderTerminalError || draft?.toolActivity || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw error;
                     lastError = error;`, `                    const safeError = sanitizeProviderError(error, attemptSecrets, thread.knownSecretEnv());
-                    if (error instanceof ProviderToolChoiceError || error instanceof ProviderTerminalError || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw safeError;
+                    if (error instanceof ProviderToolChoiceError || error instanceof ProviderTerminalError || draft?.toolActivity || draft?.published || draft?.persistenceFailed || request.signal?.aborted) throw safeError;
                     lastError = safeError;`);
   return source;
 }
