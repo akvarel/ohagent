@@ -39,7 +39,25 @@ export const scheduleKvIsolationEffect = defineThreadEndpoint(async (_req, state
 
 export const kvIsolationFixture = defineThreadEndpoint(async (req, state) => {
   if (req.method === "POST") {
-    const { value } = await req.json<{ value: unknown }>();
+    const { value, boundary } = await req.json<{ value: unknown; boundary?: string }>();
+    if (boundary === "fill") {
+      // Sixteen JSON string values; account for the container, keys and separators.
+      const keys = Array.from({ length: 16 }, (_, i) => String(i));
+      const overhead = JSON.stringify(Object.fromEntries(keys.map(k => [k, ""]))).length;
+      const last = 1024 * 1024 - overhead - 15 * 65534;
+      for (const key of keys)
+        await state.setValue(key, "x".repeat(key === "15" ? last : 65534));
+      return Response.json({ last });
+    }
+    if (boundary === "resize") {
+      const last = await state.getValue("15") as string;
+      await state.setValue("15", last + "y");
+      return Response.json({});
+    }
+    if (boundary === "replace") {
+      await state.setValue("0", "y");
+      return Response.json({});
+    }
     await state.setValue("isolation", value);
     await state.setValue("delete-null", 1);
     await state.setValue("delete-undefined", 2);
@@ -47,6 +65,9 @@ export const kvIsolationFixture = defineThreadEndpoint(async (req, state) => {
     await state.setValue("delete-undefined", undefined);
     await state.setValue("__proto__", { fixture: true });
   }
+  if (new URL(req.url).searchParams.has("sizes"))
+    return Response.json({ first: (await state.getValue("0") as string)?.length,
+      last: (await state.getValue("15") as string)?.length });
   if (new URL(req.url).searchParams.has("probe"))
     return Response.json(await inspectKvRelationships(state));
   return Response.json({ value: await state.getValue("isolation"), missing: await state.getValue("missing"),

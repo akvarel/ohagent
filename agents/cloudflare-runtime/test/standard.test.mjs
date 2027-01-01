@@ -6956,3 +6956,46 @@ for (const mode of ["duplicate", "overlap", "sequential"]) {
     assert.equal(actual.messages.filter(m => m.tool_calls).length, 1);
   });
 }
+
+test("thread KV refuses malformed containers without replacing them", async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make(), path = "/test/kv-isolation", token = "fixture-owner";
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name: JSON.stringify([id.tenant, id.tree]) });
+  for (const payload of ["null", '["wrong"]', '"text"', "42", "false"]) {
+    await db.exec("INSERT OR REPLACE INTO sa_documents VALUES(?, 'kv', ?)", id.thread, payload);
+    assert.equal((await endpoint(id, path, { token })).status, 500, payload);
+    assert.equal((await endpoint(id, path, { token, method: "POST", data: { value: 1 } })).status, 500);
+    assert.equal((await db.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='kv'", id.thread))[0].payload, payload);
+  }
+  await db.exec("DELETE FROM sa_documents WHERE id=? AND kind='kv'", id.thread);
+  assert.equal((await endpoint(id, path, { token })).body.value, null);
+});
+
+test("thread KV at exactly one MiB survives overflow and mid-write rollback", { timeout: 20000 }, async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make(), path = "/test/kv-isolation", token = "fixture-owner";
+  const write = boundary => endpoint(id, path, { token, method: "POST", data: { boundary } });
+  const sizes = async () => (await endpoint(id, path + "?sizes", { token })).body;
+  const filled = await write("fill");
+  assert.equal(filled.status, 200);
+  const expected = { first: 65534, last: filled.body.last };
+  assert.deepEqual(await sizes(), expected);
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name: JSON.stringify([id.tenant, id.tree]) });
+  const parts = () => db.exec("SELECT part,data FROM sa_document_parts WHERE id=? AND kind='kv' ORDER BY part", id.thread);
+  const original = await parts();
+  assert.equal(original.reduce((sum, p) => sum + p.data.byteLength, 0), 1048576);
+  assert.equal((await write("resize")).status, 500);
+  assert.deepEqual(await parts(), original);
+  await db.exec(`CREATE TRIGGER reject_kv AFTER INSERT ON sa_document_parts
+    WHEN NEW.kind='kv' AND NEW.part=1 BEGIN SELECT RAISE(ABORT,'fixture KV cut'); END`);
+  assert.equal((await write("replace")).status, 500);
+  assert.deepEqual(await parts(), original);
+  await db.exec("DROP TRIGGER reject_kv");
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await sizes(), expected);
+  assert.equal((await write("replace")).status, 200);
+  assert.deepEqual(await sizes(), { ...expected, first: 1 });
+});

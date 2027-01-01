@@ -604,7 +604,12 @@ export class SqliteThreadStore {
   }
 
   loadKv(id: string): Record<string, unknown> {
-    return Object.assign(Object.create(null), this.get<Record<string, unknown>>(id, "kv", {}));
+    // A missing row is empty; a present scalar or array is not. Coercing
+    // either into a dictionary would let the next write erase the evidence.
+    const kv = this.get<unknown>(id, "kv", {});
+    if (kv === null || typeof kv !== "object" || Array.isArray(kv))
+      throw Error("Invalid thread KV container");
+    return Object.assign(Object.create(null), kv);
   }
   saveKv(id: string, kv: Record<string, unknown>) {
     const encoder = new TextEncoder();
