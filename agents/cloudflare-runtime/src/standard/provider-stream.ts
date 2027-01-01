@@ -15,7 +15,22 @@ export class ProviderTerminalError extends Error {
   constructor() { super("Provider response terminated without a usable result"); }
 }
 
+// Validate the whole envelope before accepting even the first tool. Per-tool
+// schema checks still belong to dispatch; IDs need only be unique in a batch.
+function validBatch(calls: ProviderToolCallPart[]): boolean {
+  if (!Array.isArray(calls)) return false;
+  const seen = new Set<string>();
+  for (const call of calls) {
+    if (typeof call?.id !== "string" || !call.id.trim() || seen.has(call.id) ||
+        typeof call.name !== "string" || !call.name.trim() ||
+        !call.arguments || typeof call.arguments !== "object" || Array.isArray(call.arguments)) return false;
+    seen.add(call.id);
+  }
+  return true;
+}
+
 export function validateProviderTerminal(response: ProviderResponse): void {
+  if (response.toolCalls !== undefined && !validBatch(response.toolCalls)) throw new ProviderTerminalError();
   if (response.finishReason === "error" || (response.toolCalls?.length &&
       (response.finishReason === "length" || response.finishReason === "content_filter"))) {
     throw new ProviderTerminalError();
@@ -26,10 +41,7 @@ export function requiredToolOutcome(request: ProviderRequest, response: Provider
   const calls = response.toolCalls ?? [];
   if (calls.length) {
     return response.finishReason !== "error" && response.finishReason !== "content_filter" && response.finishReason !== "length" &&
-      new Set(calls.map(call => call?.id)).size === calls.length &&
-      calls.every(call => typeof call?.id === "string" && call.id.length > 0 &&
-        typeof call.name === "string" && call.name.length > 0 &&
-        !!call.arguments && typeof call.arguments === "object" && !Array.isArray(call.arguments))
+      validBatch(calls)
       ? "accept" : "reject";
   }
   // An informational native result isn't a call to dispatch locally. Do not
@@ -73,13 +85,14 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
         draft.published = true;
       }
     } else if (chunk.type === "tool-call-start") {
-      if (calls.has(chunk.id)) throw Error("Duplicate streamed tool ID");
+      if (calls.has(chunk.id)) throw new ProviderTerminalError();
       calls.set(chunk.id, { name: chunk.name, extra: chunk.extraContent });
-    } else if (requireTool && chunk.type === "tool-call-delta" && !calls.has(chunk.id)) {
-      throw Error("Unexpected streamed tool delta");
+    } else if (chunk.type === "tool-call-delta") {
+      const call = calls.get(chunk.id);
+      if (!call || call.args !== undefined || typeof chunk.argumentsDelta !== "string") throw new ProviderTerminalError();
     } else if (chunk.type === "tool-call-done") {
       const call = calls.get(chunk.id);
-      if (!call || call.args !== undefined) throw Error("Unexpected streamed tool completion");
+      if (!call || call.args !== undefined || chunk.arguments === undefined) throw new ProviderTerminalError();
       call.args = chunk.arguments;
       call.extra = chunk.extraContent ?? call.extra;
     } else if (chunk.type === "image-done") images.push(chunk.image);
@@ -94,7 +107,7 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
   signal?.throwIfAborted();
   if (!finish || finish.finishReason === "error") throw Error("Provider stream did not complete successfully");
   const toolCalls: ProviderToolCallPart[] = [...calls].map(([id, call]) => {
-    if (!call.name || call.args === undefined) throw Error("Provider stream ended with an incomplete tool call");
+    if (!call.name || call.args === undefined) throw new ProviderTerminalError();
     return { id, name: call.name, arguments: call.args, ...(call.extra && { extraContent: call.extra }) };
   });
   if (requireTool && reportedNativeSearch && !toolCalls.length) throw new ProviderToolChoiceError("required");

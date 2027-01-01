@@ -16,7 +16,8 @@ export const choiceRequired = definePrompt({ name: "tool_choice_required", promp
   toolDescription: "Run with a tool", model: "tool_choice_model", toolChoice: "required",
   tools: ["tool_choice_record"], includeChat: true, requiredSchema: z.object({ command: z.string() }) });
 export const choiceRouter = definePrompt({ name: "tool_choice_router", prompt: "Fixture choice router", toolDescription: "Route to nested fixture",
-  model: "tool_choice_model", tools: [{ name: "tool_choice_none", initUserMessageProperty: "command" },
+  model: "tool_choice_model", requiredSchema: z.object({ command: z.string() }),
+  tools: ["tool_choice_record", { name: "tool_choice_none", initUserMessageProperty: "command" },
     { name: "tool_choice_required", initUserMessageProperty: "command" }] });
 export const choiceRecord = defineTool({ description: "Store a test-only marker", args: z.object({}),
   async execute(state) {
@@ -34,6 +35,17 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
     const required = req.messages[0]?.content === "Fixture choice required";
     if (!required && req.messages[0]?.content !== "Fixture choice none") {
       if (last?.role === "tool") return { finishReason: "stop", usage, content: "fixture choice parent finished" };
+      if (typeof last?.content === "string" && last.content.includes("batch:")) {
+        const mode = last.content.split("batch:")[1]!.split('"')[0];
+        const calls = await context?.state?.getValue("tool-choice-requests") as string[] | null;
+        await context?.state?.setValue("tool-choice-requests", [...(calls ?? []), mode]);
+        const call = { id: "batch-first", name: "tool_choice_record", arguments: {} };
+        const second = { ...call, id: "batch-second" };
+        if (mode === "duplicate") second.id = call.id;
+        if (mode === "blank") second.id = "";
+        if (mode === "array") second.arguments = [];
+        return { finishReason: "tool_calls", usage, content: null, toolCalls: [call, second] };
+      }
       const nestedCommand = last?.content === "nested required missing" ? "required missing"
         : last?.content === "nested required native" ? "required native" : null;
       const name = nestedCommand ? "tool_choice_required" : "tool_choice_none";
@@ -78,7 +90,16 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
           yield { type: "web-search-done" as const, result: { id: "fixture-search", status: "completed" as const } };
         if (request.messages.at(-1)?.content === "required incomplete")
           yield { type: "tool-call-start" as const, id: "fixture-incomplete-tool", name: "tool_choice_record" };
-        yield* fixtureProviderStream(response);
+        const command = request.messages.at(-1)?.content;
+        if (command === "batch:orphan")
+          yield { type: "tool-call-delta" as const, id: "unknown", argumentsDelta: "{}" };
+        for await (const chunk of fixtureProviderStream(response)) {
+          yield chunk;
+          if (chunk.type === "tool-call-start" && command === "batch:valid")
+            yield { type: "tool-call-delta" as const, id: chunk.id, argumentsDelta: "{}" };
+          if (chunk.type === "tool-call-done" && command === "batch:late")
+            yield { type: "tool-call-delta" as const, id: chunk.id, argumentsDelta: "{}" };
+        }
       })();
     } };
 } });

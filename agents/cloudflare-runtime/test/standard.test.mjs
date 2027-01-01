@@ -6835,3 +6835,33 @@ for (const cut of ["none", "claim", "pending"]) {
     assert.deepEqual(trace.body.map(call => call.input.question), ["queued prompt gated", "queued prompt fallback"]);
   });
 }
+
+for (const direct of [false, true]) {
+  test("auto tool batches are validated before any dispatch, direct: " + direct, async () => {
+    const owner = { token: "fixture-owner" };
+    const modes = ["valid", "array", "blank", "duplicate", ...(direct ? [] : ["orphan", "late"])];
+    for (const mode of modes) {
+      const id = await make("tool_choice_parent");
+      const valid = mode === "valid";
+      const command = "batch:" + mode;
+      let done;
+      if (direct) {
+        const response = await endpoint(id, "/test/tool-choice", { ...owner, method: "POST", data: command });
+        assert.equal(response.status, valid ? 200 : 500, JSON.stringify(response));
+        done = response.body;
+      } else {
+        done = await turn(id, command, s => s.status.state === "failed" ||
+          (s.status.state === "idle" && s.messages.some(m => m.role === "assistant")));
+      }
+      const observed = (await endpoint(id, "/test/tool-choice", owner)).body;
+      assert.deepEqual(observed, { wrote: valid, requests: [mode], fallback: false }, mode);
+      if (direct) assert.equal(valid ? done.status : done.error.code, valid ? "success" : "endpoint_failed");
+      else {
+        assert.equal(done.status.state, valid ? "idle" : "failed");
+        assert.deepEqual(done.messages.filter(m => m.role === "tool").map(m => m.tool_call_id),
+          valid ? ["batch-first", "batch-second"] : []);
+        if (!valid) assert(!done.messages.some(m => m.tool_calls));
+      }
+    }
+  });
+}

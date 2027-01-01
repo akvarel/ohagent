@@ -500,6 +500,8 @@ export const fixturePack: PackedModule = {
     "test/scoped-attachment-fixture.post": async () => scopedAttachmentFixture,
     "test/immediate-object.get": async () => immediateInspection,
     "test/immediate-object.patch": async () => immediateUpdate,
+    "test/tool-choice.post": async () => defineThreadEndpoint(async (req, state) =>
+      Response.json(await state.invokeTool("tool_choice_router", { command: await req.json() }))),
     "test/tool-choice.get": async () => choiceInspect,
     "test/tool-order.get": async () => toolOrderInspect,
     "test/nested-reasoning.get": async () => reasoningInspect,
