@@ -1,4 +1,4 @@
-import { recoverProviderMetadata } from "./provider-metadata";
+import { recoverProviderMetadata, settleAbandonedMetadata } from "./provider-metadata";
 import { DurableObject } from "cloudflare:workers";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Message, ScheduledEffect, ThreadEndpointAuth, ThreadState, ThreadUser } from "@standardagents/spec";
@@ -250,6 +250,7 @@ export class CloudRuntime extends Runtime {
     if (committed.parent)
       this.threadFor(committed.parent).data.children = committed.parent.children;
     for (const current of live) this.requestTerminate(current);
+    for (const current of live) settleAbandonedMetadata(store, current.threadId);
     const changed = new Set(committed.statusChanged);
     for (const current of live) {
       if (changed.has(current.threadId))

@@ -97,16 +97,23 @@ export function recoverProviderMetadata(store: SqliteThreadStore) {
     WHERE ${predicate}
       AND EXISTS (SELECT 1 FROM sa_documents t WHERE t.id=d.id AND t.kind='thread')
       AND NOT EXISTS (SELECT 1 FROM sa_deletion_fence f WHERE f.id=d.id)`).toArray();
-  for (const {id} of candidates) {
-    try {
-      const rows = store.get<Row[]>(id, kind, []);
-      if (!Array.isArray(rows) || !rows.some(row => row?.status === "pending")) continue;
-      store.put(id, kind, rows.map(row => row?.status === "pending"
-        ? { ...row, status: "interrupted" } : row));
-    } catch {
-      // The store rewrites a whole log atomically. Keep a failed candidate
-      // for the next cold start without blocking other threads in this shard.
-      console.warn("Provider metadata recovery deferred");
-    }
+  for (const {id} of candidates) settleAbandonedMetadata(store, id, true);
+}
+
+// Runtime termination is authoritative before this best-effort cleanup.
+// A cold start can also retire pending records of a nonterminated thread.
+export function settleAbandonedMetadata(store: SqliteThreadStore, id: string, coldStart = false) {
+  try {
+    if (store.deletionRoot(id)) return;
+    const rows = store.get<Row[]>(id, kind, []);
+    if (!Array.isArray(rows) || !rows.some(row => row?.status === "pending")) return;
+    const thread = store.load(id);
+    if (!thread || (!coldStart && thread.terminated === null)) return;
+    const status = thread.terminated === null ? "interrupted" : "terminated";
+    store.put(id, kind, rows.map(row => row?.status === "pending" ? { ...row, status } : row));
+  } catch {
+    // Never block a shutdown or another thread on optional telemetry.
+    // Atomic replacement leaves the pending rows for the next cold start.
+    console.warn("Provider metadata recovery deferred");
   }
 }

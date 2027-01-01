@@ -561,7 +561,7 @@ test("required-tool retry reconstructs the published OpenAI adapter transport be
   }finally{await mf?.dispose();await rm(dir,{recursive:true,force:true});}
 });
 
-for (const mode of ["release","stop","failure","null","delete","timeout","direct","restart"]) test("metadata hook runs outside model steps and joins settlement: "+mode, async () => {
+for (const mode of ["release","stop","failure","null","delete","timeout","direct","restart","terminate","terminate-fault"]) test("metadata hook runs outside model steps and joins settlement: "+mode, async () => {
   const settings={...responsesSettings,agent:"metadata_probe",shortAlarm:mode==="restart"};
   const dir=await mkdtemp(join(tmpdir(),"ohagent-metadata-"));
   let mf;
@@ -614,6 +614,30 @@ for (const mode of ["release","stop","failure","null","delete","timeout","direct
       assert.equal((await client(path)).status.state,"running","first metadata result still pending");
       assert.deepEqual((await logs()).map(row=>row.status),["pending","complete"]);
       assert.equal((await client(path+"/test/calculation-count")).count,1);
+      if(mode==="terminate"||mode==="terminate-fault"){
+        const before=await logs();
+        const expected=[{...before[0],status:"terminated"},before[1]];
+        const name=JSON.stringify(["managed","tenant-1",settings.packageId]);
+        const db=await mf.unsafeGetDurableObjectStorage("external-standard","StandardTree",{name});
+        const fault=mode==="terminate-fault";
+        if(fault)await db.exec(`CREATE TRIGGER reject_terminal_log AFTER INSERT ON sa_documents
+          WHEN NEW.kind='provider_log_v1'
+          BEGIN SELECT RAISE(ABORT,'metadata termination fault'); END`);
+        const result=await inspect({mode:"terminate-now",release:true});
+        assert.equal(result.aborted,true);
+        assert.equal((await client(path)).status.reason,"terminated");
+        assert.deepEqual(await logs(),fault?before:expected);
+        if(fault)await db.exec("DROP TRIGGER reject_terminal_log");
+        await sleep(30);
+        assert.deepEqual(await logs(),fault?before:expected,"late metadata cannot complete after termination");
+        assert.deepEqual((await client(path+"/messages")).messages,history);
+        await mf.dispose();mf=await start(dir,settings);
+        assert.equal((await client(path)).status.reason,"terminated");
+        assert.deepEqual(await logs(),expected);
+        assert.deepEqual((await client(path+"/messages")).messages,history);
+        assert.deepEqual(await (await (await mf.getWorker("provider-fixture")).fetch("http://fixture/observed")).json(),[]);
+        return;
+      }
       if(mode==="restart"){
         const before=await logs();
         const restarted=[{...before[0],status:"interrupted"},before[1]];

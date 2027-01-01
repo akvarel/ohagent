@@ -188,6 +188,7 @@ export function observeFixtureRuntimeEvent(event) {
 export const threadEndpoints = {
   "test/metadata.post": async () => defineThreadEndpoint(async (req,state) => {
     const p=probe(state.threadId), {mode,release}=await req.json();
+    if (mode === "terminate-now") await state.terminate();
     if (mode) p.mode=mode;
     if (mode === "direct") return Response.json(await state.invokeTool("metadata_direct",{}));
     if (release) p.release?.();
