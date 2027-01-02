@@ -109,6 +109,14 @@ the example offers two choices:
    model test. The paid provider receives input text and, if requested by a
    tool call, the meter snapshot. This is separate from ChatGPT/Codex login.
 
+## Standard Agent Specification port (experimental)
+
+The [0.2.0 Workers port and compatibility checklist](STANDARD-COMPATIBILITY.md)
+documents the separate host for packed and local agent sources and its
+workerd tests. It is not enabled by the standalone runner configuration.
+A separate opt-in, test-only leased Standard profile below composes the same
+engine with the bounded job runner.
+
 ## Queue runner with an application-owned job ledger
 
 `src/leased/` is a separate, opt-in mode. An application that already owns the
@@ -138,6 +146,19 @@ leases are retried; queue retry exhaustion is not a terminal ledger state.
   separately from prompt content. As a bounded first slice, each run can call
   the provider once. The request may still be repeated on a future claim
   after an ambiguous failure.
+
+The experimental `standard-operation.ts` / `standard-provider.ts` profile
+runs a trusted single-prompt Standard JSON proposal in a private job-scoped
+DO. Queue and private binding carry only the ID; claim authentication,
+decryption, host-bound model invocation and completion happen inside that DO.
+It checkpoints the exact attempt and can reuse its committed result on
+same-generation completion retry without model replay. The mock fixture and
+its dry-run config are not a production Flatly runner. It requires a pinned
+one-call model, strict local result validator, serialized job delivery and
+a 32-byte storage secret. The actual application owns authorization, lease
+generations and business record acceptance; the profile retains only its
+local last attempt/conversation, not another application ledger. See the
+[profile limits and evidence](STANDARD-COMPATIBILITY.md#bounded-leased-standard-execution).
 
 To require the synthetic Java 25 sender test locally, use
 `JAVA_25=/path/to/jdk-25/bin/java REQUIRE_JAVA_INTEROP=1 npm run check`.

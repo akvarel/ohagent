@@ -1,0 +1,12 @@
+{
+  "name": "@ohagent/responses-portability-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.mts",
+  "exports": { ".": { "types": "./index.d.mts", "import": "./index.mjs", "default": "./index.mjs" } },
+  "keywords": ["standardagent"],
+  "standardagent": { "entryAgents": ["responses_probe", "transport_probe", "required_transport_probe", "metadata_probe", "router_chat", "router_responses"], "threadEndpoints": ["test/metadata.post", "test/transport.post", "test/credential.post", "test/calculation-count.get", "test/runtime-errors.get", "test/nested-error.post"] },
+  "peerDependencies": { "@standardagents/spec": "0.45.10", "@standardagents/openrouter": "0.45.10", "@standardagents/openai": "0.45.10", "zod": "^4.0.0" }
+}

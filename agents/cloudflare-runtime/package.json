@@ -9,16 +9,26 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "bundle": "wrangler deploy --dry-run --outdir .bundle && wrangler deploy --dry-run --config test/wrangler.jsonc --outdir .bundle/leased",
-    "test": "npm run bundle && node --test test/*.test.mjs",
-    "check": "npm run typecheck && npm test"
+    "test": "npm run bundle && npm run bundle:standard && npm run bundle:external-standard && node --test test/*.test.mjs",
+    "check": "npm run typecheck && npm test",
+    "prepare": "node scripts/prepare-standard-engine.mjs && node scripts/install-portability-fixture.mjs && node scripts/discover-standard-packs.mjs test/packed-project src/standard/.generated-packs.ts && node scripts/discover-standard-local.mjs test/packed-project src/standard/.generated-local.ts 1.0.0",
+    "bundle:standard": "npm run prepare && wrangler deploy --dry-run --config wrangler.standard.jsonc --outdir .bundle/standard && wrangler deploy --dry-run --config wrangler.leased-standard.jsonc --outdir .bundle/leased-standard",
+    "bundle:external-standard": "npm ci --prefix test/external-project --ignore-scripts --no-fund --no-audit --prefer-offline && node scripts/discover-standard-packs.mjs test/external-project test/external-project/.generated-packs.ts && tsc --noEmit -p test/tsconfig.external.json && wrangler deploy --dry-run --config test/wrangler.external-standard.jsonc --outdir .bundle/external-standard"
   },
   "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "@standardagents/spec": "0.45.14",
+    "@t-works/standardagents-runtime": "0.2.5",
+    "quickjs-emscripten-core": "0.32.0",
+    "sucrase": "3.35.0",
+    "typescript": "5.9.3",
+    "yaml": "2.8.2",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261203.1",
+    "@types/node": "24.19.4",
     "miniflare": "5.20261201.0-beta",
-    "typescript": "5.9.3",
     "wrangler": "4.171.0"
   }
 }
