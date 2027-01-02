@@ -41,6 +41,23 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
         const mode = last.content.split("batch:")[1]!.split('"')[0];
         const calls = await context?.state?.getValue("tool-choice-requests") as string[] | null;
         await context?.state?.setValue("tool-choice-requests", [...(calls ?? []), mode]);
+        if (mode === "peer-direct") {
+          const until = Date.now() + 4000;
+          while (!await context?.state?.getValue("continue-model-stream")) {
+            req.signal?.throwIfAborted();
+            if (Date.now() >= until) throw Error("Peer gate timed out");
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+        }
+        if (mode === "delete-direct") {
+          // Simulate an adapter that returns tool requests even after abort.
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, 4000);
+            const release = () => { clearTimeout(timer); resolve(); };
+            if (req.signal?.aborted) release();
+            else req.signal?.addEventListener("abort", release, { once: true });
+          });
+        }
         const call = { id: "batch-first", name: "tool_choice_record", arguments: {} };
         const second = { ...call, id: "batch-second" };
         if (mode === "direct-reuse") {

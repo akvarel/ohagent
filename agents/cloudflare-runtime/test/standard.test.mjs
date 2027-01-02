@@ -7171,3 +7171,33 @@ test("endpoint invokeTool cannot borrow a concurrent model turn for lifecycle ca
     assert.deepEqual(await probe(), idle);
   } finally { c.ws.close(1000); }
 });
+
+test("deletion cancels a direct endpoint model without accepting late tools", async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const create = async () => (await managed("/threads", "fixture-owner", "POST",
+    { agent_id: "ohagent-standard-fixture/handler_probe" })).body.threadId;
+  const target = await create(), peer = await create();
+  const path = id => "/threads/" + id + "/test/tool-choice";
+  const invoke = (id, command) => managed(path(id), "fixture-owner", "POST", "batch:" + command);
+  const pending = invoke(target, "delete-direct");
+  const other = invoke(peer, "peer-direct");
+  const until = Date.now() + 2000;
+  while (!(await managed(path(target))).body.requests?.length || !(await managed(path(peer))).body.requests?.length) {
+    assert(Date.now() < until, "direct request did not reach provider");
+    await sleep(15);
+  }
+  assert.equal((await managed("/threads/" + target, "fixture-owner", "DELETE")).status, 200);
+  assert.equal((await managed("/threads/" + peer + "/test/continue-stream", "fixture-owner", "POST")).status, 200);
+  assert.equal((await other).body.status, "success");
+  const result = await Promise.race([pending, sleep(1500).then(() => null)]);
+  assert.equal(result?.status, 500, "deleted provider must settle before its own timeout");
+  assert.equal(result.body.error.code, "endpoint_failed");
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree",
+    { name: JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]) });
+  assert.deepEqual(await db.exec("SELECT kind FROM sa_documents WHERE id=?", target), []);
+  await mf.dispose();
+  mf = await start(dir);
+  assert.equal((await managed("/threads/" + target)).status, 404);
+  assert.deepEqual((await managed(path(peer))).body, { wrote: true, requests: ["peer-direct"], fallback: false });
+});

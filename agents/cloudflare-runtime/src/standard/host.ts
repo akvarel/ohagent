@@ -183,6 +183,8 @@ export class CloudRuntime extends Runtime {
   // not with a concurrent client endpoint or a subsequent conversation.
   effectSignal(): AbortSignal | undefined { return this.#effectScope.getStore()?.controller.signal; }
   assertEffectScope() {
+    const endpoint = this.#ownerCaller.getStore();
+    if (endpoint?.active) endpoint.controller.signal.throwIfAborted();
     const scope = this.#effectScope.getStore();
     if (!scope) return;
     const store = this.store as unknown as SqliteThreadStore;
@@ -265,11 +267,32 @@ export class CloudRuntime extends Runtime {
   override isBusy(threadId: string) {
     return this.#effectFlows.has(threadId) || super.isBusy(threadId);
   }
-  #ownerCaller = new AsyncLocalStorage<{ caller: string | null; access: boolean; active: boolean } | undefined>();
-  withOwnerCaller<T>(auth: ThreadEndpointAuth, callback: () => Promise<T>): Promise<T> {
-    const scope = { caller: auth.caller?.id ?? null, access: auth.threadAccess, active: true };
+  #endpointCalls = new Map<string, Set<AbortController>>();
+  endpointSignal(threadId: string): AbortSignal | undefined {
+    const scope = this.#ownerCaller.getStore();
+    return scope?.active && scope.threadId === threadId ? scope.controller.signal : undefined;
+  }
+  cancelEndpointCalls(threadId: string) {
+    for (const controller of this.#endpointCalls.get(threadId) ?? [])
+      controller.abort(Error("Thread deleted"));
+  }
+  #ownerCaller = new AsyncLocalStorage<{ threadId: string; controller: AbortController; caller: string | null; access: boolean; active: boolean } | undefined>();
+  withOwnerCaller<T>(threadId: string, auth: ThreadEndpointAuth, callback: () => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const calls = this.#endpointCalls.get(threadId) ?? new Set<AbortController>();
+    this.#endpointCalls.set(threadId, calls);
+    calls.add(controller);
+    const scope = { threadId, controller, caller: auth.caller?.id ?? null, access: auth.threadAccess, active: true };
     return this.#ownerCaller.run(scope, async () => {
-      try { return await callback(); } finally { scope.active = false; }
+      try {
+        const response = await callback();
+        controller.signal.throwIfAborted();
+        return response;
+      } finally {
+        scope.active = false;
+        calls.delete(controller);
+        if (!calls.size) this.#endpointCalls.delete(threadId);
+      }
     });
   }
   skillsFor(threadId: string) {
@@ -771,6 +794,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
       const selection = this.#store.beginDeletion(threadId);
       if (!selection) throw new HttpError(404, "thread_not_found");
       for (const id of selection.ids) {
+        this.#runtime?.cancelEndpointCalls(id);
         for (const socket of this.ctx.getWebSockets(id)) {
           try { socket.close(1000, "Thread deleted"); } catch { /* already closed */ }
         }
@@ -942,6 +966,10 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           return await this.#namespace.run(parseQualifiedName(record.agent_id)[0] ?? packageId,
             () => clientMessageResponse(req, parsed.path, live, this.#store, () => this.#kick(),
               message => publishMessage(this.ctx, threadId, message)));
+        // Project hydration may have yielded to deletion before the endpoint
+        // could register for cancellation.
+        if (this.#store.deletionRoot(threadId) || !this.#store.load(threadId))
+          return endpointError(404, "thread_not_found", "Thread not found");
         // Keep the canonical thread/store and concurrent execution untouched.
         // Endpoint methods still see at-rest context even during an active turn.
         const atRest = new Proxy(live, {
@@ -950,8 +978,11 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
               key === "activeEnvDefaults" ? {} : Reflect.get(target, key, receiver),
         });
         const response = await this.#namespace.run(found.packageId, () =>
-          this.#runtime!.withOwnerCaller(auth, async () =>
-            invokeEndpoint(await found.handler(), req, atRest as unknown as ThreadState, found.params, auth)));
+          this.#runtime!.withOwnerCaller(threadId, auth, async () => {
+            const handler = await found.handler();
+            this.#runtime!.endpointSignal(threadId)?.throwIfAborted();
+            return invokeEndpoint(handler, req, atRest as unknown as ThreadState, found.params, auth);
+          }));
         // Handlers can enqueue work or schedule effects between turns.
         this.#kick();
         return response;

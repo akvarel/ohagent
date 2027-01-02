@@ -26,7 +26,7 @@ export function subpromptContextPatch(part, source, replace) {
                 messages: await context.contextMessages(prompt, side, model, omitted, null, messages),
                 tools: tools.map((tool) => this.providerTool(tool)),`);
   source = replace(source, "signal: this.executions.get(thread.threadId)?.abort.signal,",
-    "signal: execution?.abort.signal,");
+    "signal: execution?.abort.signal ?? this.endpointSignal(thread.threadId),");
 
   source = replace(source, "hookEntries(thread, hookName) {",
     "hookEntries(thread, hookName, promptName = thread.activePrompt) {");
