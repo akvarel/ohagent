@@ -76,10 +76,12 @@ export const orderNestedDone = defineHook({ id: "order_nested_done", hook: "tool
   async execute(state, call, result) {
     const { messages } = await state.getMessages();
     const text = result.result ?? result.error ?? "";
-    const expected = text.startsWith("nested handled ") && text.includes("[redacted:" + key + "]") &&
+    const masked = text.startsWith("nested handled ") && text.includes("[redacted:" + key + "]");
+    const expected = masked &&
       messages.some(message => message.depth === 1 && message.tool_call_id === call.id &&
         message.tool_status === result.status && message.content === text);
-    await trace(state, "nested:done:" + call.id + ":" + (expected ? result.status : "unexpected"));
+    const outcome = expected ? result.status : masked && !messages.length ? "direct:" + result.status : "unexpected";
+    await trace(state, "nested:done:" + call.id + ":" + outcome);
     // Observers cannot rewrite what the next provider receives.
     result.result = "ignored observer mutation";
   } });

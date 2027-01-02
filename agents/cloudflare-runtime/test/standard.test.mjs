@@ -7099,3 +7099,47 @@ for (const cut of ["none", "claim", "caller"]) {
       ["queued prompt bridge", "queued prompt gated", "queued prompt fallback"]);
   });
 }
+
+test("direct named prompt reports nested tool events without inventing a chat turn", async () => {
+  const id = await make("tool_order_probe"), owner = { token: "fixture-owner" };
+  const path = "/test/tool-order";
+  const history = async () => (await endpoint(id, "/messages?depth=3&includeSilent=true", owner)).body.messages;
+  const c = connect(await upgrade(id, "?depth=3&reasoning=true&includeSilent=true", owner));
+  let inspection;
+  try {
+    await frameUntil(c, f => f.type === "thread_status");
+    assert.equal((await endpoint(id, path, { method: "POST", token: "fixture-visitor" })).status, 403);
+    const response = await endpoint(id, path, { ...owner, method: "POST" });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.status, "success");
+    assert.match(response.body.result, /nested handled fixture exception: \[redacted:TOOL_FIXTURE_SECRET\]/);
+    assert.match(response.body.result, /nested handled fixture result: \[redacted:TOOL_FIXTURE_SECRET\]/);
+    c.ws.send("stream_ping");
+    await frameUntil(c, f => f === "stream_pong");
+    const events = c.frames.filter(f => f.type === "event" && f.eventType.startsWith("tool_call_"));
+    assert.deepEqual(events.map(f => [f.eventType, f.data.id, f.data.name, f.data.status]), [
+      ["tool_call_started", "fixture-failure", "tool_order_throw", undefined],
+      ["tool_call_done", "fixture-failure", "tool_order_throw", "error"],
+      ["tool_call_started", "fixture-success", "tool_order_nested_follow", undefined],
+      ["tool_call_done", "fixture-success", "tool_order_nested_follow", "success"],
+    ]);
+    assert(!c.frames.some(f => ["message_data", "message_chunk", "reasoning_chunk"].includes(f.type)));
+    inspection = (await endpoint(id, path, owner)).body;
+    assert.deepEqual(inspection.trace, [
+      "nested:provider:calls", "nested:start:fixture-failure", "execute:fixture-failure",
+      "nested:failure:fixture-failure", "nested:done:fixture-failure:direct:error",
+      "nested:start:fixture-success", "execute:fixture-success", "nested:success:fixture-success",
+      "nested:done:fixture-success:direct:success", "nested:provider:results",
+    ]);
+    assert.deepEqual(inspection.provider.map(row => row.content), [
+      "Error: nested handled fixture exception: [redacted:TOOL_FIXTURE_SECRET]",
+      "nested handled fixture result: [redacted:TOOL_FIXTURE_SECRET]",
+    ]);
+    assert.doesNotMatch(JSON.stringify([response, inspection, c.frames]), /synthetic-|ignored observer mutation/);
+    assert.deepEqual(await history(), []);
+  } finally { c.ws.close(1000); }
+  await mf.dispose();
+  mf = await start(dir);
+  assert.deepEqual(await history(), []);
+  assert.deepEqual((await endpoint(id, path, owner)).body, inspection);
+});

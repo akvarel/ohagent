@@ -503,6 +503,8 @@ export const fixturePack: PackedModule = {
     "test/tool-choice.post": async () => defineThreadEndpoint(async (req, state) =>
       Response.json(await state.invokeTool("tool_choice_router", { command: await req.json() }))),
     "test/tool-choice.get": async () => choiceInspect,
+    "test/tool-order.post": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json(await state.invokeTool("tool_order_nested", {}))),
     "test/tool-order.get": async () => toolOrderInspect,
     "test/nested-reasoning.get": async () => reasoningInspect,
     "test/nested-handoff.get": async () => handoffNestedTrace,
