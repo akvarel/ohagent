@@ -2428,6 +2428,21 @@ signal. The suspended guest reports termination before the host wait is
 released. Neither handler returns success. This is not a guarantee of
 cancellation of native host work or of already-dispatched remote actions.
 
+### Endpoint origin after relationship traversal
+
+[Thread Endpoints](https://standardagentspec.org/0.2.0/specification/threads/endpoints/)
+requires a null execution on the endpoint state. A child lookup followed
+by a parent lookup can return the canonical origin. Map that origin back
+to the request's at-rest view rather than wrapping its live execution.
+
+A workerd regression creates a child, then holds a parent model stream
+after the first visible WebSocket chunk. Before the fix a round trip
+exposed the active execution and let the endpoint invoke `subagents`.
+Now both the null execution and the lifecycle refusal match the idle
+probe, and releasing the stream still completes the original response.
+This covers returning to the origin, not projection of every distinct
+related thread during its own concurrent turn.
+
 ### Endpoint state retained across child deletion
 
 The packed endpoint view checks both its origin and the related thread

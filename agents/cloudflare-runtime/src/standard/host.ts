@@ -324,7 +324,10 @@ export class CloudRuntime extends Runtime {
             if (key !== "getChildThread" && key !== "getParentThread") return result;
             return Promise.resolve(result as Promise<ThreadState | null>).then(related => {
               check();
-              return related ? wrap(related) : null;
+              if (!related) return null;
+              // Relationship traversal returns the canonical origin on a round trip.
+              // Reuse its at-rest endpoint view, never the concurrent turn.
+              return wrap(related.threadId === origin.threadId ? state : related);
             });
           };
         },

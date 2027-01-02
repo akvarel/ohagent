@@ -505,6 +505,12 @@ export const fixturePack: PackedModule = {
     "test/tool-choice.get": async () => choiceInspect,
     "test/tool-order.post": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json(await state.invokeTool("tool_order_nested", {}))),
+    "test/round-trip.post": async () => defineThreadEndpoint(async (_req, state) => {
+      const child = await state.getChildThread(state.children[0]!.reference);
+      const back = await child!.getParentThread();
+      if (!back || back.threadId !== state.threadId) throw Error("Missing origin");
+      return Response.json({ atRest: back.execution === null, list: await back.invokeTool("subagents", {}) });
+    }),
     "test/direct-lifecycle.post": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json({ atRest: state.execution === null, list: await state.invokeTool("subagents", {}) })),
     "test/tool-order.get": async () => toolOrderInspect,

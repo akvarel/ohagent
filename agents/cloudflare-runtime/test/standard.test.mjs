@@ -7271,3 +7271,25 @@ for (const park of [false, true]) {
     mf = await start(dir);
   });
 }
+
+test("endpoint relationship round trip cannot acquire the origin's active execution", async () => {
+  const id = await make(), owner = { token: "fixture-owner" }, submit = { ...owner, method: "POST" };
+  await turn(id, "spawn-child", s => s.status.state === "idle" && s.children.some(c => c.threadName === "fixture-child"));
+  const probe = () => endpoint(id, "/test/round-trip", submit);
+  const idle = await probe();
+  assert.equal(idle.status, 200);
+  assert.equal(idle.body.atRest, true);
+  assert.match(idle.body.list.error, /only available while/);
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "stream-reply-fixture" },
+    })).status, 202);
+    await frameUntil(c, f => f.type === "message_chunk" && f.chunk === "visible ");
+    assert.deepEqual(await probe(), idle);
+  } finally {
+    await endpoint(id, "/test/continue-stream", submit);
+    c.ws.close(1000);
+  }
+  await waitFor(id, s => s.status.state === "idle" && hasText("visible answer")(s));
+});
