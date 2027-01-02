@@ -20,6 +20,9 @@ const prompt = definePrompt({ name: "probe_prompt", toolDescription: "Foreign pr
   hooks: ["queued_prompt_trace_before", "queued_prompt_trace_after"],
   requiredSchema: z.object({ task: z.string().optional(), question: z.string().trim().min(1).optional(),
     paths: z.union([z.string(), z.array(z.string())]).optional() }) });
+const bridgePrompt = definePrompt({ name: "bridge_prompt", toolDescription: "Nested queue fixture",
+  prompt: "SECOND package bridge", model: "scripted", tools: ["fallback_prompt"],
+  requiredSchema: z.object({ question: z.string() }) });
 const fallbackPrompt = definePrompt({ name: "fallback_prompt", toolDescription: "Test owner hook fallback",
   prompt: "SECOND package system", model: "scripted", requiredSchema: z.object({ question: z.string().trim() }) });
 const traceBefore = defineHook({ id: "queued_prompt_trace_before", hook: "before_create_message",
@@ -51,6 +54,10 @@ const model = defineModel({ name: "scripted", model: "secondary-model", capabili
       if (!state) throw Error("Missing queued prompt state");
       const calls = (await state.getValue("queued-prompt-observed") as unknown[] | null) ?? [];
       await state.setValue("queued-prompt-observed", [...calls, { input, model: req.model, thread: state.threadId }]);
+      if (input.question === "queued prompt bridge")
+        return { finishReason: "tool_calls", usage, content: null, toolCalls: [
+          { id: "bridge-call", name: "fallback_prompt", arguments: { question: "queued prompt gated" } },
+        ] };
       if (input.question === "queued prompt park") {
         await state.injectMessage({ role: "assistant", content: "queued-prompt:provider-entered" });
         await new Promise<void>(resolve => {
@@ -163,7 +170,7 @@ export const secondaryFixture: PackedModule = {
   __meta: { packageId: "@fixtures/secondary", version: "1.0.0", entryAgents: ["probe", "probe_b"], packedAt: 0,
     parentHooks: { probe: requires } },
   agents: { probe: async () => probe, probe_b: async () => probeB, private_probe: async () => privateProbe },
-  prompts: { probe_prompt: async () => prompt, fallback_prompt: async () => fallbackPrompt },
+  prompts: { bridge_prompt: async () => bridgePrompt, probe_prompt: async () => prompt, fallback_prompt: async () => fallbackPrompt },
   models: { scripted: async () => model },
   hooks: { foreign_before_system: async () => beforeHook, foreign_system: async () => hook, queued_prompt_trace_before: async () => traceBefore, queued_prompt_trace_after: async () => traceAfter },
   tools: { record: async () => record, queue_prompt_caller: async () => queuePromptCaller },
@@ -172,6 +179,11 @@ export const secondaryFixture: PackedModule = {
     "foreign/queue.post": async () => defineThreadEndpoint((_req, state) => {
       state.queueTool("record", {});
       state.queueTool("ohagent-standard-fixture/record", {});
+      return Response.json({ queued: true });
+    }),
+    "foreign/queue-deep.post": async () => defineThreadEndpoint((_req, state) => {
+      state.queueTool("bridge_prompt", { question: "queued prompt bridge" });
+      state.queueTool("fallback_prompt", { question: "queued prompt fallback" });
       return Response.json({ queued: true });
     }),
     "foreign/queue-gated.post": async () => defineThreadEndpoint((_req, state) => {

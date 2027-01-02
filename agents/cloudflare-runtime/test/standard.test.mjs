@@ -7045,3 +7045,57 @@ for (const mode of ["read-once", "bad-text", "bad-reasoning"]) {
     } finally { c.ws.close(1000); }
   });
 }
+
+for (const cut of ["none", "claim", "caller"]) {
+  test("depth-two queued prompt keeps its ancestry and successor: " + cut, async () => {
+    const id = await make("handler_probe"), owner = { token: "fixture-owner" };
+    const submit = { ...owner, method: "POST" };
+    const read = async () => (await endpoint(id, "/messages?depth=2&includeSilent=true", owner)).body.messages;
+    const full = connect(await upgrade(id, "?depth=2&reasoning=true&includeSilent=true", owner));
+    const shallow = connect(await upgrade(id, "?depth=1&reasoning=true&includeSilent=true", owner));
+    let final;
+    try {
+      assert.equal((await endpoint(id, "/foreign/queue-deep", submit)).status, 200);
+      const first = await frameUntil(full, f => f.type === "reasoning_chunk" && f.chunk === "step ");
+      const mid = first.message_id;
+      const before = await read();
+      const pending = full.frames.find(f => f.message_id === mid && f.type === "message_data").data;
+      const caller = before.find(m => m.id === pending.parent_id);
+      const claim = before.find(m => m.id === caller.parent_id);
+      assert.deepEqual([claim.depth, caller.depth, pending.depth], [0, 1, 2]);
+      assert.equal(JSON.parse(caller.tool_calls)[0].id, "bridge-call");
+      const outer = JSON.parse(claim.tool_calls)[0].id;
+      if (cut !== "none")
+        assert.equal((await endpoint(id, "/messages/" + (cut === "claim" ? claim.id : caller.id),
+          { ...owner, method: "DELETE" })).status, 200);
+      assert.equal((await endpoint(id, "/test/continue-stream", submit)).status, 200);
+      for (const c of [full, shallow])
+        await frameUntil(c, f => f.type === "message_data" && f.data.role === "tool" && f.data.content === "secondary:queued prompt fallback");
+      await waitFor(id, s => s.status.state === "idle");
+      final = await read();
+      assert(!shallow.frames.some(f => f.message_id === mid || f.depth > 1));
+      assert.deepEqual(full.frames.filter(f => f.message_id === mid && f.type === "message_data").map(f => f.data.status),
+        cut === "none" ? ["pending", "completed"] : ["pending"]);
+      if (cut !== "none") {
+        assert(!full.frames.some(f => f.data?.tool_call_id === "bridge-call"));
+        assert(!final.some(m => m.id === caller.id || m.parent_id === caller.id));
+      }
+      if (cut === "claim") assert(!final.some(m => m.id === claim.id || m.parent_id === claim.id));
+      const chunks = type => full.frames.filter(f => f.message_id === mid && f.type === type).map(f => f.chunk);
+      assert.deepEqual(chunks("message_chunk"), cut === "none" ? ["first ", "last"] : ["first "]);
+      assert.deepEqual(chunks("reasoning_chunk"), cut === "none" ? ["step ", "two"] : ["step "]);
+      assert.deepEqual(final.filter(m => m.id === mid).map(m => [m.content, m.reasoning_content, m.parent_id]),
+        cut === "none" ? [["first last", "step two", caller.id]] : []);
+      assert.deepEqual(final.filter(m => m.tool_call_id === "bridge-call").map(m => m.content),
+        cut === "none" ? ["first last"] : []);
+      assert.deepEqual(final.filter(m => m.tool_call_id === outer).map(m => m.tool_status),
+        cut === "none" ? ["success"] : cut === "claim" ? [] : ["error"]);
+    } finally { full.ws.close(1000); shallow.ws.close(1000); }
+    await mf.dispose();
+    mf = await start(dir);
+    assert.deepEqual(await read(), final);
+    const trace = await endpoint(id, "/foreign/queue-prompt", owner);
+    assert.deepEqual(trace.body.map(call => call.input.question),
+      ["queued prompt bridge", "queued prompt gated", "queued prompt fallback"]);
+  });
+}
