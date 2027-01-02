@@ -1,5 +1,5 @@
 import { kvIsolationFixture, inspectKvRelationships, kvIsolationEffect, scheduleKvIsolationEffect } from "./fixture-kv-isolation";
-import { terminationEffect, scheduleTerminationEffect, releaseTerminationEffect, inspectTerminationEffect, peerTerminationEffect, triggerSelfTerminationEffect, terminateFromState } from "./fixture-effect-termination";
+import { directTerminationProbe, terminationEffect, scheduleTerminationEffect, releaseTerminationEffect, inspectTerminationEffect, peerTerminationEffect, triggerSelfTerminationEffect, terminateFromState } from "./fixture-effect-termination";
 import { skillProjectionAgent, skillProjectionRoot, skillProjectionNested, skillProjectionHook, skillProjectionRead, skillProjectionModel, skillProjectionInspect, skillProjectionInvoke } from "./fixture-skill-projection";
 import { scopedGraphParent, scopedGraphChild, scopedGraphPeer, scopedGraphRoot, scopedGraphNested, scopedGraphBridge, scopedGraphLeaf, scopedGraphUnrelated, scopedGraphModel, scopedGraphInspect, scopedGraphSet } from "./fixture-scoped-graph";
 import { accountFlagsAgent, accountFlagsChild, accountFlagsPrompt, accountFlagsNested, accountFlagsModel, accountFlagsFlip, accountFlagsHook, accountFlagsCreationHook, accountFlagsInspect, accountFlagsChildCreated, accountFlagsSet } from "./fixture-account-flags";
@@ -568,6 +568,7 @@ export const fixturePack: PackedModule = {
     "test/kv-isolation-effect.post": async () => scheduleKvIsolationEffect,
     "test/kv-isolation.get": async () => kvIsolationFixture,
     "test/kv-isolation.post": async () => kvIsolationFixture,
+    "test/direct-cancel.post": async () => directTerminationProbe,
     "test/termination-effect.post": async () => scheduleTerminationEffect,
     "test/termination-effect-release.post": async () => releaseTerminationEffect,
     "test/termination-effect.get": async () => inspectTerminationEffect,

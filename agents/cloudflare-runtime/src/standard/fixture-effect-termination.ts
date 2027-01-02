@@ -1,5 +1,5 @@
 import { defineEffect, defineThreadEndpoint } from "@standardagents/spec";
-import type { DecisionProviderFactory } from "@standardagents/spec";
+import type { DecisionProviderFactory, ThreadState } from "@standardagents/spec";
 import { z } from "zod";
 
 // Test-only in-isolate observations, separate from the durable state whose
@@ -32,38 +32,8 @@ export const terminationEffect = defineEffect("Fixture effect termination",
       while (!probe.released && !await state.getValue("termination-release") && Date.now() < until)
         await new Promise(resolve => setTimeout(resolve, 15));
     };
-    if (mode === "sandbox") {
-      const result = await state.runCode(`
-        import { wait, continueGuest } from "fixture";
-        await wait(); continueGuest(); export default 42;
-      `, { imports: { fixture: {
-        async wait() { probe.phase = "waiting"; await wait(); probe.bridgeReturned = true; },
-        continueGuest() { probe.guestContinued = true; },
-      } } });
-      probe.outcome = result.status;
-    } else if (mode === "decision") {
-      const provider = (() => ({
-        name: "termination-fixture", kind: "decision", specificationVersion: "1",
-        async decide(req: { signal?: AbortSignal }) {
-          probe.phase = "waiting";
-          const signal = req.signal;
-          await new Promise<void>((resolve, reject) => {
-            const onAbort = () => { clearTimeout(timer); probe.decisionAborted = true; reject(Error("synthetic aborted")); };
-            const timer = setTimeout(() => {
-              signal?.removeEventListener("abort", onAbort); resolve();
-            }, 5000);
-            if (signal?.aborted) onAbort();
-            else signal?.addEventListener("abort", onAbort, { once: true });
-          });
-          return { model: "fixture", answers: { yes: { type: "boolean", probability: 1 } },
-            usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
-        }
-      })) as unknown as DecisionProviderFactory;
-      try {
-        await state.decide({ provider, model: "fixture", context: "fixture",
-          questions: { yes: { type: "boolean", instructions: "Fixture?" } }, signal: new AbortController().signal });
-        probe.outcome = "resolved";
-      } catch { probe.outcome = "rejected"; }
+    if (mode === "sandbox" || mode === "decision") {
+      await cancellableProbe(state, mode, probe, wait);
     } else {
       probe.phase = "waiting";
       await wait(); // arbitrary native code may ignore cancellation
@@ -129,4 +99,53 @@ export const triggerSelfTerminationEffect = defineThreadEndpoint(async (_req, st
 export const terminateFromState = defineThreadEndpoint(async (_req, state) => {
   await state.terminate();
   return Response.json({ ok: true });
+});
+
+async function cancellableProbe(state: ThreadState, mode: "sandbox" | "decision",
+  probe: NonNullable<ReturnType<typeof observations.get>>, wait: () => Promise<void>) {
+  if (mode === "sandbox") {
+    const result = await state.runCode(`
+      import { wait, continueGuest } from "fixture";
+      await wait(); continueGuest(); export default 42;
+    `, { imports: { fixture: {
+      async wait() { probe.phase = "waiting"; await wait(); probe.bridgeReturned = true; },
+      continueGuest() { probe.guestContinued = true; },
+    } } });
+    probe.outcome = result.status;
+  } else if (mode === "decision") {
+    const provider = (() => ({
+      name: "termination-fixture", kind: "decision", specificationVersion: "1",
+      async decide(req: { signal?: AbortSignal }) {
+        probe.phase = "waiting";
+        const signal = req.signal;
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => { clearTimeout(timer); probe.decisionAborted = true; reject(Error("synthetic aborted")); };
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort); resolve();
+          }, 5000);
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        return { model: "fixture", answers: { yes: { type: "boolean", probability: 1 } },
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+      }
+    })) as unknown as DecisionProviderFactory;
+    try {
+      await state.decide({ provider, model: "fixture", context: "fixture",
+        questions: { yes: { type: "boolean", instructions: "Fixture?" } }, signal: new AbortController().signal });
+      probe.outcome = "resolved";
+    } catch { probe.outcome = "rejected"; }
+  }
+}
+
+export const directTerminationProbe = defineThreadEndpoint(async (req, state) => {
+  const { mode } = z.object({ mode: z.enum(["sandbox", "decision"]) }).parse(await req.json());
+  const probe = { execution: state.execution !== null, phase: "entered" } as NonNullable<ReturnType<typeof observations.get>>;
+  observations.set(state.threadId, probe);
+  await cancellableProbe(state, mode, probe, async () => {
+    const until = Date.now() + 5000;
+    while (!probe.released && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
+  });
+  probe.phase = "settled";
+  return Response.json(probe);
 });

@@ -52,9 +52,9 @@ export function effectTerminationPatch(part, source, replace) {
         this.runtime.assertEffectScope();
         const provider = await this.runtime.decisionProvider(this, options.provider);
         this.runtime.assertEffectScope();
-        const effect = this.runtime.effectSignal();
-        const signal = effect && options.signal ? AbortSignal.any([effect, options.signal]) : effect ?? options.signal;
-        if (effect && signal?.aborted) throw signal.reason;
+        const owner = this.runtime.effectSignal() ?? this.runtime.endpointSignal(this.threadId);
+        const signal = owner && options.signal ? AbortSignal.any([owner, options.signal]) : owner ?? options.signal;
+        if (owner && signal?.aborted) throw signal.reason;
         const result = await provider.decide({
             model: options.model,
             context: options.context,
@@ -64,10 +64,10 @@ export function effectTerminationPatch(part, source, replace) {
         this.runtime.assertEffectScope();
         return result;
     }`);
-    // Execution must remain null in an effect. Attach its separate signal
-    // to the existing sandbox handle and listener cleanup.
+    // Both effects and endpoints run without a conversation execution.
+    // Bind their own cancellation to the sandbox and its listener cleanup.
     source = replace(source, "        const signal = this.execution?.abortSignal;",
-      "        const signal = this.runtime.effectSignal() ?? this.execution?.abortSignal;");
+      "        const signal = this.runtime.effectSignal() ?? this.runtime.endpointSignal(this.threadId) ?? this.execution?.abortSignal;");
   }
   if (part === "runtime") {
     // A directly invoked function may await variable resolution before

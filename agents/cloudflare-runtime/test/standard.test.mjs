@@ -7201,3 +7201,40 @@ test("deletion cancels a direct endpoint model without accepting late tools", as
   assert.equal((await managed("/threads/" + target)).status, 404);
   assert.deepEqual((await managed(path(peer))).body, { wrote: true, requests: ["peer-direct"], fallback: false });
 });
+
+for (const mode of ["sandbox", "decision"]) {
+  test("managed deletion interrupts direct endpoint work: " + mode, async () => {
+    const owner = "fixture-owner";
+    const create = async () => (await managed("/threads", owner, "POST",
+      { agent_id: "ohagent-standard-fixture/handler_probe" })).body.threadId;
+    const target = await create(), peer = await create();
+    const inspect = async release => (await managed("/threads/" + peer + "/test/termination-effect-peer",
+      owner, "POST", { target, release })).body;
+    const poll = async expected => {
+      const until = Date.now() + 1800;
+      let probe;
+      do {
+        probe = await inspect(false);
+        if (probe?.phase === expected) return probe;
+        await sleep(15);
+      } while (Date.now() < until);
+      assert.fail(JSON.stringify(probe));
+    };
+    const pending = managed("/threads/" + target + "/test/direct-cancel", owner, "POST", { mode });
+    try {
+      assert.equal((await poll("waiting")).execution, false);
+      assert.equal((await managed("/threads/" + target, owner, "DELETE")).status, 200);
+      const result = await poll("settled");
+      assert.equal((await pending).status, 500);
+      if (mode === "decision") {
+        assert.equal(result.decisionAborted, true);
+        assert.equal(result.outcome, "rejected");
+      } else {
+        assert.equal(result.outcome, "terminated");
+        assert(!result.guestContinued);
+      }
+    } finally { await inspect(true); await pending; }
+    assert(!(await inspect(false)).guestContinued);
+    assert.equal((await managed("/threads/" + target)).status, 404);
+  });
+}
