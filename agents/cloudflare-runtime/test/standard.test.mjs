@@ -7143,3 +7143,31 @@ test("direct named prompt reports nested tool events without inventing a chat tu
   assert.deepEqual(await history(), []);
   assert.deepEqual((await endpoint(id, path, owner)).body, inspection);
 });
+
+test("endpoint invokeTool cannot borrow a concurrent model turn for lifecycle calls", async () => {
+  const id = await make(), owner = { token: "fixture-owner" }, submit = { ...owner, method: "POST" };
+  const probe = () => endpoint(id, "/test/direct-lifecycle", submit);
+  const idle = await probe();
+  assert.equal(idle.status, 200);
+  assert.equal(idle.body.atRest, true);
+  assert.equal(idle.body.list.status, "error");
+  assert.match(idle.body.list.error, /only available while/);
+  const c = connect(await upgrade(id, "", owner));
+  try {
+    assert.equal((await endpoint(id, "/messages", {
+      ...submit, data: { role: "user", content: "stream-reply-fixture" },
+    })).status, 202);
+    const first = await frameUntil(c, f => f.type === "message_chunk" && f.chunk === "visible ");
+    assert.deepEqual(await probe(), idle);
+    const named = await endpoint(id, "/test/tool-choice", { ...submit, data: "batch:valid" });
+    assert.equal(named.body.status, "success");
+    assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
+      { wrote: true, requests: ["valid"], fallback: false });
+    assert.equal((await endpoint(id, "/test/continue-stream", submit)).status, 200);
+    await frameUntil(c, f => f.type === "message_data" && f.message_id === first.message_id && f.data.status === "completed");
+    const final = await waitFor(id, s => s.status.state === "idle");
+    assert.deepEqual(final.messages.map(m => m.content), ["stream-reply-fixture", "visible answer"]);
+    assert.equal(final.messages[1].id, first.message_id);
+    assert.deepEqual(await probe(), idle);
+  } finally { c.ws.close(1000); }
+});

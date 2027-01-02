@@ -576,6 +576,14 @@ const USER_SCOPE_HOOKS = new Set(["user_client_attached", "user_client_detached"
         if (denied) throw new Error(denied);
         const entry = { kind: 'tool', id: newId(), side: thread.activeSide ?? 'a', name, args,
             namespace: this.currentToolNamespace() };`);
+      // Endpoint views deliberately expose execution=null. Looking up the
+      // thread ID alone would lend an unrelated live turn to invokeTool.
+      source = replace(source,
+        `        const execution = this.executions.get(thread.threadId);
+        if (LIFECYCLE_TOOLS.has(name)) {`,
+        `        const active = this.executions.get(thread.threadId);
+        const execution = active && thread.execution === active.state ? active : undefined;
+        if (LIFECYCLE_TOOLS.has(name)) {`);
       // Named requests run in their caller's scope, not the live prompt's
       // provider-facing aliases (an endpoint may run during another package's turn).
       source = replace(source,

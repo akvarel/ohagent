@@ -505,6 +505,8 @@ export const fixturePack: PackedModule = {
     "test/tool-choice.get": async () => choiceInspect,
     "test/tool-order.post": async () => defineThreadEndpoint(async (_req, state) =>
       Response.json(await state.invokeTool("tool_order_nested", {}))),
+    "test/direct-lifecycle.post": async () => defineThreadEndpoint(async (_req, state) =>
+      Response.json({ atRest: state.execution === null, list: await state.invokeTool("subagents", {}) })),
     "test/tool-order.get": async () => toolOrderInspect,
     "test/nested-reasoning.get": async () => reasoningInspect,
     "test/nested-handoff.get": async () => handoffNestedTrace,
