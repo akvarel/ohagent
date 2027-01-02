@@ -6999,3 +6999,23 @@ test("thread KV at exactly one MiB survives overflow and mid-write rollback", { 
   assert.equal((await write("replace")).status, 200);
   assert.deepEqual(await sizes(), { ...expected, first: 1 });
 });
+
+test("thread KV preserves writes made during JSON serialization even at the last key", async () => {
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const id = await make();
+  const write = boundary => endpoint(id, "/test/kv-isolation", { token: "fixture-owner", method: "POST", data: { boundary } });
+  assert.equal((await write("long-key")).status, 500);
+  assert.deepEqual(await write("nested"), { status: 200, body: { saved: true, inner: "inner", outer: { amount: 20 } } });
+  const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name: JSON.stringify([id.tenant, id.tree]) });
+  const seed = Object.fromEntries(Array.from({ length: 1023 }, (_, i) => ["k" + i, i]));
+  await db.exec("INSERT OR REPLACE INTO sa_documents VALUES(?, 'kv', ?)", id.thread, JSON.stringify(seed));
+  assert.deepEqual(await write("nested"), { status: 200, body: { saved: false, inner: "inner", outer: null } });
+  await mf.dispose();
+  mf = await start(dir, false, false, true);
+  const reopened = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree", { name: JSON.stringify([id.tenant, id.tree]) });
+  const [row] = await reopened.exec("SELECT payload FROM sa_documents WHERE id=? AND kind='kv'", id.thread);
+  assert.deepEqual(JSON.parse(row.payload), { ...seed, ["ā".repeat(256)]: "inner" });
+  await mf.dispose();
+  mf = await start(dir);
+});

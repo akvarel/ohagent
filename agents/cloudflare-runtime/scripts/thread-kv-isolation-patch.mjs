@@ -1,6 +1,21 @@
 /** Runtime §14.1: relationship handles do not grant another thread's KV. */
 export function threadKvIsolationPatch(part, source, replace) {
   if (part === "thread") {
+    // JSON getters and toJSON can synchronously perform another setValue.
+    // Finish caller-controlled conversion before reading the current KV so
+    // we cannot overwrite an acknowledged write or skip its quota usage.
+    source = replace(source, `        const kv = this.store.loadKv(this.data.id);
+        if (value === null || value === undefined)
+            delete kv[key];
+        else
+            kv[key] = JSON.parse(JSON.stringify(value));`,
+      `        if (typeof key !== "string") throw TypeError("Expected a thread KV string key");
+        const remove = value === null || value === undefined;
+        const snapshot = remove ? undefined : JSON.parse(JSON.stringify(value));
+        this.runtime.assertEffectScope();
+        const kv = this.store.loadKv(this.data.id);
+        if (remove) delete kv[key];
+        else kv[key] = snapshot;`);
     // Internal lifecycle calls must still operate on the canonical Thread,
     // including starts, status settlement and parent/child delivery.
     source = replace(source, "    async getChildThread(referenceId) {",

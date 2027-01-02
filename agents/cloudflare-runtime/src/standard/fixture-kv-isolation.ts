@@ -40,6 +40,25 @@ export const scheduleKvIsolationEffect = defineThreadEndpoint(async (_req, state
 export const kvIsolationFixture = defineThreadEndpoint(async (req, state) => {
   if (req.method === "POST") {
     const { value, boundary } = await req.json<{ value: unknown; boundary?: string }>();
+    if (boundary === "nested") {
+      let inner: Promise<void> | undefined;
+      let saved = false;
+      try {
+        await state.setValue("outer", { get amount() {
+          inner = state.setValue("ā".repeat(256), "inner");
+          return 20;
+        } });
+        saved = true;
+      } catch { /* The other write may have taken the last slot. */ }
+      if (!inner) throw Error("Missing nested write");
+      await inner;
+      return Response.json({ saved, inner: await state.getValue("ā".repeat(256)),
+        outer: await state.getValue("outer") });
+    }
+    if (boundary === "long-key") {
+      await state.setValue("ā".repeat(256) + "x", 1);
+      return Response.json({});
+    }
     if (boundary === "fill") {
       // Sixteen JSON string values; account for the container, keys and separators.
       const keys = Array.from({ length: 16 }, (_, i) => String(i));
