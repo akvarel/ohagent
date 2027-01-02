@@ -295,6 +295,45 @@ export class CloudRuntime extends Runtime {
       }
     });
   }
+  // A package can retain a bound method and invoke it from another request.
+  // Check the original endpoint's fence, not the current async caller's.
+  // Keep the underlying at-rest and private KV views as method receivers.
+  endpointView(state: ThreadState): ThreadState {
+    const origin = this.#ownerCaller.getStore();
+    if (!origin) throw Error("Missing endpoint context");
+    const store = this.store as unknown as SqliteThreadStore;
+    const cache = new WeakMap<ThreadState, ThreadState>();
+    const wrap = (target: ThreadState): ThreadState => {
+      const known = cache.get(target);
+      if (known) return known;
+      const id = target.threadId;
+      const check = () => {
+        origin.controller.signal.throwIfAborted();
+        // Active requests are aborted synchronously at the deletion fence.
+        if ((!origin.active && store.deletionRoot(origin.threadId)) ||
+            (id !== origin.threadId && store.deletionRoot(id))) throw Error("Thread deleted");
+      };
+      const view = new Proxy(target, {
+        get(object, key) {
+          check();
+          const value = Reflect.get(object, key, object);
+          if (typeof value !== "function") return value;
+          return (...args: unknown[]) => {
+            check();
+            const result = Reflect.apply(value, object, args);
+            if (key !== "getChildThread" && key !== "getParentThread") return result;
+            return Promise.resolve(result as Promise<ThreadState | null>).then(related => {
+              check();
+              return related ? wrap(related) : null;
+            });
+          };
+        },
+      });
+      cache.set(target, view);
+      return view;
+    };
+    return wrap(state);
+  }
   skillsFor(threadId: string) {
     const captured = this.#ownerCaller.getStore();
     const effect = this.#effectScope.getStore();
@@ -981,7 +1020,7 @@ export function standardHost(packages: ReadonlyMap<string, PackedModule>,
           this.#runtime!.withOwnerCaller(threadId, auth, async () => {
             const handler = await found.handler();
             this.#runtime!.endpointSignal(threadId)?.throwIfAborted();
-            return invokeEndpoint(handler, req, atRest as unknown as ThreadState, found.params, auth);
+            return invokeEndpoint(handler, req, this.#runtime!.endpointView(atRest as unknown as ThreadState), found.params, auth);
           }));
         // Handlers can enqueue work or schedule effects between turns.
         this.#kick();

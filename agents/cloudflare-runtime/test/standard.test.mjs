@@ -7238,3 +7238,36 @@ for (const mode of ["sandbox", "decision"]) {
     assert.equal((await managed("/threads/" + target)).status, 404);
   });
 }
+
+for (const park of [false, true]) {
+  test("deleted child endpoint cannot reuse retained parent methods, parked: " + park, async () => {
+    await mf.dispose();
+    mf = await start(dir, false, false, true);
+    const owner = "fixture-owner";
+    const root = (await managed("/threads", owner, "POST", {
+      agent_id: "ohagent-standard-fixture/handler_probe", env: { IMMEDIATE_FIXTURE: "true" },
+    })).body.threadId;
+    const list = await managed("/threads?agent_id=" + encodeURIComponent("ohagent-standard-fixture/child_probe"));
+    const target = list.body.threads.find(t => t.parent === root).id;
+    const inspect = async release => (await managed("/threads/" + root + "/test/termination-effect-peer",
+      owner, "POST", { target, release })).body;
+    const pending = managed("/threads/" + target + "/test/retain-endpoint", owner, "POST", { park });
+    if (!park) assert.equal((await pending).status, 200);
+    const until = Date.now() + 2000;
+    while ((await inspect(false))?.phase !== "waiting") {
+      assert(Date.now() < until);
+      await sleep(15);
+    }
+    assert.equal((await managed("/threads/" + target, owner, "DELETE")).status, 200);
+    const probe = await inspect(true);
+    assert.equal((await pending).status, park ? 500 : 200);
+    assert.equal(probe.parentBlocked, true);
+    assert.equal(probe.outsideScopeBlocked, true);
+    const db = await mf.unsafeGetDurableObjectStorage("standard", "StandardTree",
+      { name: JSON.stringify(["managed", "tenant-1", "ohagent-standard-fixture"]) });
+    assert.deepEqual(await db.exec("SELECT path FROM sa_files WHERE id=? AND path LIKE '%late-child.txt'", root), []);
+    assert.equal((await managed("/threads/" + root)).status, 200);
+    await mf.dispose();
+    mf = await start(dir);
+  });
+}

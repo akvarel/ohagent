@@ -149,3 +149,24 @@ export const directTerminationProbe = defineThreadEndpoint(async (req, state) =>
   probe.phase = "settled";
   return Response.json(probe);
 });
+
+// Simulate a native callback run by a separate request after child deletion.
+export const retainEndpointProbe = defineThreadEndpoint(async (req, state) => {
+  const parent = await state.getParentThread();
+  if (!parent) throw Error("Expected fixture parent");
+  const probe = { execution: state.execution !== null, phase: "waiting" } as NonNullable<ReturnType<typeof observations.get>>;
+  const write = parent.writeFile.bind(parent);
+  const local = state.setValue.bind(state);
+  retainedCallbacks.set(state.threadId, async () => {
+    try { await local("late", true); probe.outsideScopeBlocked = false; }
+    catch { probe.outsideScopeBlocked = true; }
+    try { await write("/late-child.txt", "late", "text/plain"); probe.parentBlocked = false; }
+    catch { probe.parentBlocked = true; }
+  });
+  observations.set(state.threadId, probe);
+  if ((await req.json<{ park: boolean }>()).park) {
+    const until = Date.now() + 5000;
+    while (!probe.released && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  return Response.json({ captured: true });
+});
