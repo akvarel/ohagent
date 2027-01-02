@@ -7019,3 +7019,29 @@ test("thread KV preserves writes made during JSON serialization even at the last
   await mf.dispose();
   mf = await start(dir);
 });
+
+for (const mode of ["read-once", "bad-text", "bad-reasoning"]) {
+  test("provider deltas are single string snapshots across socket and history: " + mode, async () => {
+    const id = await make("tool_choice_parent"), owner = { token: "fixture-owner" };
+    const c = connect(await upgrade(id, "?reasoning=true", owner));
+    try {
+      const done = await turn(id, "batch:" + mode, s => s.status.state === "failed" ||
+        (s.status.state === "idle" && s.messages.some(m => m.role === "assistant")));
+      const valid = mode === "read-once";
+      assert.deepEqual((await endpoint(id, "/test/tool-choice", owner)).body,
+        { wrote: false, fallback: false, requests: [mode] });
+      assert.equal(done.status.state, valid ? "idle" : "failed");
+      await frameUntil(c, f => valid
+        ? f.type === "message_data" && f.data.role === "assistant" && f.data.status === "completed"
+        : f.type === "thread_status" && f.status.state === "failed");
+      const chunks = c.frames.filter(f => ["message_chunk", "reasoning_chunk"].includes(f.type));
+      const expected = valid ? ["first1", "second1"] : mode === "bad-text" ? [] : ["prefix"];
+      assert.deepEqual(chunks.filter(f => f.type === "message_chunk").map(f => f.chunk), expected);
+      assert.deepEqual(chunks.filter(f => f.type === "reasoning_chunk").map(f => f.chunk), valid ? expected : []);
+      const history = (await endpoint(id, "/messages", owner)).body.messages.filter(m => m.role === "assistant");
+      assert.deepEqual(history.map(m => [m.status, m.content, m.reasoning_content]),
+        expected.length ? [[valid ? "completed" : "failed", expected.join(""), valid ? expected.join("") : null]] : []);
+      assert(chunks.every(f => f.message_id === history[0].id));
+    } finally { c.ws.close(1000); }
+  });
+}

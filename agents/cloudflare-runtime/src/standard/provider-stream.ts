@@ -104,15 +104,22 @@ export async function collectProviderStream(stream: AsyncIterable<ProviderStream
       // providerTools entry, and later text must not reach subscribers.
       if (choice === "none") throw new ProviderToolChoiceError("none");
     }
-    if (chunk.type === "content-delta" || chunk.type === "reasoning-delta") {
-      if (!chunk.delta.length) continue;
-      if (chunk.type === "content-delta") content += chunk.delta;
-      else reasoning += chunk.delta;
+    const kind = chunk.type;
+    if (kind === "content-delta" || kind === "reasoning-delta") {
+      // Adapter properties may be accessors. Use the same primitive for
+      // validation, the persisted draft and every WebSocket subscriber.
+      let delta: string;
+      try { delta = chunk.delta; }
+      catch { throw new ProviderTerminalError(); }
+      if (typeof delta !== "string") throw new ProviderTerminalError();
+      if (!delta.length) continue;
+      if (kind === "content-delta") content += delta;
+      else reasoning += delta;
       if (publish) {
         const first = !draft.published;
         draft.content = content;
         draft.reasoning = reasoning;
-        publish(chunk.type === "content-delta" ? "content" : "reasoning", chunk.delta, first);
+        publish(kind === "content-delta" ? "content" : "reasoning", delta, first);
         draft.published = true;
       }
     } else if (chunk.type === "tool-call-start") {

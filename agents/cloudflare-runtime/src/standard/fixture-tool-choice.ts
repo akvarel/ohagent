@@ -121,6 +121,22 @@ export const choiceModel = defineModel({ name: "tool_choice_model", model: "choi
           yield { type: "finish" as const, finishReason: "stop" as const, usage: response.usage };
           return;
         }
+        if (command === "batch:read-once") {
+          for (const word of ["first", "second"]) {
+            let text = 0, reasoning = 0;
+            yield { type: "content-delta" as const, get delta() { return word + ++text; } };
+            yield { type: "reasoning-delta" as const, get delta() { return word + ++reasoning; } };
+          }
+          yield { type: "finish" as const, finishReason: "stop" as const, usage: response.usage };
+          return;
+        }
+        // Invalid fragments precede an otherwise dispatchable tool batch.
+        if (command === "batch:bad-text")
+          yield { type: "content-delta" as const, delta: 42 as unknown as string };
+        if (command === "batch:bad-reasoning") {
+          yield { type: "content-delta" as const, delta: "prefix" };
+          yield { type: "reasoning-delta" as const, delta: ["invalid"] as unknown as string };
+        }
         if (command === "batch:reuse" || command === "batch:rewrite-finish") {
           const args = { sample: { amount: 10 } };
           for (const id of ["one", "two"]) {
